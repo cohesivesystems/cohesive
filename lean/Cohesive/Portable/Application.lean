@@ -553,47 +553,147 @@ def Workflow.Body.hasSaga : Body i r → Bool
   | .rollback _ h => h.hasSaga
   | _ => false
 
+/-- First transaction rule violated in authored control-flow order. The path
+names edges of the typed workflow body before lowering, not JSON offsets. -/
+structure Workflow.ScopeDiagnostic where
+  /-- Exact workflow declaration being checked. -/
+  workflow : IR.Ref
+  /-- Declaration site captured by the DSL, empty for unlocated definitions. -/
+  source : String
+  /-- Branch path from the declaration to the rejected operation or policy. -/
+  path : List String
+  /-- Stable process compilation code, independent of the rendered advice. -/
+  code : String
+  /-- Observed restriction and how to satisfy it. -/
+  message : String
+  deriving Lean.ToJson, BEq
+
+instance : ToString Workflow.ScopeDiagnostic where
+  toString d :=
+    let site := if d.source.isEmpty then "" else d.source ++ " "
+    s!"{site}{d.workflow.id}@{d.workflow.revision} /{String.intercalate "/" d.path} [{d.code}] {d.message}"
+
+namespace Workflow
+
+-- Keep paths in reverse order so sibling checks share the parent spine.
+private def rejectScope (w : Workflow i r) (path : List String) (rule message : String) :
+    Except ScopeDiagnostic Unit :=
+  .error ⟨⟨w.id, w.revision⟩, w.source, path.reverse, "processes.compilation.atomicScope." ++ rule, message⟩
+
 -- A registered participant must execute a command on every successful
--- path. A declined task must abort. An early return would skip registration.
-private def Workflow.Body.participant (wrote : Bool) : Body i r → Bool
-  | .advance => wrote
-  | .perform (.read _ _ none) (.fail _) no => no.participant wrote
-  | .perform task yes (.fail _) => yes.participant (wrote || (task matches .invoke ..))
-  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) => yes.participant wrote
-  | _ => false
+-- path. A declined task must abort. An early return skips registration.
+private def Body.checkParticipant (w : Workflow input result) (path : List String) (wrote : Bool) :
+    Body i r → Except ScopeDiagnostic Unit
+  | .advance => if wrote then pure () else
+    rejectScope w path "missingCommand" "A saga participant must invoke a command before committing."
+  | .perform (.read _ _ none) (.fail _) no => no.checkParticipant w ("absent" :: path) wrote
+  | .perform task yes (.fail _) =>
+    yes.checkParticipant w ("accepted" :: path) (wrote || (task matches .invoke ..))
+  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) =>
+    yes.checkParticipant w ("then" :: path) wrote
+  | .perform .. | .choice .. | .matchText .. =>
+    rejectScope w ("decline" :: path) "participantDecline"
+      "A saga participant must abort on refusal. Use 'else abort .outcome' instead of a normal return."
+  | _ => rejectScope w path "participantStep"
+      "Use a serial command-backed saga participant. Put the terminal return after the saga steps."
 
--- Only a lexical block may fall through or transfer to a post-rollback handler.
--- The invocation-wide transaction additionally owns the workflow claim.
-private def Workflow.Body.serial (inside : Bool) (capture : Bool := false) : Body i r → Bool
-  | .done _ | .fail _ => true
-  | .advance => inside
-  | .saga _ body _ undo next =>
-    !inside && body.participant false && undo.participant false &&
-      match next with
-      | .saga .. => next.serial false
-      | .done _ | .fail _ => true
-      | .atomic _ last (.done _) => last.participant false
-      | _ => false
-  | .atomic _ body next => !inside && body.serial true && next.serial false
-  | .rollback _ handler => inside && handler.serial false
-  | .perform (.read _ _ (some _)) .. => false
-  | .fetch _ _ _ next | .nonempty _ _ _ next => capture && next.serial inside true
-  | .one _ _ empty many next => capture && empty.serial inside false && many.serial inside false &&
-    next.serial inside false
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
-    a.serial inside capture && b.serial inside capture
-  | _ => false
+private def checkEffect (w : Workflow i r) (path : List String) (effect : IR.Process.Effect) :
+    Except ScopeDiagnostic Unit :=
+  let wait := fun step => rejectScope w (step :: path) "crossesDurableBoundary"
+    s!"Atomic workflows cannot suspend at '{step}'. Move the suspension to a separate workflow."
+  match effect with
+  | .awaitMatch .. => wait "await"
+  | .timer .. => wait "sleepUntil"
+  | .durableCut .. => wait "checkpoint"
+  | .repeatAcrossActivation .. => wait "repeat"
+  | .request target .. | .exchange target .. | .emitEvent target .. | .sendSignal target ..
+  | .reply target .. => rejectScope w ("effect" :: path) "containsExternalInteraction"
+      s!"Interaction '{target.id}@{target.revision}' cannot run in a transaction. Move it to a separate workflow."
+  | _ => rejectScope w ("effect" :: path) "scheduledStep"
+      "A scheduled effect cannot run in a serial transaction. Move it to a separate workflow."
 
-/-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
-def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
+-- A whole attempt can capture rows up to the singleton selection. A lexical
+-- block can advance or roll back. Neither may contain another transaction.
+private def Body.checkSerial (w : Workflow input result) (path : List String)
+    (inside capture : Bool) : Body i r → Except ScopeDiagnostic Unit
+  | .done _ | .fail _ => pure ()
+  | .advance => if inside then pure () else
+    rejectScope w path "unexpectedAdvance" "End the workflow with return or abort outside an atomic block."
+  | .saga _ body _ undo next => do
+    if inside || w.atomicIsolation?.isSome then
+      return ← rejectScope w ("saga" :: path) "nested" "A saga must own its transactions. Remove the enclosing transaction."
+    body.checkParticipant w ("forward" :: "saga" :: path) false
+    undo.checkParticipant w ("compensate" :: "saga" :: path) false
+    match next with
+    | .saga .. => next.checkSerial w ("next" :: path) false false
+    | .done _ | .fail _ => pure ()
+    | .atomic _ last (.done _) => last.checkParticipant w ("final" :: path) false
+    | _ => rejectScope w ("next" :: path) "sagaExit"
+              "After a saga step use another step, a terminal result, or a final atomic participant followed by return."
+  | .atomic _ body next => do
+    if inside || w.atomicIsolation?.isSome then
+      return ← rejectScope w ("atomic" :: path) "nested"
+        "Transactions cannot nest. Use one whole-workflow transaction or sibling atomic blocks."
+    body.checkSerial w ("atomic" :: path) true false
+    next.checkSerial w ("next" :: path) false false
+  | .rollback _ handler => if inside then handler.checkSerial w ("rollback" :: path) false false else
+    rejectScope w ("rollback" :: path) "orphanRollback" "A rollback handler belongs to a lexical atomic block."
+  | .perform (.read q _ (some _)) .. => rejectScope w ("read" :: path) "readPolicy"
+      s!"Read '{q.id}' has an independent policy. Use an ordinary point read in a transaction."
+  | .fetch _ q _ next | .nonempty _ q _ next =>
+    if capture then next.checkSerial w ("next" :: path) inside true else
+      rejectScope w ("rows" :: path) "capture"
+        s!"Cannot capture or guard rows of '{q.id}' here. Fetch in Workflow.atomic before 'require one', or use 'require exists' to test existence."
+  | .one _ q empty many next => do
+    unless capture do
+      return ← rejectScope w ("one" :: path) "capture"
+        s!"Cannot select a row of '{q.id}' here. Use 'require one' only in the original Workflow.atomic request scope."
+    empty.checkSerial w ("empty" :: path) inside false
+    many.checkSerial w ("many" :: path) inside false
+    next.checkSerial w ("one" :: path) inside false
+  | .perform _ a b => do
+    a.checkSerial w ("accepted" :: path) inside capture
+    b.checkSerial w ("declined" :: path) inside capture
+  | .choice _ a b | .matchText _ _ a b => do
+    a.checkSerial w ("then" :: path) inside capture
+    b.checkSerial w ("else" :: path) inside capture
+  | .forEach _ q .. => rejectScope w ("for" :: path) "iteration"
+      s!"Cannot iterate '{q.id}' in an atomic workflow. Use 'require one' for a singleton or move iteration to a separate workflow."
+  | .parallel .. => rejectScope w ("parallel" :: path) "parallel"
+      "Atomic workflows execute serially. Sequence these branches or separate their transactions."
+  | .effect spec => checkEffect w path spec
+  | .invokeProcess .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .sendExchange .. =>
+    rejectScope w path "containsExternalInteraction"
+      "A child process or external interaction needs a separate workflow outside the transaction."
+  | .performInto .. | .boundChoice .. => rejectScope w path "continuation"
+      "A transaction cannot consume continuation bindings. Use a request field or a direct guard."
+
+/-- Check the declaration without linking, solving or running tasks. Visit the
+body before generated continuation labels so a wait is reported at its cause. -/
+def validateScopes (w : Workflow input result) : Except ScopeDiagnostic Unit := do
   if w.isolations.isEmpty then return
-  let policy := match w.durability with
-    | .optional => w.recovery == .ephemeral && !w.body.hasSaga
-    | .required => w.atomicIsolation?.isNone && w.recovery != .restartAttempt
-  unless policy && w.continuations.isEmpty &&
-      w.finalizer.isNone && w.body.serial false w.atomicIsolation?.isSome &&
-      (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
-    throw "expected finite serial atomic scopes with compatible durability and command-backed saga participants"
+  w.body.checkSerial w ["body"] false w.atomicIsolation?.isSome
+  if w.durability == .optional && w.body.hasSaga then
+    return ← rejectScope w ["durability"] "sagaDurability" "A saga needs durable recovery. Set durability to .required."
+  if w.durability == .required && w.atomicIsolation?.isSome then
+    return ← rejectScope w ["durability"] "wholeAttemptDurability"
+      "A whole-workflow transaction cannot be durable. For durable execution use lexical atomic blocks."
+  if (w.durability == .optional && w.recovery != .ephemeral) ||
+      (w.durability == .required && w.recovery == .restartAttempt) then
+    return ← rejectScope w ["recovery"] "recovery"
+      "Use .ephemeral for an optional transaction or .continueAttempt for durable atomic blocks."
+  unless w.continuations.isEmpty do
+    return ← rejectScope w ["continuations"] "crossesDurableBoundary"
+      "Atomic workflows cannot resume at a continuation. Separate the resumable work."
+  if w.finalizer.isSome then
+    return ← rejectScope w ["finalizer"] "finalizer"
+      "Atomic workflows cannot register cancellation finalizers. Move cleanup to the owning process."
+
+/-- Shared text boundary for linking, reference execution and HTTP admission. -/
+def checkScopes (w : Workflow input result) : Except String Unit :=
+  w.validateScopes.mapError toString
+
+end Workflow
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where

@@ -763,6 +763,42 @@ be dedicated to the deployment's single logical scope. Grant the host access
 only to trusted sources. The binding neither provisions the writer's schema
 nor filters a shared table by tenant.
 
+Declare each external schema once. Put it in the query catalog and bind
+it with `readTable` under `Infrastructure.readTables?`. Only the service's
+own mutable roots need entity modules and seed imports. Register the
+resulting `CatalogQuery` in `Application.queries`.
+
+These excerpts from [Picking](../Examples/Picking.lean) show the three
+steps. Group quantities before checking stock so two lines for one SKU
+consume their combined demand. Apply the top-50 cutoff after eligibility.
+
+```lean
+def db := catalog [Assignment, Purchase, Line, Stock]
+
+def tables := [
+  readTable Assignment "picking_assignment" [fun a => a.order_id],
+  readTable Line "picking_line" [fun line => line.id],
+  readTable Stock "picking_stock" [fun s => s.location, fun s => s.sku]]
+
+def demand := relation db fun p : Ticket => {
+  from l in Line where l.order_id == p.orderId
+  groupBy { sku := l.sku } into g
+  aggregate { sku := g.sku, quantity := sum(l.quantity) }
+}
+
+-- The full example correlates demand, stock and order state in pickList.
+def page := orderedView pickList fun root => {
+  from p in root.picks
+  orderBy p.priority desc p.orderId asc
+  take 50
+  select { orderId := p.orderId, priority := p.priority }
+}
+```
+
+Use [the Lean snapshot checks](../Examples/Proofs/Picking.lean) while editing.
+They exercise the inner relation and deployment links. The [live HTTP test](../../rust/examples/fulfillment/remainder.py)
+also exercises the view and the database read budget.
+
 The [PostgreSQL adapter](../../rust/src/plan/query/tables.rs) quotes direct
 column names and selects the ledger and all required tables in one statement.
 Each invocation sees a single committed snapshot. The table key determines
@@ -781,8 +817,26 @@ then ascending UTF-16 ordinal order ID. A stable sort preserves equal keys.
 `take? := some 50` selects a prefix before the response budget is charged.
 A plain response limit alone still rejects oversized responses.
 
-The current physical plan acquires bounded snapshots and executes the
-query and sort in Rust. The C# [ranked compiler](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.RankedCandidates.cs)
+For a catalog with external tables and one text parameter, the adapter
+can restrict each source before transfer. It follows leading equalities
+through direct projections and correlated bindings. In this example,
+location selects assignments and stock. The assignments' unique order IDs
+select order documents and lines. A materialized CTE shares the filtered
+assignments within one statement. Native equality admits index candidates
+and ordinal equality checks exact text, including on insensitive collations.
+This works for ordinary reads and publication alike.
+
+Every occurrence of each source must prove a compatible restriction.
+An unconstrained scan, a computed lookup key or a composite owner key
+needed for correlation keeps the bounded full snapshot. The cap counts
+all acquired candidates before ranking. It never licenses returning a
+partial answer. PostgreSQL may still scan many more rows. Index
+the location and lookup columns, keep table statistics current after bulk
+loads and inspect the executed plan, especially for externally defined views.
+
+The Rust evaluator still executes the query and sort. The C# [physical executor](../../src/Cohesive.Relations/Acquisition/RelationQueryPhysicalExecutor.cs)
+can deduplicate and batch relationship keys across multiple sources.
+The single-authority adapter here uses one SQL statement. The C# [ranked compiler](../../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.RankedCandidates.cs)
 and [tests](../../src/Cohesive.Tests/Postgres/PostgresRankedCandidateTests.cs)
 show when candidate pruning can preserve multiplicity, missing groups and
 aggregates. The [SQLite compiler](../../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)

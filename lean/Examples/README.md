@@ -64,6 +64,11 @@ assumptions under which the selected resources discharge all five obligations.
 See [running both examples](../../rust/examples/REALIZATION.md) for prerequisites,
 verification commands and the limits of the local adapters.
 
+[Ranked picking](Picking.lean) combines an order ledger with three external
+read tables. Follow [the registration and ordering example](../design/Storage.md#read-a-ranked-page-from-live-tables)
+and run `lake build Examples.Proofs.Picking` from `lean/` to check grouped
+demand, stock loss and an unknown location locally.
+
 [History](History.lean) adds a [controlled PostgreSQL import](../design/Storage.md#import-an-immutable-batch)
 to the [ranked picking service](Picking.lean). Each staged ticket supplies one
 assignment and one line, with a shared checkpoint.

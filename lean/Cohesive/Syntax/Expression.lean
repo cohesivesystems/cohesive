@@ -15,7 +15,10 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
     let node ← whnf cursor
     if node.isAppOf ``Shape.nil then break
     unless node.isAppOfArity ``Shape.field 3 do
-      throwError "field lookup requires a concrete shape"
+      -- The enclosing term may still be inferring the receiver from the
+      -- application or from a later argument. Let unification finish first.
+      if node.hasExprMVar then tryPostpone
+      throwError "cannot resolve field '{field}' until the receiver has a concrete shape"
     let #[name, k, rest] := node.getAppArgs | unreachable!
     let .lit (.strVal key) ← whnf name | throwError "expected a literal field name"
     if key == field then

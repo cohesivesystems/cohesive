@@ -217,26 +217,29 @@ pub(crate) fn statement(q: &QueryPlan, tables: &[ReadTable]) -> Check<Option<Str
 
 /// Restrict the four-column snapshot only when every occurrence is covered.
 /// Preserve source order, validation and all logical operators in the evaluator.
-pub(crate) fn page_statement(
+pub(crate) fn keyed_statement(
     q: &QueryPlan,
     tables: &[ReadTable],
-    page: &PagePublication,
     placements: &[Placement],
     scope: &str,
 ) -> Check<Option<String>> {
-    let Some(parent) = tables.iter().find(|t| t.subject == page.subject) else {
-        return Ok(None);
-    };
-    let scans = q.page_scans(page, parent);
+    let scans = q.keyed_scans(tables, None);
+    // A physical owner name must identify exactly one input contract.
+    for scan in scans.iter().flatten() {
+        if let Impact::Through { parent, .. } = scan
+            && tables.iter().filter(|t| t.table == *parent).count() != 1
+        {
+            return Ok(None);
+        }
+    }
     snapshot(q, tables, Some((&scans, placements, scope)))
 }
 
 type Restrictions<'a> = (&'a [Option<Impact>], &'a [Placement], &'a str);
 
 fn restrict(input: Select, route: &Impact, key: Expr) -> Select {
-    let location = |column: Expr| key_equals(column, param("page"));
     match route {
-        Impact::Direct { .. } => input.filter(location(key)),
+        Impact::Direct { .. } => input.filter(key_equals(key, param("page"))),
         Impact::Through {
             parent,
             key: owner,
@@ -244,10 +247,10 @@ fn restrict(input: Select, route: &Impact, key: Expr) -> Select {
             ..
         } => input
             .join(
-                Table::new(parent).in_schema("public").alias("o"),
+                Table::new(parent).alias("o"),
                 key.binary_text().eq(col("o", owner).binary_text()),
             )
-            .filter(location(col("o", page))),
+            .filter(col("o", page).binary_text().eq(param("page"))),
         Impact::All => unreachable!("unrestricted source"),
     }
 }
@@ -281,6 +284,7 @@ fn snapshot(
     restrictions: Option<Restrictions<'_>>,
 ) -> Check<Option<String>> {
     let mut branches = Vec::new();
+    let mut owners = Vec::new();
     for (slot, e) in q.source_slots().enumerate() {
         let table = tables.iter().find(|t| t.subject.id == e.id);
         let source = Table::new(table.map_or("entities", |t| t.table.as_str()))
@@ -297,7 +301,7 @@ fn snapshot(
             else {
                 return Ok(None);
             };
-            if table.is_none() {
+            let Some(t) = table else {
                 if column != &e.identity {
                     return Ok(None);
                 }
@@ -309,11 +313,28 @@ fn snapshot(
                 }
                 branches.push(input);
                 continue;
-            }
+            };
             if column == &e.identity {
                 return Ok(None);
             }
-            input = restrict(input, route, col("s", column));
+            if routes
+                .iter()
+                .flatten()
+                .any(|r| matches!(r, Impact::Through {parent, ..} if parent == &t.table))
+            {
+                // A summary view can be expensive. Evaluate it once for all
+                // dependent lookups. Keep native equality inside the CTE for
+                // index selection, then enforce ordinal equality on both uses.
+                let mut candidates = input.filter(col("s", column).eq(param("page")));
+                for field in stored_fields(e).chain(t.scaled.iter().map(|s| &s.precise)) {
+                    candidates = candidates.column(col("s", field));
+                }
+                owners.push(Cte::Materialized(t.table.clone(), candidates));
+                input = Select::from(Table::new(&t.table).alias("s"))
+                    .filter(col("s", column).binary_text().eq(param("page")));
+            } else {
+                input = restrict(input, route, col("s", column));
+            }
         }
         let Some(t) = table else { continue };
         let names: Vec<_> = stored_fields(e).collect();
@@ -367,7 +388,7 @@ fn snapshot(
         .order_by(field("root").binary_text())
         .order_by(field("ordinal"))
         .limit(param("limit"))
-        .compile(Dialect::Postgres)
+        .compile_with(Dialect::Postgres, &owners)
         .map_err(|e| e.to_string())?;
     if template.parameters()
         != [

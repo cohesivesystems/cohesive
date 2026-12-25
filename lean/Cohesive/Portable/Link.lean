@@ -83,6 +83,7 @@ private def createSymbol {root : Entity s} (c : IR.Create root) : Except String 
 -- Turn the structured body into an inspectable process. Branch order is
 -- canonical. Scope and endpoint names never enter the task definitions.
 private structure ContractUse where
+  owner : String
   children : List Symbol := []
   keys : List String := []
   outcomes : List String := []
@@ -216,7 +217,8 @@ private def task (symbols : Symbols) : Workflow.Task input → FlowM IR.Process.
     return .invokeTransition target (← inputField key) args
 
 private def predicate (test : Expr input .nil flag) : FlowM (IR.Process.Test .flag) := do
-  if (Arithmetic.expression test).isSome then throw "workflow arithmetic requires overflow evidence"
+  if (Arithmetic.expression test).isSome then
+    throw s!"{(← get).owner}: workflow arithmetic requires overflow evidence in a guard. Compare fields directly, compute a checked value in the fetched relation, or move the calculation into a verified transition."
   IR.Expression.lower (fun p => inputField p) (fun _ => throw "unsupported workflow expression")
     (fun _ => throw "workflow enum predicate requires catalog support") test
 
@@ -372,12 +374,12 @@ private def linkOwned (params : Schema) (out : EnumSchema) (target : IR.Ref)
     (durability : IR.Process.WorkflowDurability) (expectedResult : Option (IR.Ref × Wire.Layout))
     (entry : FlowM (IR.Process.Flow out)) (labels : List String)
     (block : Fin labels.length → FlowM (IR.Process.Flow out)) : FlowM Unit := do
-    let (child, uses) ← ofExcept (entry.run {})
+    let (child, uses) ← ofExcept (entry.run {owner := target.id})
     unless uses.children.isEmpty do throw "nested owned child"
     let mut completions := uses.completions
     let mut blocks := #[]
     for i in List.finRange labels.length do
-      let (body, usage) ← ofExcept ((block i).run {})
+      let (body, usage) ← ofExcept ((block i).run {owner := target.id})
       unless usage.children.isEmpty do throw "nested owned child"
       completions := usage.completions ++ completions
       blocks := blocks.push (labels[i], body)
@@ -433,10 +435,10 @@ private def flow (symbols : Symbols) (scope : Scope) :
       throw "require child must be the only statement in a partitioned parallel for"
     -- Compare the full referenced definition after all workflow declarations
     -- have been collected. Its private fields never enter the parent's scope.
-    let (child, uses) ← ofExcept ((flow symbols {} entry).run {})
+    let (child, uses) ← ofExcept ((flow symbols {} entry).run {owner := ref.id})
     unless uses.children.isEmpty do throw "nested child workflows are unsupported"
     let continuations ← (List.finRange labels.length).mapM fun i => do
-      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {})
+      let (body, usage) ← ofExcept ((flow symbols {} (block i)).run {owner := ref.id})
       unless usage.children.isEmpty do throw "nested child workflows are unsupported"
       pure (labels[i], body)
     let blocks := continuations.mergeSort (fun a b => a.1 ≤ b.1)
@@ -627,6 +629,20 @@ private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
     let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
   | _ => throw "expected a cancellation decision, correction or exit"
 
+-- Preserve the exact coverage checks, but report the difference in declaration
+-- order. Successful linking does not build a diagnostic or a second symbol table.
+private def checkCoverage (w : Workflow input result) (kind : String)
+    (declared observed : List String) : Except String Unit := do
+  let used := observed.eraseDups
+  if declared.mergeSort == used.mergeSort then return
+  let missing := declared.filter (!used.contains ·)
+  let extra := used.filter (!declared.contains ·)
+  let reason := if missing.isEmpty && extra.isEmpty then "duplicate declarations"
+    else String.intercalate ", " <|
+      (if missing.isEmpty then [] else [s!"unused {missing}"]) ++
+      (if extra.isEmpty then [] else [s!"undeclared {extra}"])
+  throw s!"{w.source} {w.id}@{w.revision} [workflow.{kind}] {kind} mismatch, {reason}"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -634,7 +650,7 @@ private def lowerWorkflow (symbols : Symbols) :
     let labels := w.continuations.map Prod.fst
     unless labels.all Get.validPartition && labels.eraseDups.length == labels.length do
       throw s!"{w.id}: invalid or duplicate continuation"
-    let (entry, initial) ← (flow symbols {} w.body).run {}
+    let (entry, initial) ← (flow symbols {} w.body).run {owner := s!"{w.source} ({w.id}@{w.revision})"}
     let mut use := initial
     let mut graph : Std.TreeMap String (List String) := {}
     let mut joins : Std.TreeMap String IR.Process.JoinPolicy := {}
@@ -670,11 +686,10 @@ private def lowerWorkflow (symbols : Symbols) :
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
     let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []
-    unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
-        (input.shape.names.mergeSort == (use.keys ++ externallyUsed).eraseDups.mergeSort) do
-      throw s!"{w.id}: invalid workflow inputs"
-    unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
-      throw s!"{w.id}: every workflow result case must occur in the body"
+    if let some field := input.shape.names.find? (!Get.validPartition ·) then
+      throw s!"{w.source} {w.id}@{w.revision} [workflow.inputs] Invalid input name '{field}'"
+    checkCoverage w "inputs" input.shape.names (use.keys ++ externallyUsed)
+    checkCoverage w "outcomes" (result.cases.map Prod.fst) use.outcomes
     for target in use.sends do
       unless blocks.any (fun (label, block) => label == target && (block matches .done _)) do
         throw "participant.expectedReturn"
@@ -1078,7 +1093,7 @@ def Application.lowerChecking (app : Application) (privateRefs : List Handler) :
   for group in app.entities do
     if roots.contains group.root.id then throw s!"duplicate entity '{group.root.id}'"
     roots := roots.insert group.root.id
-    if group.transitions.isEmpty then throw s!"{group.root.id}: expected at least one transition"
+    if group.transitions.isEmpty then throw s!"{group.root.id}: expected at least one transition. For an external read-only source, use catalog and readTable without adding it to Application.entities."
     let (d, stateEnums) ← (group.lowerState app.partition).run {}
     let mut transitions := #[]
     contracts ← d.register contracts
