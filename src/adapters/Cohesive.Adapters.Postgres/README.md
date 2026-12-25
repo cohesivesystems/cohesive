@@ -1447,6 +1447,33 @@ collations, foreign keys, checks and schema initialization in the storage declar
 Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
 across typed repository lookups. The registration retains the host's explicit authority.
 
+### Check create mappings on an existing database
+
+An inherited `orders` table can have a global primary key on `order_id` while the atomic insert
+requires `ON CONFLICT (tenant, order_id)`. Use the existing conventions with canonical field names
+and override just the exception.
+
+```csharp
+var rows = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, "Id", "Tenant");
+bindings.Entity(orders, rows.For(orders, "public", "orders").Identity(x => x.Id, "order_id").Build());
+bindings.Entity(lines, rows.For(lines, "public", "lines").Build());
+
+// After migrations, on a command from registration.PrepareAtomic(...)
+await command.ValidateCreateMappingsAsync(cancellationToken);
+```
+
+Preparation remains offline. Staged imports run this check at startup before creating the job table.
+Other hosts opt in after their migrations. Only creation transitions contribute tables. The catalog
+check covers mapped column types, required inputs and the exact conflict columns. Key order and
+included columns may differ. A partial, expression or deferred key cannot supply the required
+immediate uniqueness. A matching deferred key also conflicts with a valid immediate one.
+
+On `postgres.schema.keyMismatch`, inspect the table and conflict columns in the diagnostic.
+Review a scoped unique index with the schema owner. The SDK never substitutes an ID-only conflict
+target or installs an index. A global primary key can still reject another tenant's duplicate ID.
+The check describes one catalog snapshot. Permissions, other constraints, triggers and later schema
+changes can still reject writes.
+
 ### Publish a per-input index on request
 
 By default the hosted worker finishes the first generation before startup returns. For a service
