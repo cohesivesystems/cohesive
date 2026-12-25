@@ -260,6 +260,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.Sdk.Cli", "src\Coh
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.IrAnalyzer", "eng\ir-analyzer\Cohesive.IrAnalyzer.csproj", "{66246ED8-11FE-4D95-938C-D428665D41F9}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cohesive.Adapters.MongoDB", "src\adapters\Cohesive.Adapters.MongoDB\Cohesive.Adapters.MongoDB.csproj", "{FA2477A4-B924-4BFC-B12F-EE80AEC57474}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -1734,6 +1736,18 @@ Global
 		{66246ED8-11FE-4D95-938C-D428665D41F9}.Release|x64.Build.0 = Release|Any CPU
 		{66246ED8-11FE-4D95-938C-D428665D41F9}.Release|x86.ActiveCfg = Release|Any CPU
 		{66246ED8-11FE-4D95-938C-D428665D41F9}.Release|x86.Build.0 = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|x64.Build.0 = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Debug|x86.Build.0 = Debug|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|x64.ActiveCfg = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|x64.Build.0 = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|x86.ActiveCfg = Release|Any CPU
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -1819,5 +1833,6 @@ Global
 		{E403D355-CFD4-5F70-8E6B-6F78DB09D839} = {5751A714-1C63-4459-AE6F-B239AFE570E4}
 		{7700EE02-CE25-44F5-A6DD-4BDFBA5CC00A} = {5751A714-1C63-4459-AE6F-B239AFE570E4}
 		{66246ED8-11FE-4D95-938C-D428665D41F9} = {7525B257-249C-EE79-B10A-65D0BC27ABA9}
+		{FA2477A4-B924-4BFC-B12F-EE80AEC57474} = {E43C7668-D288-496F-90C4-887287F717D4}
 	EndGlobalSection
 EndGlobal

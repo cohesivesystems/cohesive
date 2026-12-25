@@ -94,6 +94,13 @@ internal sealed class SdkLookup
         if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
             hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
             return source;
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Adapters.Postgres" &&
+            (hit.Member.Name == "PostgresPerInputIndex" || hit.Member.ContainingType?.Name == "PostgresPerInputIndex")))
+            return "See cohesive learn typed-capture or MCP learn(topic: typed-capture, full: true). " +
+                "WatchMapped binds a direct page key. WatchMappedThrough binds both the child and its mutable owner. " +
+                "Use the same PostgreSQL reader and data source. " +
+                SdkCatalog.FindExample(name.Equals("WatchMapped", StringComparison.OrdinalIgnoreCase)
+                    ? "WatchMapped" : "WatchMappedThrough").Code;
         const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
             "ProcessQuery.Match, PrepareAtomic and MapAtomicPost. " + source;
         if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is

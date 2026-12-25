@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <None Update="machine-replay.md" Pack="true" PackagePath="/" />
+    <None Update="relation-writes.md" Pack="true" PackagePath="/" />
     <None Update="transition-admission.md" Pack="true" PackagePath="/" />
     <None Update="caller-authorization.md" Pack="true" PackagePath="/" />
   </ItemGroup>
