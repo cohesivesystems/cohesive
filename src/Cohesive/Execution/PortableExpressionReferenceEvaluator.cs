@@ -401,6 +401,14 @@ internal sealed class PortableExpressionReferenceEvaluator
             : conditional.IfFalse,
         context);
 
+    PortableExpressionValue EvaluateCoalesce(CallExpr call, PortableExpressionEvaluationContext context)
+    {
+        var value = Evaluate(call.Arguments[0], context);
+        return value.State is PortableValueState.Null or PortableValueState.Absent or PortableValueState.Missing
+            ? Evaluate(call.Arguments[1], context)
+            : value;
+    }
+
     PortableExpressionValue EvaluateCall(CallExpr call, PortableExpressionEvaluationContext context)
     {
         if (!ExprSemanticsCatalog.Default.TryGetFunction(call.Function, out var definition)
@@ -412,6 +420,7 @@ internal sealed class PortableExpressionReferenceEvaluator
         }
         return call.Function switch
         {
+            ExprFunctionNames.Coalesce => EvaluateCoalesce(call, context),
             ExprFunctionNames.RequireValue => PortableExpressionValue.Concrete(
                 Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)),
             ExprFunctionNames.Contains => EvaluateContains(call, context),
