@@ -109,6 +109,8 @@ inductive Flow (Next : Type) where
   | choice : Expr String → Next → Next → Flow Next
   /-- Exact text comparison with fallback. -/
   | «match» : String → String → Next → Next → Flow Next
+  /-- Labeled branches. Keep the inline task fork discriminator unambiguous. -/
+  | scheduledFork (branches : List ScheduledBranch) (limits : WorkLimits) (join : String)
   /-- Independent branches and their reciprocal join. -/
   | fork (branches : List Branch) (limits : WorkLimits) (join : Join Next)
   deriving Lean.ToJson

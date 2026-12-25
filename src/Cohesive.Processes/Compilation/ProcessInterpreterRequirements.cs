@@ -107,6 +107,9 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve fork membership, join decisions, child identity, cancellation, and outcome lineage.</summary>
     public static ProcessInterpreterRequirementKey ForkJoinChildLineage { get; } = Guarantee("forkJoinChildLineage");
 
+    /// <summary>Interrupt sibling tokens on a winning wait and drain admitted work on normal scope exit.</summary>
+    public static ProcessInterpreterRequirementKey ScopedEventHandlers { get; } = Guarantee("scopedEventHandlers");
+
     /// <summary>Enforce authored finite item, concurrency, capacity, recurrence, and progress boundaries.</summary>
     public static ProcessInterpreterRequirementKey BoundedWorkAndRecurrence { get; } = Guarantee("boundedWorkAndRecurrence");
 
@@ -155,6 +158,7 @@ public static class ProcessInterpreterGuarantees
         SettledRequestResult,
         ExternalEffectDelivery,
         ForkJoinChildLineage,
+        ScopedEventHandlers,
         BoundedWorkAndRecurrence,
         DefinitionAndWorkerEvolution,
         StatusTraceAndExplain,
@@ -399,6 +403,9 @@ public static class ProcessInterpreterRequirementCollector
 
         AddWhen(ProcessInterpreterGuarantees.SettledRequestResult,
             plan.Definition.Nodes.Where(static node => node is RequestProcessNode { SettledResult: not null }));
+
+        AddWhen(ProcessInterpreterGuarantees.ScopedEventHandlers,
+            plan.Definition.Nodes.Where(static node => node is JoinProcessNode { Policy.Mode: ProcessJoinMode.EventScope }));
 
         AddWhen(ProcessInterpreterGuarantees.ParallelReceiptCancellation,
             plan.Definition.Nodes.OfType<JoinProcessNode>().Where(join => join.OnCancellation != null));

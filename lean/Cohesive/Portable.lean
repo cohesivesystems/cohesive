@@ -1,3 +1,4 @@
+import Cohesive.Portable.EventScope
 import Cohesive.Syntax.Entity
 import Cohesive.Syntax.Shape
 import Cohesive.Syntax.Query

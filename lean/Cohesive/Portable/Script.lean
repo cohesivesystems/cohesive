@@ -982,20 +982,29 @@ def waitWhen (signal : Ref) (enabled : Path i flag) (due : Path i integer)
     (field : enabled.directName.isSome := by rfl) : Script i r Unit :=
   waitWithGuard signal due retentionMs timeout (some {fields := [enabled.directName.get field]}) direct
 
-/-- Start named branches under an all-join. Each successful branch points to
-one shared join. A failure exits through its own edge. The default permits
-all branches to start at once. -/
-def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit :=
+private def scheduled (policy : JoinPolicy) (branches : List (String × Script i r Unit)) : Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
     let joinId := label ++ "_join"
-    let arrive : Unit → Block i r := fun _ _ => pure (joinId, .effect (.join {} next), .empty)
+    let arrive : Unit → Block i r := fun _ _ => pure (joinId, .effect (.join policy next), .empty)
     let mut entries := []
     for (name, branch) in branches do
       let entry ← edge (branch.lower arrive) (label ++ s!"_b{name.length}_{name}")
       entries := {id := name, entry : ScheduledBranch} :: entries
     let n := branches.length
-    return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId), .empty)⟩
+    let capacity := if policy.mode matches .eventScope _ then n else 1
+    return (label, .effect (.fork entries.reverse ⟨n, n, n, capacity, []⟩ joinId), .empty)⟩
+
+/-- Start named branches under an all-join. Successful branches share a single exit. -/
+def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit :=
+  scheduled {} branches
+
+/-- Own one serial subscription per handler. Each starts with awaitMatch. A further
+awaitMatch after additional work rearms that handler until the body finishes. -/
+def eventScope (body : String × Script i r Unit)
+    (handlers : List (String × HandlerMode × Script i r Unit)) : Script i r Unit :=
+  scheduled { mode := .eventScope (handlers.map fun (id, mode, _) => (id, mode)), failure := .failFast }
+    (body :: handlers.map fun (id, _, run) => (id, run))
 
 end Script
 

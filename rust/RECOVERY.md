@@ -1073,6 +1073,40 @@ request, without an automatic stack of prior reversals. The live test
 `live_request_cancellation` exercises both reply orderings, retries,
 restart, bad acknowledgements and unresolved calls.
 
+## Scoped event handlers
+
+[DurableEventScope](../lean/Examples/DurableEventScope.lean) deploys the
+[review example](../lean/Examples/Proofs/EventScope.lean). A scheduled fork and
+its reciprocal event-scope join compile into one serial suspension. The
+deployment profile requires the `+event-scope/1` extension exactly when the
+linked application contains a scope. Each
+branch owns private, acyclic continuations within the workflow's 64-block
+budget. The dispatcher freezes absolute input deadlines on entry. A scoped
+signal wait may omit a fallback timer because the owner can close it.
+
+Call `workflow_destinations` to discover the active signal addresses. Pass
+the returned opaque registration, exact instance, contract revision, stable
+emission ID and payload to `deliver_interaction`. The registration identifies
+one wait occurrence. Firing a reminder leaves sibling addresses valid. The next
+wait in the same branch receives a fresh address. A stale address, disabled
+guard or changed duplicate fails delivery. Within retention, an exact retry
+returns its buffered, consumed or superseded disposition.
+
+The ordinal-zero outbox row holds the frozen plan, inbox and observed rounds.
+Under its lock each round advances at most one step per branch. A due interrupt
+wins over body completion. Ties use ordinal branch identity and the normal
+AwaitMatch rules. An interrupt cancels siblings before cleanup. Body completion
+closes idle subscriptions and drains accepted handlers without rearming them.
+The stored winner can therefore precede the final round. Recovery replays the
+recorded times and inputs against the original plan before leaving the join.
+
+This profile admits typed signals, timers and durable cuts. Nested forks,
+inbound request obligations, child execution and arbitrary effects inside the
+scope fail admission. See the [decision](../docs/decisions/scoped-event-handlers.md)
+for the C# and Lean boundaries. The isolated `live_scoped_handlers` test
+reopens the deployment between dispatches and verifies the journal and
+terminal results for completion, interruption and parent cancellation.
+
 ## Bounded AwaitMatch
 
 [DurableMatch](../lean/Examples/DurableMatch.lean) shows a required serial
@@ -1110,7 +1144,7 @@ unused branches, including invalid collection projections. Replay verifies
 the frozen expressions and deadlines against the original observations
 and checks the winner at the recorded decision time.
 
-* Declare up to 16 alternatives including at least one absolute timer.
+* Outside an event scope, declare up to 16 alternatives including at least one absolute timer.
   Deadlines are positive Unix milliseconds. Input-only expressions are
   checked at admission, including the 24-hour horizon. A deadline that
   depends on an earlier result must be within 24 hours of registration.

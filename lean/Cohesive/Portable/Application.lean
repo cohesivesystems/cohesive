@@ -785,6 +785,7 @@ def Workflow.checkLocal (limits : IR.Process.WorkLimits) (join : IR.Process.Join
   unless join.failure == .excludeFailed && join.cancellation == .awaitRemaining &&
       join.order == .branchIdentity && join.winners.isNone && join.onCancellation.isNone do
     throw "unsupported local join policy"
+  if join.mode matches .eventScope _ then throw "event scope requires scheduled branches"
   let need := join.mode.threshold count
   if need == 0 || need > count then throw "invalid join threshold"
 

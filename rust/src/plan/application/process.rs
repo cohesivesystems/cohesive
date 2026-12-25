@@ -20,7 +20,10 @@ mod inbound;
 mod recurrence;
 mod reply;
 use joins::RoundPolicy;
+mod event_scope;
 mod selection;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use event_scope::{BoundScope, ScopeJournal};
 #[cfg(all(feature = "databases", unix))]
 pub(crate) use selection::{Bound as MatchPlan, Snapshot};
 mod suspension;
@@ -125,7 +128,9 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::ProtocolTurn(..)
+            Flow::ScheduledFork { .. }
+            | Flow::Join { .. }
+            | Flow::ProtocolTurn(..)
             | Flow::SendExchange(..)
             | Flow::CompleteRecord { .. }
             | Flow::Request { .. }
@@ -481,6 +486,9 @@ impl<'a> Compiler<'a> {
         let threshold = match policy.mode {
             JoinMode::All => n,
             JoinMode::Any => 1,
+            JoinMode::EventScope { .. } => {
+                return Err("event scope requires a scheduled fork".into());
+            }
             JoinMode::RequiredCount { count } => {
                 usize::try_from(count).map_err(|_| "join threshold exceeds host size")?
             }
@@ -886,6 +894,9 @@ impl<'a> Compiler<'a> {
                 let plan = recurrence::Plan::compile(self.input, *spec)?;
                 return Ok(Node::External(Box::new(External::Repeat(Box::new(plan)))));
             }
+            Flow::ScheduledFork { .. } | Flow::Join { .. } => {
+                return Err("unpaired scheduled scope".into());
+            }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
             Flow::SendSignal { .. } => {
                 return Err("signal requires a serial durable workflow".into());
@@ -1137,9 +1148,47 @@ impl Process {
         if coordinator && !matches!(entry, Flow::Fetch(..)) {
             return Err("journal coordinator requires an initial fetch".into());
         }
-        let entry = compiler.flow(entry)?;
         let mut blocks = BTreeMap::new();
-        for (label, body) in self.continuations {
+        let mut remaining = self.continuations;
+        let scopes = remaining
+            .iter()
+            .filter(|(_, b)| matches!(b, Flow::ScheduledFork { .. }))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let entry = if !scopes.is_empty() || matches!(entry, Flow::ScheduledFork { .. }) {
+            if !durable
+                || self.atomic_isolation.is_some()
+                || remaining.len() > suspension::MAX_BLOCKS
+            {
+                return Err("event scope requires bounded durable execution".into());
+            }
+            // Consume private labels before the ordinary serial compiler can
+            // bind a transfer into a branch or its join.
+            let mut raw = BTreeMap::new();
+            for (label, body) in remaining.drain(..) {
+                if !valid_id(&label) || raw.insert(label, body).is_some() {
+                    return Err("invalid or duplicate continuation".into());
+                }
+            }
+            let compile_scope = |fork, raw: &mut BTreeMap<String, Flow>| -> Check<Node> {
+                let plan = event_scope::Plan::compile(fork, raw, &self.input)?;
+                Ok(Node::External(Box::new(External::Scope(Box::new(plan)))))
+            };
+            let root = if matches!(entry, Flow::ScheduledFork { .. }) {
+                compile_scope(entry, &mut raw)?
+            } else {
+                compiler.flow(entry)?
+            };
+            for label in scopes {
+                let fork = raw.remove(&label).ok_or("nested event scope")?;
+                blocks.insert(label, compile_scope(fork, &mut raw)?);
+            }
+            remaining.extend(raw);
+            root
+        } else {
+            compiler.flow(entry)?
+        };
+        for (label, body) in remaining {
             if !valid_id(&label) || blocks.insert(label, compiler.flow(body)?).is_some() {
                 return Err("invalid or duplicate child continuation".into());
             }

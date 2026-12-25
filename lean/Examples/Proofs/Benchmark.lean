@@ -116,6 +116,7 @@ theorem admission_cannot_waive_workflow (d : Infra.Deployment)
     (required : w.durability = .required) (localQueue : d.infrastructure.processes = .hostLocal) :
     .workflowDurabilityUnavailable ⟨w.id, w.revision⟩ ∈ d.diagnostics := by
   apply List.mem_append_right
+  apply List.mem_append_left
   apply List.mem_filterMap.mpr
   exact ⟨.pack w, declared, by simp [required, localQueue]; rfl⟩
 

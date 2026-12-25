@@ -376,7 +376,8 @@ impl PostgresDeployment {
         } else {
             infra::DEPLOYMENT
         };
-        if spec.profile != profile
+        let scoped = spec.profile.strip_suffix(infra::EVENT_SCOPE_EXTENSION);
+        if scoped.unwrap_or(&spec.profile) != profile
             || value["infrastructure"] != json!(spec.infrastructure)
             || value["witnesses"] != json!(spec.witnesses)
         {
@@ -404,6 +405,14 @@ impl PostgresDeployment {
             Some(plan) => Application::for_publication(program.as_bytes(), &plan.query)?,
             None => Application::load(program.as_bytes())?,
         };
+        if scoped.is_some()
+            != app
+                .ops
+                .iter()
+                .any(|op| matches!(&op.action,super::Action::Workflow(w) if w.has_event_scope()))
+        {
+            return Err("deployment profile disagrees with event scope requirements".into());
+        }
         if app.service.is_some()
             && (!spec.materialized_gets.is_empty()
                 || spec.stream_gets.is_some()

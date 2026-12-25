@@ -1264,6 +1264,15 @@ pub(in crate::plan) mod process {
         pub(in crate::plan) capacity_domains: Vec<(String, u64)>,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) enum HandlerMode {
+        #[serde(rename = "interrupting")]
+        Interrupting,
+        #[serde(rename = "nonInterrupting")]
+        NonInterrupting,
+    }
+
     #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub(crate) enum JoinMode {
@@ -1271,6 +1280,10 @@ pub(in crate::plan) mod process {
         All,
         #[serde(rename = "any")]
         Any,
+        #[serde(rename = "eventScope")]
+        EventScope {
+            handlers: Vec<(String, HandlerMode)>,
+        },
         #[serde(rename = "requiredCount")]
         RequiredCount { count: u64 },
     }
@@ -1939,12 +1952,23 @@ pub(in crate::plan) mod process {
         Rollback(String, Box<Self>),
         #[serde(rename = "saga")]
         Saga(Isolation, Box<Self>, Isolation, Box<Self>, Box<Self>),
+        #[serde(rename = "scheduledFork")]
+        ScheduledFork {
+            branches: Vec<ScheduledBranch>,
+            limits: WorkLimits,
+            join: String,
+        },
         #[serde(rename = "sendExchange")]
         SendExchange(
             ExchangePort,
             std::collections::BTreeMap<String, Arg>,
             Continuation,
         ),
+        #[serde(rename = "join")]
+        Join {
+            policy: JoinPolicy,
+            next: Continuation,
+        },
         #[serde(rename = "completeRecord")]
         CompleteRecord {
             response: Response,
@@ -4578,6 +4602,7 @@ pub(crate) mod infra {
     pub(crate) const FLOW_BATCH_LIMIT: u64 = 1024;
     pub(crate) const FLOW_DELAY_LIMIT: u64 = 60000;
     pub(crate) const DEPLOYMENT: &str = "postgres-serial/15";
+    pub(crate) const EVENT_SCOPE_EXTENSION: &str = "+event-scope/1";
     pub(crate) const KEYED_PROFILE: &str = "cohesive/keyed-materialization@1";
     pub(crate) const PAGE_PROFILE: &str = "cohesive/incremental-page@1";
     pub(crate) const SCALED_DEPLOYMENT: &str = "postgres-serial/15+scaled-read/1";
@@ -5584,6 +5609,8 @@ pub(crate) mod infra {
         RecoveryStorageMismatch,
         #[serde(rename = "schedulerUnavailable")]
         SchedulerUnavailable,
+        #[serde(rename = "scopedHandlersUnavailable")]
+        ScopedHandlersUnavailable(Target),
         #[serde(rename = "serializedCommandsUnavailable")]
         SerializedCommandsUnavailable,
         #[serde(rename = "serverVersion")]

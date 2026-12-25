@@ -49,7 +49,7 @@ private def names : List Name :=
 -- schedules. The browser profile still excludes workflows entirely.
 private def processNames : List Name :=
   [``Process.Binding, ``Process.ValuePath, ``Process.Continuation, ``Process.WorkLimits,
-   ``Process.JoinMode, ``Process.JoinFailure, ``Process.Remaining, ``Process.Arbitration,
+   ``Process.HandlerMode, ``Process.JoinMode, ``Process.JoinFailure, ``Process.Remaining, ``Process.Arbitration,
    ``Process.Winners, ``Process.JoinPolicy, ``Process.ReadPolicy, ``Process.Trigger,
    ``Process.Compensation, ``Process.Outcome, ``Process.Disposition, ``Process.MissingTarget,
    ``Process.Response, ``Process.AwaitSource, ``Process.Clause, ``Process.AwaitPolicy, ``Process.Purpose,
@@ -204,7 +204,7 @@ private def derives (n : Name) : String :=
     else if [``Application.ServiceCall, ``Wire.Runtime.PublicationGuarantee, ``Wire.Runtime.FeedGuarantee, ``Ref, ``DefinitionRef, ``DefinitionPin, ``Cohesive.Storage.IndexUse].contains n then "Clone, PartialOrd, Ord, "
     else if [``Wire.Refinements, ``Wire.Validation, ``Wire.Runtime.Issues,
         ``Wire.Runtime.Observed, ``Wire.Journal.ParentStatus].contains n then "Default, "
-    else if [``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
+    else if [``Process.HandlerMode, ``Cohesive.Infra.Check, ``Isolation, ``Repository, ``Wire.Runtime.ProblemCode, ``Wire.Runtime.InputCode,
         ``Wire.Placement.Limits, ``Wire.Placement.Decision].contains n then "Clone, Copy, "
     else if [``Wire.Runtime.FeedRequirements, ``Process.RowOp, ``Process.RowSelection, ``Process.BoundOperand, ``Wire.Journal.Wait, ``Process.WaitObservation, ``Wire.Journal.Start, ``Wire.Journal.Ticket,
         ``Wire.Journal.ChildRequest, ``Wire.Journal.ChildStep, ``Wire.Journal.Delivery].contains n then "Clone, "
@@ -455,7 +455,7 @@ private def declaration (n : Name) : MetaM String := do
   -- Derive supported scheduler instructions from Effect. Each interpreter
   -- checks its own subset before admission.
   if n == ``Wire.Program.Flow then
-    ctors := ctors ++ [``Process.Effect.completeRecord, ``Process.Effect.invokeOwned, ``Process.Effect.forkOwned, ``Process.Effect.forkProjected, ``Process.Effect.compensationScope, ``Process.Effect.forEachPartition, ``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
+    ctors := ctors ++ [``Process.Effect.join, ``Process.Effect.completeRecord, ``Process.Effect.invokeOwned, ``Process.Effect.forkOwned, ``Process.Effect.forkProjected, ``Process.Effect.compensationScope, ``Process.Effect.forEachPartition, ``Process.Effect.repeatAcrossActivation, ``Process.Effect.durableCut, ``Process.Effect.timer, ``Process.Effect.awaitMatch,
       ``Process.Effect.request, ``Process.Effect.exchange, ``Process.Effect.emitEvent, ``Process.Effect.reply, ``Process.Effect.sendSignal]
   if n == ``Capability && ctors != info.ctors then
     throwError "declare capabilities in wire token order"
@@ -660,6 +660,7 @@ private def infraModule : MetaM String := do
     "pub(crate) const FLOW_BATCH_LIMIT: u64 = " ++ toString Cohesive.Infra.flowBatchLimit ++ ";\n" ++
     "pub(crate) const FLOW_DELAY_LIMIT: u64 = " ++ toString Cohesive.Infra.flowDelayLimit ++ ";\n" ++
     "pub(crate) const DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.deploymentProfile ++ ";\n" ++
+    "pub(crate) const EVENT_SCOPE_EXTENSION: &str = " ++ reprStr Cohesive.Infra.eventScopeExtension ++ ";\n" ++
     "pub(crate) const KEYED_PROFILE: &str = " ++ reprStr Cohesive.Infra.keyedProfile ++ ";\n" ++
     "pub(crate) const PAGE_PROFILE: &str = " ++ reprStr Cohesive.Infra.pageProfile ++ ";\n" ++
     "pub(crate) const SCALED_DEPLOYMENT: &str = " ++ reprStr Cohesive.Infra.scaledDeploymentProfile ++ ";\n" ++

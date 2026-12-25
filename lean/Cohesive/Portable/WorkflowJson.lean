@@ -68,13 +68,19 @@ private def flow : Flow result → Json
 order are semantic. Plain inputs omit the optional refinement extension. -/
 def Document.toWire (doc : Document) : Except String (Ref × Wire.Program.Process Json) := do
   let d := doc.definition
+  let project := fun (block : Flow d.result) => match block with
+    | .effect (.fork branches limits join) =>
+      match d.continuations.lookup join with
+      | some (.effect (.join {mode := .eventScope _, ..} _)) => node (.scheduledFork branches limits join)
+      | _ => flow block
+    | _ => flow block
   let body : Wire.Program.Process Json := {
     source := doc.source
     input := ← lowerWorkflowInput d.input.shape
     refinements? := ← lowerWorkflowRefinements d.input
     outcomes := d.result.cases.map Prod.snd
-    entry := flow d.entry
-    continuations := d.continuations.map fun (label, block) => (label, flow block)
+    entry := project d.entry
+    continuations := d.continuations.map fun (label, block) => (label, project block)
     atomicIsolation? := d.atomicIsolation
     durability? := if d.durability == .required then some .required else none
     recovery := d.recovery

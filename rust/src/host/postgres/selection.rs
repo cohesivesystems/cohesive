@@ -2,8 +2,23 @@
 //! Taking its lock closes the activation snapshot to concurrent arrivals.
 use super::*;
 use crate::host::execution::{self, Computation};
-use crate::plan::application::{MatchPlan, OutboundMessage, Snapshot};
+use crate::plan::application::{BoundScope, MatchPlan, OutboundMessage, ScopeJournal, Snapshot};
 use sqlx::types::Json as Payload;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum Registration {
+    AwaitMatch(MatchPlan),
+    EventScope(BoundScope),
+}
+
+fn restored<T: serde::de::DeserializeOwned + Default>(prior: Option<Json>) -> Result<T> {
+    prior
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|e| e.to_string())
+}
 
 /// One declared message port on a currently open registration. Guards
 /// and arbitration are evaluated at the receiver under its publication lock.
@@ -28,10 +43,10 @@ impl PostgresApplication {
     /// # Errors
     /// Returns a storage error for invalid or unreadable registrations.
     pub async fn workflow_destinations(&self, instance: &str) -> Result<Vec<WorkflowDestination>> {
-        let row = sqlx::query_as::<_, (String, Payload<MatchPlan>)>(
-            "SELECT effect,event->'awaitMatch' FROM cohesive.effect_outbox q
+        let row = sqlx::query_as::<_, (String, Payload<Registration>,Option<Json>)>(
+            "SELECT effect,event,resolution FROM cohesive.effect_outbox q
              JOIN cohesive.invocations i ON i.instance=q.instance CROSS JOIN cohesive.effect_binding
-             WHERE model=$1 AND q.instance=$2 AND ordinal=0 AND NOT done AND event ? 'awaitMatch'
+             WHERE model=$1 AND q.instance=$2 AND ordinal=0 AND NOT done AND (event ? 'awaitMatch' OR event ? 'eventScope')
              AND i.cancel_state='none' AND i.outcome IS NULL AND NOT i.failed",
         )
         .bind(&self.app.revision)
@@ -39,21 +54,32 @@ impl PostgresApplication {
         .fetch_optional(&self.pool)
         .await
         .map_err(database)?;
-        let Some((registration, Payload(plan))) = row else {
+        let Some((registration, Payload(wait), prior)) = row else {
             return Ok(vec![]);
         };
-        Ok(plan
-            .destinations()
-            .map(|(clause, target, shape, requires_reply)| {
-                let (contract, revision) = target.effect_contract();
-                WorkflowDestination {
-                    registration: registration.clone(),
-                    clause: clause.into(),
-                    contract: contract.into(),
-                    revision,
-                    payload: json!(shape),
-                    requires_reply,
-                }
+        let ports = match &wait {
+            Registration::AwaitMatch(plan) => vec![(registration, plan)],
+            Registration::EventScope(scope) => scope
+                .registrations(&restored(prior)?)?
+                .into_iter()
+                .map(|(label, plan)| (format!("{registration}:{label}"), plan))
+                .collect(),
+        };
+        Ok(ports
+            .into_iter()
+            .flat_map(|(registration, plan)| {
+                plan.destinations()
+                    .map(move |(clause, target, shape, requires_reply)| {
+                        let (contract, revision) = target.effect_contract();
+                        WorkflowDestination {
+                            registration: registration.clone(),
+                            clause: clause.into(),
+                            contract: contract.into(),
+                            revision,
+                            payload: json!(shape),
+                            requires_reply,
+                        }
+                    })
             })
             .collect())
     }
@@ -63,8 +89,20 @@ impl PostgresApplication {
         instance: &str,
         step: usize,
         prefix: usize,
-        plan: MatchPlan,
+        registration: Registration,
     ) -> TaskResult<()> {
+        let (due, latest) = match &registration {
+            Registration::AwaitMatch(plan) => (
+                plan.due().ok_or("missing await deadline".to_owned())?,
+                plan.latest_due().unwrap_or(0),
+            ),
+            Registration::EventScope(scope) => (
+                scope
+                    .due(&ScopeJournal::default())?
+                    .ok_or("empty scope".to_owned())?,
+                scope.latest().unwrap_or(0),
+            ),
+        };
         // A captured result can supply a deadline unknown at admission. Check
         // the latest timer once on registration, never against a replay clock.
         let insert = "WITH window_check AS (
@@ -79,10 +117,10 @@ impl PostgresApplication {
         let (valid, inserted) = sqlx::query_as::<_, (bool, bool)>(insert)
             .bind(instance)
             .bind(step as i64)
-            .bind(json!({"awaitMatch":plan}))
+            .bind(Payload(registration))
             .bind(prefix as i64)
-            .bind(plan.due())
-            .bind(plan.latest_due())
+            .bind(due)
+            .bind(latest)
             .fetch_one(&self.pool)
             .await
             .map_err(database)?;
@@ -214,30 +252,41 @@ impl PostgresApplication {
     ) -> Result<()> {
         // Only eligible emissions are buffered. Empty registrations sleep until
         // their first deadline. Read the activation clock after acquiring locks.
-        let select = "SELECT effect,event->'awaitMatch',resolution FROM cohesive.effect_outbox q
+        let select = "SELECT effect,event,resolution FROM cohesive.effect_outbox q
             JOIN cohesive.invocations i ON i.instance=q.instance
             WHERE i.cancel_state='none' AND NOT i.failed AND i.outcome IS NULL
-            AND NOT done AND ordinal=0 AND due_ms IS NOT NULL AND event ? 'awaitMatch'
-            AND (due_ms<=$1 OR resolution IS NOT NULL)
+            AND NOT done AND ordinal=0 AND due_ms IS NOT NULL
+            AND ((event ? 'awaitMatch' AND (due_ms<=$1 OR resolution IS NOT NULL))
+              OR (event ? 'eventScope' AND due_ms<=$1))
             ORDER BY due_ms,effect LIMIT 64 FOR UPDATE SKIP LOCKED";
-        let rows =
-            sqlx::query_as::<_, (String, Payload<MatchPlan>, Option<Payload<Snapshot>>)>(select)
-                .bind(now)
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(database)?;
+        let rows = sqlx::query_as::<_, (String, Payload<Registration>, Option<Json>)>(select)
+            .bind(now)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(database)?;
         if rows.is_empty() {
             return Ok(());
         }
         let at = waits::now_ms(tx).await?;
-        for (effect, Payload(plan), prior) in rows {
-            let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
-            plan.settle(&mut snapshot, at)?;
+        for (effect, Payload(wait), prior) in rows {
+            let (resolution, due) = match wait {
+                Registration::AwaitMatch(plan) => {
+                    let mut snapshot = restored(prior)?;
+                    plan.settle(&mut snapshot, at)?;
+                    (json!(snapshot), None)
+                }
+                Registration::EventScope(scope) => {
+                    let mut journal = restored(prior)?;
+                    let due = scope.advance(&mut journal, at)?;
+                    (json!(journal), due)
+                }
+            };
             sqlx::query(
-                "UPDATE cohesive.effect_outbox SET done=true,resolution=$2 WHERE effect=$1",
+                "UPDATE cohesive.effect_outbox SET done=($3::bigint IS NULL),resolution=$2,due_ms=coalesce($3,due_ms) WHERE effect=$1",
             )
             .bind(effect)
-            .bind(Payload(snapshot))
+            .bind(resolution)
+            .bind(due)
             .execute(&mut **tx)
             .await
             .map_err(database)?;
@@ -283,22 +332,61 @@ impl Computation<PgPool> for Delivery<'_> {
         _: &mut (),
         tx: &mut Transaction<'static, Postgres>,
     ) -> Result<Option<Self::Output>> {
-        let select = "SELECT event->'awaitMatch',resolution,done FROM cohesive.effect_outbox q
+        let (effect, label) = self
+            .registration
+            .split_once(':')
+            .map_or((self.registration, None), |(e, l)| (e, Some(l)));
+        let select = "SELECT event,resolution,done FROM cohesive.effect_outbox q
             JOIN cohesive.invocations i ON i.instance=q.instance CROSS JOIN cohesive.effect_binding
             WHERE model=$1 AND ($2::text IS NULL OR q.instance=$2) AND effect=$3
-            AND ordinal=0 AND event ? 'awaitMatch'
+            AND ordinal=0 AND (event ? 'awaitMatch' OR event ? 'eventScope')
             AND (done OR (i.cancel_state='none' AND NOT i.failed AND i.outcome IS NULL))
             FOR UPDATE OF q,i";
-        let row: Option<(Payload<MatchPlan>, Option<Payload<Snapshot>>, bool)> =
-            sqlx::query_as(select)
-                .bind(&self.app.app.revision)
-                .bind(self.instance)
-                .bind(self.registration)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(database)?;
-        let Some((Payload(plan), prior, done)) = row else {
+        let row: Option<(Payload<Registration>, Option<Json>, bool)> = sqlx::query_as(select)
+            .bind(&self.app.app.revision)
+            .bind(self.instance)
+            .bind(effect)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(database)?;
+        let Some((Payload(wait), prior, done)) = row else {
             return Ok(None);
+        };
+        let plan = match (wait, label) {
+            (Registration::AwaitMatch(plan), None) => plan,
+            (Registration::EventScope(scope), Some(label)) => {
+                let mut journal: ScopeJournal = restored(prior)?;
+                if self
+                    .message
+                    .is_some_and(|m| done || !scope.accepts_message(label, m))
+                    || (done && scope.replay(&journal, None).is_err())
+                {
+                    return Ok(None);
+                }
+                let now = waits::now_ms(tx).await?;
+                let Ok(status) = scope.deliver(
+                    &mut journal,
+                    label,
+                    now,
+                    self.contract,
+                    self.emission,
+                    self.payload.clone(),
+                ) else {
+                    return Ok(None);
+                };
+                if !done && status == "buffered" {
+                    sqlx::query(
+                        "UPDATE cohesive.effect_outbox SET resolution=$2,due_ms=0 WHERE effect=$1",
+                    )
+                    .bind(effect)
+                    .bind(Payload(journal))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(database)?;
+                }
+                return Ok(Some(status));
+            }
+            _ => return Ok(None),
         };
         if self
             .message
@@ -306,7 +394,7 @@ impl Computation<PgPool> for Delivery<'_> {
         {
             return Ok(None);
         }
-        let mut snapshot = prior.map(|v| v.0).unwrap_or_default();
+        let mut snapshot: Snapshot = restored(prior)?;
         if done != snapshot.settled() {
             return Ok(None);
         }

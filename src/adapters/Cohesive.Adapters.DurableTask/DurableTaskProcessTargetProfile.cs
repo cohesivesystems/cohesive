@@ -210,6 +210,7 @@ public static class DurableTaskProcessTargetProfile
                 "recovery-ContinuationRestoration", ["orchestration-history", "canonical-continuation"]),
             UnavailableGuarantee(ProcessInterpreterGuarantees.TransitionReceiptReplay, "external-transition-TransitionReceiptReplay"),
             UnavailableGuarantee(ProcessInterpreterGuarantees.TransitionEffectFencing, "external-transition-TransitionEffectFencing"),
+            UnavailableGuarantee(ProcessInterpreterGuarantees.ScopedEventHandlers, "scope-subscription-lifetime"),
             UnavailableGuarantee(ProcessInterpreterGuarantees.TypedTransitionRejection, "typed-transition-rejection"),
             UnavailableGuarantee(
                 ProcessInterpreterGuarantees.WholeDefinitionAtomicity,
@@ -357,6 +358,7 @@ public static class DurableTaskProcessTargetProfile
                 "recovery-ContinuationRestoration", ["orchestration-history", "canonical-continuation"]),
             ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TransitionReceiptReplay, "external-transition-TransitionReceiptReplay"),
             ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TransitionEffectFencing, "external-transition-TransitionEffectFencing"),
+            ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.ScopedEventHandlers, "scope-subscription-lifetime"),
             ExecutableUnavailableGuarantee(ProcessInterpreterGuarantees.TypedTransitionRejection, "typed-transition-rejection"),
             ExecutableUnavailableGuarantee(
                 ProcessInterpreterGuarantees.WholeDefinitionAtomicity,

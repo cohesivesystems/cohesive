@@ -38,6 +38,7 @@ fn threshold(mode: &JoinMode) -> Option<u64> {
         JoinMode::All => None,
         JoinMode::Any => Some(1),
         JoinMode::RequiredCount { count } => Some(*count),
+        JoinMode::EventScope { .. } => unreachable!("scope rejected during group admission"),
     }
 }
 
@@ -99,6 +100,9 @@ impl Plan {
             }
             _ => unreachable!(),
         };
+        if matches!(mode, JoinMode::EventScope { .. }) {
+            return Err("event scopes require scheduled branches".into());
+        }
         branches.sort_by(|a, b| a.0.id.encode_utf16().cmp(b.0.id.encode_utf16()));
         if !(if scoped { 1..=8 } else { 2..=8 }).contains(&branches.len())
             || branches.windows(2).any(|p| p[0].0.id == p[1].0.id)

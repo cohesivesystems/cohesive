@@ -43,6 +43,7 @@ does not imply execution of its general effect form.
 
 | Composition | Lean authoring | Lean reference | Rust execution | Recovery and evidence |
 |---|---|---|---|---|
+| [Scoped event handlers](../../docs/decisions/scoped-event-handlers.md) | Script.eventScope over scheduled branches | EventScope.start, advance, receipt and cancel | [PostgreSQL scope journal](../../rust/RECOVERY.md#scoped-event-handlers) | Examples.Proofs.EventScope, ScopedEventHandlerTests and live_scoped_handlers |
 | Compensation scope | compensationScope, compensateWhen | Checked receipt groups and guarded exits | Nested ownership, individual steps and bounded group reversal | PostgreSQL live_compensation_scope, live_nested_compensation |
 
 ## Evidence and remaining gaps
@@ -54,6 +55,13 @@ and checks the live test inventory against the Rust recovery suite. Run with
 `live_durable_admission`. The dispatcher also exercises bounded retries
 (`live_bounded_retries`) and captured rows (`live_captured_partitions`).
 
+* [Review](../Examples/Proofs/EventScope.lean) exercises a deadline, withdrawal,
+  two reminders and concurrent indexing. The Lean reference accepts child
+  terminal observations and records cancellation requests for propagated
+  children. PostgreSQL supports finite scopes of directed typed waits, direct
+  deadlines and cuts. A handler can rearm at another wait. Child invocations
+  inside a scope are rejected at deployment. Ordinary serial children remain
+  available before and after it.
 * [TenderRounds](../Examples/TenderRounds.lean) spends a protocol ticket and
   waits for an addressed observation. [DurableExchange](../Examples/DurableExchange.lean)
   targets a registered workflow or provider with an explicit reply family.

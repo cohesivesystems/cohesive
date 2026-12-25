@@ -34,6 +34,12 @@ impl Prepared {
     }
 
     #[cfg(feature = "databases")]
+    pub(crate) fn has_event_scope(&self) -> bool {
+        self.external_sites()
+            .any(|(_, node)| matches!(node, External::Scope(_)))
+    }
+
+    #[cfg(feature = "databases")]
     pub(crate) fn exchanges(
         &self,
     ) -> impl Iterator<Item = (Option<&str>, &ExchangePort, Option<(&ExchangePort, &str)>)> {
@@ -54,18 +60,25 @@ impl Prepared {
     pub(in crate::plan) fn check_receiver(&self, id: &Target, shape: &Shape) -> Check<()> {
         let mut notice = false;
         let mut typed = false;
+        let mut check = |plan: &selection::Plan| -> Check<()> {
+            for layout in plan.signal_layouts(id) {
+                if layout != shape {
+                    return Err("participant.incompatibleWait".into());
+                }
+                typed = true;
+            }
+            Ok(())
+        };
         for (_, node) in self.external_sites() {
             match node {
                 External::Wait {
                     plan: Wait::Signal { contract, .. },
                     ..
                 } if contract == id => notice = true,
-                External::Match(plan) => {
-                    for layout in plan.signal_layouts(id) {
-                        if layout != shape {
-                            return Err("participant.incompatibleWait".into());
-                        }
-                        typed = true;
+                External::Match(plan) => check(plan)?,
+                External::Scope(scope) => {
+                    for plan in scope.matches.values() {
+                        check(plan)?;
                     }
                 }
                 _ => {}
@@ -101,6 +114,7 @@ impl Prepared {
                 | External::Protocol { .. }
                 | External::Send { .. }
                 | External::Reply(_)
+                | External::Scope(_)
                 | External::Match(_)
                 | External::Wait { .. }
                 | External::Repeat(_)
@@ -124,6 +138,7 @@ pub(super) enum External {
     Transfer(String),
     Exchange(Box<exchange::Plan>),
     Match(selection::Plan),
+    Scope(Box<event_scope::Plan>),
     Reply(inbound::Reply),
     Protocol {
         port: ExchangePort,
@@ -333,7 +348,7 @@ pub(super) fn validate(
     let mut stack = vec![(entry, Environment::default())];
     while let Some((node, mut available)) = stack.pop() {
         independent_work |= matches!(node, Node::Decide(Test::Fork { .. }, ..))
-            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Partitions(_) | External::Compensation(_) | External::Group(_) | External::Invoke(_)));
+            || matches!(node,Node::External(e) if matches!(e.as_ref(), External::Scope(_) | External::Partitions(_) | External::Compensation(_) | External::Group(_) | External::Invoke(_)));
         if !available.obligations.is_empty() {
             match node {
                 Node::Exit { .. } => return Err("exit with undischarged reply obligation".into()),
@@ -410,6 +425,10 @@ pub(super) fn validate(
                     External::Exchange(plan) => {
                         exchanges.push(plan);
                         plan.link(&available, input, &mut catalog, follow)?
+                    }
+                    External::Scope(plan) => {
+                        plan.link(input, &mut catalog)?;
+                        follow(&plan.next, available)?;
                     }
                     External::Match(plan) => plan.link(input, &available, &mut catalog, follow)?,
                     External::Protocol {
@@ -563,6 +582,13 @@ impl<'a> Request<'a> {
                     External::Repeat(_) => (),
                     External::Request { yes, .. } => follow(&yes.next.target, earliest),
                     External::Publish { next, .. } => follow(&next.target, earliest),
+                    External::Scope(plan) => {
+                        let bound = plan.freeze(&self.program.input, &self.input)?;
+                        if let Some(at) = bound.latest() {
+                            latest = Some(at.max(latest.unwrap_or(at)));
+                        }
+                        follow(&plan.next, earliest);
+                    }
                     External::Match(plan) => {
                         let due = plan.deadlines(&self.input, earliest, follow)?;
                         latest = Some(due.max(latest.unwrap_or(due)));
@@ -912,6 +938,26 @@ impl<'a> Request<'a> {
                     node = &self.program.blocks[&reply.next];
                     continue;
                 }
+                External::Scope(plan) => {
+                    let bound = plan
+                        .freeze(&self.program.input, &self.input)
+                        .map_err(invalid)?;
+                    let Some(((prefix, Saved::Scope(prior, history)), rest)) =
+                        journal.saved.split_first()
+                    else {
+                        if !journal.saved.is_empty() {
+                            return Err(invalid("expected scope journal".into()));
+                        }
+                        return Ok(Activation::Scope(bound));
+                    };
+                    if *prefix != (journal.position)() || &bound != prior {
+                        return Err(invalid("divergent scope definition".into()));
+                    }
+                    previous = Some(bound.replay(history, previous).map_err(invalid)?);
+                    journal.saved = rest;
+                    node = &self.program.blocks[&plan.next];
+                    continue;
+                }
                 External::Match(plan) => {
                     let bound = plan
                         .freeze(&self.program.input, &self.input, &frame.results)
@@ -1094,6 +1140,7 @@ pub(crate) enum Activation<'a> {
     Suspend(Box<Pending>),
     Reply(Json),
     Match(MatchPlan),
+    Scope(BoundScope),
     Wait(Wait<i64>, bool),
 }
 
@@ -1110,6 +1157,7 @@ pub(crate) enum Saved {
     Call(Box<Pending>, Observation),
     Reply(Json),
     Match(MatchPlan, String, Snapshot),
+    Scope(BoundScope, ScopeJournal),
     Wait(Wait<i64>, bool, WaitObservation),
 }
 

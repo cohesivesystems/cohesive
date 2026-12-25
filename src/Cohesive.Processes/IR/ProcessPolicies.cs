@@ -24,7 +24,21 @@ public enum ProcessJoinMode
     /// An explicitly required number of eligible branches must complete. Branch-local bindings do not become
     /// definitely visible after the Join without a later explicit aggregation construct.
     /// </summary>
-    RequiredCount = 3
+    RequiredCount = 3,
+
+    /// <summary>The body or one interrupt wins. Drain accepted non-interrupting work on normal exit.</summary>
+    EventScope = 4
+}
+
+/// <summary>How a Fork branch participates in the lifetime of its owning event scope.</summary>
+public enum ProcessHandlerMode
+{
+    /// <summary>Ordinary work, or the sole body of an event scope.</summary>
+    None,
+    /// <summary>Cancel all sibling tokens when the initial AwaitMatch resolves.</summary>
+    Interrupting,
+    /// <summary>Run alongside the body. Each successive AwaitMatch explicitly rearms the subscription.</summary>
+    NonInterrupting
 }
 
 /// <summary>How branch failure affects a Join.</summary>
@@ -88,6 +102,12 @@ public enum ProcessJoinTieBreak
 /// <summary>Complete explicit branch-completion policy of one Process Join.</summary>
 public sealed record ProcessJoinPolicy
 {
+    /// <summary>Wait for the scope winner and any draining handlers. Only the winner contributes a result.</summary>
+    public static ProcessJoinPolicy EventScope { get; } = new(
+        ProcessJoinMode.EventScope, requiredCount: 0, ProcessJoinFailurePolicy.FailFast,
+        ProcessJoinCancellationPolicy.AwaitRemaining, ProcessJoinCompletionOrder.Unobservable,
+        ProcessJoinTieBreak.BranchIdentity);
+
     /// <summary>Creates an explicit Process Join policy.</summary>
     /// <param name="mode">Completion-threshold mode.</param>
     /// <param name="requiredCount">Required eligible branch count interpreted under <paramref name="mode"/>.</param>

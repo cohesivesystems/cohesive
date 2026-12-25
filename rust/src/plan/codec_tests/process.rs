@@ -67,6 +67,7 @@ fn flow_accepts_only_child_waits_and_supported_serial_instructions() {
                 | Effect::ForEachPartition { .. }
                 | Effect::CompleteRecord { .. }
                 | Effect::CompensationScope { .. }
+                | Effect::Join { .. }
                 | Effect::ForkProjected { .. }
                 | Effect::ForkOwned { .. }
                 | Effect::InvokeOwned { .. }

@@ -572,17 +572,19 @@ public sealed partial class ProcessBuilder<TInput, TResult>
     /// <param name="sourceMember">Compiler-supplied source member used only for source attribution.</param>
     /// <returns>The canonical Fork branch.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="start"/> is <see langword="null"/>.</exception>
+    /// <param name="handler">Use an AwaitMatch entry and EventScope join for a subscription.</param>
     public ProcessForkBranch ForkBranch(
         ExecutionNodeId id,
         ProcessEdge start,
         string? capacityDomain = null,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
-        [CallerMemberName] string sourceMember = "")
+        [CallerMemberName] string sourceMember = "",
+        ProcessHandlerMode handler = ProcessHandlerMode.None)
     {
         ArgumentNullException.ThrowIfNull(start);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Fork branch '{id.Value}'");
-        var branch = new ProcessForkBranch(id, start, capacityDomain);
+        var branch = new ProcessForkBranch(id, start, capacityDomain, handler);
         context.Register(branch, source);
         return branch;
     }
