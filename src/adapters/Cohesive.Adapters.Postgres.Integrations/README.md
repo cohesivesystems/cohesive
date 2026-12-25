@@ -220,6 +220,17 @@ any network attempt. Keep the checkpoint intact during repair. Stop older
 workers before switching versions. Legacy null checkpoints resume at the
 first account and require all earlier refusals to remain available.
 
+### Checkpointing provider prices
+
+For a mix of quoted and ordinary deliveries, use
+`routes.Bind(effect, fallback, quotes, accepted, exhausted, noOffer)`.
+Use `PinForQuotes` at admission for work requiring price comparison.
+Declare the observation contract alongside the existing request.
+Set the delivery request timeout above the shared quote window.
+The same fenced progress column stores the chosen offers and any subsequent
+refusals. No extra table or worker is needed. Keep retained provider bindings
+available across upgrades. Protect stored prices like other business data.
+
 ### Delivery preflight
 
 Use `RequireAll` inside `DeliverFrom` when one worker owns every request in an integration.

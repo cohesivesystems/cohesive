@@ -168,6 +168,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
 {
     readonly List<DeliveryRoute> routes = [];
     readonly Dictionary<string, RequestContractReference> receipts = new(StringComparer.Ordinal);
+    readonly HashSet<RequestContractReference> observations = [];
     readonly HashSet<RequestContractReference> required = [];
     readonly PostgresPersistenceRegistration storage;
     readonly DomainEntity<TEntity> entity;
@@ -217,7 +218,7 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
         // Compare contracts after every binding, including when no routes survived configuration.
         if (required.Count > 0)
         {
-            var missing = required.Except(receipts.Values)
+            var missing = required.Except(receipts.Values).Except(observations)
                 .OrderBy(request => request.Definition.DefinitionId.Value, StringComparer.Ordinal)
                 .ThenBy(request => request.Definition.RevisionId.Value, StringComparer.Ordinal)
                 .ToArray();
@@ -311,6 +312,32 @@ public sealed class PostgresDeliveryRoutes<TEntity> where TEntity : class
                 ProviderDecision<RoutedReceipt<TResult>,TFailure>.Rejected no => exhausted(no.Reason),
                 _ => throw new JsonException("Unknown provider disposition.")
             }, fallback: true);
+    }
+
+    /// <summary>Commit the quote round before contacting the winning account. Legacy keys bypass quoting.</summary>
+    /// <param name="effect">Original entity decision and completion transition.</param>
+    /// <param name="request">Keyed reservation fallback protocol.</param>
+    /// <param name="quotes">Side-effect-free quote bindings and shared response window.</param>
+    /// <param name="accepted">Retain the winning identity and receipt.</param>
+    /// <param name="exhausted">Retain a permanent refusal.</param>
+    /// <param name="noOffer">Settle an empty quote round.</param>
+    /// <exception cref="ArgumentException">Invalid binding, projection, mapping or insufficient request timeout.</exception>
+    public void Bind<TInput,TResult,TFailure,TQuote,TDisposition,TOutcome>(
+        EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOutcome> effect,
+        RequestProviderFallback<TInput,TResult,TFailure> request, ProviderQuoteRound<TInput,TQuote> quotes,
+        Func<RoutedReceipt<TResult>,TDisposition> accepted, Func<TFailure,TDisposition> exhausted, Func<TDisposition> noOffer)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(quotes);
+        ArgumentNullException.ThrowIfNull(accepted);
+        ArgumentNullException.ThrowIfNull(exhausted);
+        ArgumentNullException.ThrowIfNull(noOffer);
+        if (quotes.Window >= requestTimeout)
+            throw new ArgumentException("The delivery timeout must exceed the quote window.", nameof(quotes));
+        BindDecision<TInput,TResult,TDisposition,TDisposition,TOutcome>(effect, request.Definition,
+            (key, payload, progress, ct) => quotes.AdvanceAsync(request, key, payload, progress,
+                accepted, exhausted, noOffer, ct), (_, _, value) => value, fallback: true);
+        observations.Add(quotes.Definition);
     }
 
     delegate Task<ProviderFallbackStep<TResponse>> Execute<TInput,TResponse>(

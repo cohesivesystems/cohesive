@@ -71,6 +71,92 @@ public sealed class IdempotentJsonRequestTests
     }
 
     [Fact]
+    public async Task CompareAllEligibleAccountsAndResumeAfterARefusalWithoutRequoting()
+    {
+        using var fixture = new Accounts();
+        var providers = fixture.Providers;
+        var identity = providers.Selection([new("a", ["cold"]), new("b", ["cold"]), new("c", [])])
+            .Choose(["cold"], "b").PinForQuotes("wire:key");
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var low = new TaskCompletionSource<Receipt>();
+        var high = new TaskCompletionSource<Receipt>();
+        var calls = new List<string>();
+        SingleAttemptRequest<Intent, Receipt> Bind(string account, Task<Receipt> reply) =>
+            quote.BindSingleAttempt((_, _) => { calls.Add(account); return reply; });
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromSeconds(3),
+            (_, response) => int.Parse(response.Reference),
+            (providers.Select("a"), Bind("a", low.Task)), (providers.Select("b"), Bind("b", high.Task)));
+        Task<ProviderFallbackStep<string>> Step(string? checkpoint, string? plan = null) =>
+            round.AdvanceAsync(fixture.Fallback, plan ?? identity, new("x"), checkpoint,
+                win => win.Identity, _ => "exhausted", () => "empty");
+        var pending = Step(null);
+        Assert.Equal(["b", "a"], calls);
+        high.SetResult(new("12"));
+        Assert.False(pending.IsCompleted);
+        low.SetResult(new("7"));
+        var selection = Assert.IsType<ProviderFallbackStep<string>.Continue>(await pending);
+        Assert.Empty(fixture.Calls);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Step(selection.Checkpoint, identity + "-other"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Step("{}"));
+        Assert.Empty(fixture.Calls);
+        fixture.Refuse();
+        var progress = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(selection.Checkpoint));
+        fixture.Replies.Enqueue(() => throw new HttpRequestException());
+        await Assert.ThrowsAsync<HttpRequestException>(() => Step(progress.Checkpoint));
+        fixture.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("yes")) });
+        var winner = Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(progress.Checkpoint));
+        Assert.Equal("route1:b:2:wire:key", winner.Decision);
+        Assert.Equal(["a/GET", "b/GET", "b/GET"], fixture.Calls);
+        Assert.Equal(["b", "a"], calls);
+    }
+
+    [Fact]
+    public async Task TiesUseFrozenPreferenceAndLegacyDeliveriesBypassTheQuoteRound()
+    {
+        using var f = new Accounts();
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var calls = 0;
+        var same = quote.BindSingleAttempt((_, _) => { calls++; return Task.FromResult(new Receipt("tie")); });
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromSeconds(1), (_, _) => 12,
+            (f.Providers.Select("a"), same), (f.Providers.Select("b"), same));
+        Task<ProviderFallbackStep<string>> Step(string plan, string? checkpoint = null) =>
+            round.AdvanceAsync(f.Fallback, plan, new("x"), checkpoint, win => win.Identity, _ => "no", () => "none");
+        var plan = "quote1:" + f.Plan;
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Step(plan.Replace("wire:key", "..")));
+        Assert.Equal(0, calls);
+        var saved = Assert.IsType<ProviderFallbackStep<string>.Continue>(await Step(plan));
+        for (int i = 0; i < 2; i++)
+            f.Replies.Enqueue(() => new(HttpStatusCode.OK) { Content = JsonContent.Create(new Receipt("yes")) });
+        await Step(plan, saved.Checkpoint);
+        await Step(f.Plan);
+        Assert.Equal(2, calls);
+        Assert.Equal(["b/GET", "b/GET"], f.Calls);
+    }
+
+    [Fact]
+    public async Task UnknownAndSlowOffersCannotHoldTheRoundOrHideCallerCancellation()
+    {
+        using var f = new Accounts();
+        var quote = new Partner(false).Reserve.SingleAttempt(TimeSpan.FromMinutes(1));
+        var never = new TaskCompletionSource<Receipt>();
+        var a = f.Providers.Select("a");
+        var b = f.Providers.Select("b");
+        var round = new ProviderQuoteRound<Intent, Receipt>(TimeSpan.FromMilliseconds(50), (_, _) => 1,
+            (a, quote.BindSingleAttempt((_, _) => never.Task)),
+            (b, quote.BindSingleAttempt((_, _) => throw new HttpRequestException())));
+        Task<ProviderFallbackStep<string>> Step(CancellationToken ct) =>
+            round.AdvanceAsync(f.Fallback, "quote1:" + f.Plan, new("x"), null,
+                win => win.Identity, _ => "no", () => "none", ct);
+        var empty = Assert.IsType<ProviderFallbackStep<string>.Complete>(await Step(default).WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal("none", empty.Decision);
+        using var stop = new CancellationTokenSource();
+        var pending = Step(stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Empty(f.Calls);
+    }
+
+    [Fact]
     public async Task ResumeValidatesEveryEdgeAndSkipsPreviouslyRefusedAccounts()
     {
         using var fixture = new Accounts();
