@@ -123,6 +123,59 @@ public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinition
         Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull =>
         new(this, field, fact, payload);
 
+    /// <summary>Append a net field change for offline preview and transactional publication.</summary>
+    /// <typeparam name="TValue">Watched field type.</typeparam>
+    /// <typeparam name="TFact">Record-shaped event payload.</typeparam>
+    /// <param name="field">Field compared between original and final state.</param>
+    /// <param name="fact">Exact event on this entity.</param>
+    /// <param name="payload">Portable expression over before and after observations.</param>
+    /// <returns>A new transition. Bind each declared fact to a channel for live publication.</returns>
+    /// <exception cref="ArgumentException">The transition, owner, field or payload is invalid.</exception>
+    /// <exception cref="NotSupportedException">The transition creates a new subject.</exception>
+    /// <exception cref="Cohesive.Authoring.ExpressionAuthoringException">An expression is not portable.</exception>
+    public Transition<TEntity, TInput, TOutcome> EmitWhenChanged<TValue, TFact>(
+        Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
+        Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull
+    {
+        var change = WhenChanged(field, fact, payload);
+        var definition = Definition;
+        if (!definition.Changes.IsDefault && definition.Changes.Any(c => c.Contract.Definition.DefinitionId == fact.Id))
+            throw new ArgumentException("Declare each change event once per transition.", nameof(fact));
+        definition = definition.AppendChange(new(change.Field, fact.Contract.Reference, change.Payload));
+        var m = Document.Metadata;
+        var document = TransitionDefinitionDocuments.Create(m.DefinitionId, m.RevisionId, definition,
+            m.Provenance, Document.Extensions, m.DisplayName, m.Description, m.SourceMap);
+        var validation = TransitionDefinitionDocuments.ValidateAuthored(document, definition);
+        return new(document.WithRetainedDiagnostics(validation.Diagnostics), validation, EntityId, DerivedEvent);
+    }
+
+    /// <summary>Select one declared event for durable, ordered publication by subject.</summary>
+    /// <typeparam name="TFact">Exact payload shape.</typeparam>
+    /// <param name="name">Stable logical channel identity within the mapped source.</param>
+    /// <param name="eventId">Required when several declarations have the same payload contract.</param>
+    /// <returns>A portable publication with offline preview and independent subscriptions.</returns>
+    /// <exception cref="ArgumentException">Missing or ambiguous projection, or invalid name.</exception>
+    public EventChannel<TEntity, TInput, TOutcome, TFact> Channel<TFact>(string name,
+        ExecutionDefinitionId? eventId = null) where TFact : notnull
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        var definition = Definition;
+        EventChannel<TEntity, TInput, TOutcome, TFact>? channel = null;
+        if (!definition.Changes.IsDefault)
+        {
+            foreach (var projection in definition.Changes)
+            {
+                var id = projection.Contract.Definition;
+                if (eventId is not null && eventId != id.DefinitionId) continue;
+                var fact = new EntityEvent<TEntity, TFact>(new(EntityId, definition.Observation, id.DefinitionId, id.RevisionId));
+                if (fact.Contract.Reference != projection.Contract) continue;
+                if (channel is not null) throw new ArgumentException("Specify the event id for this payload.", nameof(eventId));
+                channel = new(name, this, fact, projection);
+            }
+        }
+        return channel ?? throw new ArgumentException("No declared projection matches this event contract.", nameof(eventId));
+    }
+
     /// <summary>Generated payload contract and reducer when this transition declares a business fact.</summary>
     public DerivedEntityEvent? DerivedEvent { get; }
 

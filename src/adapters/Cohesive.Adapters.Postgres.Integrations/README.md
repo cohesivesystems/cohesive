@@ -673,3 +673,28 @@ Start with a new subscription before the first event. To upgrade an existing
 consumer, quiesce writers, drain or reconcile outstanding work and provision
 a new subscription identity. There is no automatic import of old claims.
 All publishers must use the same registration. Raw writes bypass this policy.
+
+### Select one provider for a required reaction
+
+Use a named channel from the final transition and a finite provider catalog.
+The same policy explains a proposed event and compiles the admission table.
+
+```csharp
+var moves = assignment.Channel<SiteChanged>("site-changes");
+var routing = new ProviderRouting<SiteChanged>(e => e.Account, e => e.To,
+    profiles: [new("buyer", ["cold"], "express")],
+    pools: [new("east", [new("standard", ["cold"], "stock"), new("express", [], "stock")])]);
+var transfer = moves.Subscribe("stock-transfer").StartDurable(process, gateway.Requests,
+    admission: routing.Exclusive(releaseOn: "Transferred"),
+    input: (id, move, route) => new Transfer(move.OrderId, route.Provider));
+bindings.UsePostgresOutbox(orders, moves, "local", required: transfer);
+services.AddPostgresDurableProcessSubscription(transfer, _ => storage.Publications(moves));
+```
+
+For a buyer moving east, `routing.Choose(proposal.Fact)` reports that
+express lacks cold service. The first eligible account in pool order wins
+unless an eligible preferred provider exists. Missing keys or no winner
+deny the transfer. Compilation visits every profile and pool pair once
+and retains the winners. Use explicit sparse `Reaction.Exclusive` rows for
+large sparse catalogs. Neither form retries a different account after an
+uncertain request. The retained winner includes the connection name.

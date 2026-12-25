@@ -91,7 +91,7 @@ public sealed class RequestProviderSelection
         return new(preference ?? first, candidates.MoveToImmutable());
     }
 
-    static ImmutableArray<string> Services(IEnumerable<string> values)
+    internal static ImmutableArray<string> Services(IEnumerable<string> values)
     {
         ArgumentNullException.ThrowIfNull(values);
         var names = IntegrationConnectionDocuments.Names(values);

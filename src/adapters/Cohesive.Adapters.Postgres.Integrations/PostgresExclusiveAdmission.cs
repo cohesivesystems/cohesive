@@ -7,6 +7,23 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 
 public static partial class PostgresEventSubscriptions
 {
+    /// <summary>Bind a named feed and its required admission to the same PostgreSQL transaction.</summary>
+    /// <param name="storage">Source registration.</param>
+    /// <param name="entity">Mapped owner.</param>
+    /// <param name="channel">Named publication.</param>
+    /// <param name="partition">Trusted publisher partition.</param>
+    /// <param name="required">Exact admitted reaction hosted by the reader.</param>
+    /// <param name="initialization">Schema policy.</param>
+    /// <returns>The storage builder.</returns>
+    /// <exception cref="ArgumentException">Source or policy mismatch.</exception>
+    public static PostgresPersistenceBindings UsePostgresOutbox<TEntity, TEdit, TOutcome, TFact, TInput, TResult>(
+        this PostgresPersistenceBindings storage, DomainEntity<TEntity> entity,
+        EventChannel<TEntity, TEdit, TOutcome, TFact> channel, string partition,
+        DurableProcessSubscription<TEntity, TFact, TInput, TResult> required,
+        PostgresSchemaInitialization initialization = PostgresSchemaInitialization.ValidateOnly)
+        where TEntity : notnull where TFact : notnull =>
+        storage.PublishChanges(entity, channel, partition, required, initialization: initialization);
+
     /// <summary>Enlist a required durable reaction at the source. Only matching facts reserve
     /// the publishing subject. The assignment and event roll back together on denial.</summary>
     /// <param name="storage">Registration owning the source and its outbox.</param>
@@ -29,7 +46,8 @@ public static partial class PostgresEventSubscriptions
         ArgumentNullException.ThrowIfNull(change);
         ArgumentNullException.ThrowIfNull(required);
         if (required.ExclusiveReleaseResult is null || required.Source.Contract != change.Event.Contract.Reference ||
-            required.Source.EntityId != change.Event.EntityId)
+            required.Source.EntityId != change.Event.EntityId ||
+            required.Source.Channel != (change as EventChannel<TEntity, TEdit, TOutcome, TFact>)?.Name)
             throw new ArgumentException("The required reaction must declare exclusive admission for this event.", nameof(required));
         if (required.RouteMatch is not null && eligible is not null)
             throw new ArgumentException("A routed reaction already declares eligibility.", nameof(eligible));
