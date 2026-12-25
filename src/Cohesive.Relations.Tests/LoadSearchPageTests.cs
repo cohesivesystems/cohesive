@@ -43,6 +43,10 @@ public sealed class LoadSearchPageTests
             ObservationValue.FromDouble(1.5), ObservationValue.FromDouble(1),
             ObservationValue.FromObject(new[] { "a", "b" })
         ];
+        var primary = new RootedRelation<Document>.SlotCheck(contracts[1], hasFallback: true);
+        Assert.True(primary.Accepts(ObservationValue.Null));
+        Assert.True(primary.Accepts(ObservationValue.Undefined));
+        Assert.False(primary.Accepts(ObservationValue.FromString("long")));
         foreach (var contract in contracts)
         {
             var slot = new RootedRelation<Document>.SlotCheck(contract);

@@ -324,6 +324,29 @@ public sealed class ClrShapeGraphBuilder
             fieldIdentityOrigins: fieldIdentityOrigins.ToImmutableDictionary());
     }
 
+    // Only for graphs consisting entirely of output snapshots. Mixed input/output
+    // graphs retain the opt-in convention on individual result types.
+    internal bool InferNestedResults { get; init; }
+
+    Dictionary<Type, ClrPropertyShapeMetadata[]>? resultProperties;
+
+    // Only inferred output DTOs opt in. Keep the shared reflection cache, input
+    // shapes and explicit graph registrations independent of this convention.
+    internal void InferResultProperties(Type type)
+    {
+        var properties = ShapeTypeInspector.GetReadablePropertyMetadata(type);
+        if (properties.All(p => p.Property.SetMethod != null)) return;
+        var parameters = type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .SelectMany(ctor => ctor.GetParameters()).Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        (resultProperties ??= [])[type] = properties.Where(p =>
+            p.Property.SetMethod != null || p.Property.GetMethod!.IsAbstract ||
+            p.Property.GetMethod.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute)) ||
+            p.Property.IsDefined(typeof(JsonIncludeAttribute)) || parameters.Contains(p.Name)).ToArray();
+    }
+
+    ClrPropertyShapeMetadata[] PropertiesFor(Type type) =>
+        resultProperties?.GetValueOrDefault(type) ?? ShapeTypeInspector.GetReadablePropertyMetadata(type);
+
     List<Type> DiscoverTypes()
     {
         var discovered = new HashSet<Type>();
@@ -355,7 +378,8 @@ public sealed class ClrShapeGraphBuilder
                 continue;
             }
 
-            var properties = ShapeTypeInspector.GetReadablePropertyMetadata(current);
+            if (InferNestedResults) InferResultProperties(current);
+            var properties = PropertiesFor(current);
             if (properties.Length == 0)
             {
                 if (IsJsonPolymorphicDerivedType(current))
@@ -499,7 +523,7 @@ public sealed class ClrShapeGraphBuilder
         if (TryGetJsonPolymorphicCases(clrType, out var polymorphicCases))
             return BuildJsonPolymorphicUnionType(clrType, polymorphicCases, identity, typeMetadata, identities);
 
-        var properties = ShapeTypeInspector.GetReadablePropertyMetadata(clrType);
+        var properties = PropertiesFor(clrType);
         var fields = new StructuralField[properties.Length];
         for (var i = 0; i < properties.Length; i++)
         {
@@ -596,7 +620,7 @@ public sealed class ClrShapeGraphBuilder
         var shapeMetadata = GetMetadata(ClrShapeMetadataContext.ForShape(root.ClrType));
         AddContributedNamedTypes(shapeMetadata.NamedTypes);
 
-        var properties = ShapeTypeInspector.GetReadablePropertyMetadata(root.ClrType);
+        var properties = PropertiesFor(root.ClrType);
         var fields = new FieldDefinition[properties.Length];
         for (var i = 0; i < properties.Length; i++)
         {

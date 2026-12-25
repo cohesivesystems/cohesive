@@ -1,3 +1,4 @@
+using Cohesive.Relations.Execution;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
@@ -7,7 +8,10 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
-internal sealed record PageRoute(string Id, Func<object, string?> ChangeKey);
+internal sealed record PageRoute(string Id, Func<object, string?> ChangeKey)
+{
+    internal Func<object, HistoryKey>? History { get; init; }
+}
 
 /// <summary>A source whose lookup and change keys have the same meaning. Created by a page plan.</summary>
 public sealed class PostgresPageInput<T, TKey> where T : class where TKey : notnull
@@ -24,7 +28,7 @@ public sealed class PostgresPageInput<T, TKey> where T : class where TKey : notn
 
 /// <summary>One bounded root page. Await reads in dependency order. Every requested
 /// key is tracked for its root, including keys with no matching row.</summary>
-public sealed class PostgresRootPage<TRoot> where TRoot : class
+public sealed partial class PostgresRootPage<TRoot> : IRootedInputPage<TRoot> where TRoot : class
 {
     readonly NpgsqlConnection sql;
     readonly RootedPageLimits limits;
@@ -33,6 +37,9 @@ public sealed class PostgresRootPage<TRoot> where TRoot : class
     readonly Func<TRoot, string> identity;
     internal readonly RootedPageSources Sources = new();
     internal readonly HashSet<RootDependency> Dependencies = [];
+    // History requests consume page capacity but reverse lookup uses current indexed sources.
+    int historyRequests;
+    internal int DependencyCount => Dependencies.Count + historyRequests;
 
     /// <summary>The current page's root records, in reader order.</summary>
     public IReadOnlyList<TRoot> Roots { get; }
@@ -65,7 +72,12 @@ public sealed class PostgresRootPage<TRoot> where TRoot : class
         Func<TRoot, IEnumerable<TKey?>> keys) where T : class where TKey : notnull =>
         (await Fetch(input, keys)).ToLookup(input.Key);
 
-    async Task<T[]> Fetch<T, TKey>(PostgresPageInput<T, TKey> input, Func<TRoot, IEnumerable<TKey?>> keys)
+    int IRootedInputPage<TRoot>.PathRowLimit => limits.ExecutionRows;
+
+    void IRootedInputPage<TRoot>.BindDerived<T>(IEnumerable<T> rows) =>
+        Sources.BindDerived(rows);
+
+    internal async Task<T[]> Fetch<T, TKey>(PostgresPageInput<T, TKey> input, Func<TRoot, IEnumerable<TKey?>> keys)
         where T : class where TKey : notnull
     {
         if (!pending.Remove(input.Route))
@@ -81,7 +93,7 @@ public sealed class PostgresRootPage<TRoot> where TRoot : class
                 if (key is null) continue;
                 requested.Add(key);
                 Dependencies.Add(new(owner, id, input.Encode(key)));
-                if (Dependencies.Count > limits.Dependencies)
+                if (DependencyCount > limits.Dependencies)
                     throw new InvalidOperationException("Page dependency limit exceeded.");
             }
         }
@@ -95,7 +107,24 @@ public sealed class PostgresRootPage<TRoot> where TRoot : class
         return rows;
     }
 
-    /// <summary>Supply one traversal's rows to normal page admission, validation and projection.</summary>
+    /// <summary>Bind a shared lookup keyed by string row identity to a forward traversal.
+    /// Only requested keys are exposed. The complete physical lookup retains its change routes.</summary>
+    public void BindLookup<T>(IReadOnlyDictionary<string, T> rows) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        if (rows.Count > limits.SourceRows)
+            throw new InvalidOperationException($"Reader for {typeof(T)} exceeded the source row limit.");
+        var snapshot = rows.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        Sources.Bind<T>((keys, _) => Task.FromResult(keys.Where(snapshot.ContainsKey).Select(key => snapshot[key]).ToArray()));
+    }
+
+    void IRootedInputPage<TRoot>.BindMatches<T>(ChildMatch<T>[] matches)
+    {
+        Sources.Readers.Add(typeof(T), (_, _, _) =>
+            Task.FromResult<Action<RelationQueryInMemorySources>[]>([sources => sources.BindMatches(matches)]));
+    }
+
+    /// <summary>Supply exactly one traversal's rows. Use BindLookup for a union of forward lookup keys.</summary>
     public void Bind<T>(IEnumerable<T> rows) where T : class
     {
         var snapshot = rows.Take(checked(limits.SourceRows + 1)).ToArray();
@@ -114,12 +143,12 @@ public sealed partial class PostgresRootedTables<TRoot>
     public PagePlan Compose(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        if (built || composition != null) throw new InvalidOperationException("The page plan is already bound.");
+        if (built || composition != null || derived != null) throw new InvalidOperationException("The page plan is already bound.");
         return composition = new(this, version);
     }
 
     /// <summary>Registers physical inputs once per view. Each page receives isolated results and dependencies.</summary>
-    public sealed class PagePlan
+    public sealed partial class PagePlan
     {
         readonly PostgresRootedTables<TRoot> tables;
         readonly string version;
@@ -134,7 +163,8 @@ public sealed partial class PostgresRootedTables<TRoot>
         {
             this.tables = tables;
             this.version = version;
-            identity = tables.rootIdentity.Compile();
+            identity = tables.rootIdentity?.Compile()
+                ?? throw new InvalidOperationException("Manual Compose requires an explicit root key before Open.");
         }
 
         /// <summary>Supply a page function. Do not capture a session or cache results across calls.</summary>
@@ -168,17 +198,26 @@ public sealed partial class PostgresRootedTables<TRoot>
             Expression<Func<T, bool>>? exclude = null) where T : class
         {
             var column = Column(key);
+            var (positive, flag) = Exclusion(exclude);
+            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : positive ? $" and {Quote(flag)}" : $" and not {Quote(flag)}");
+            return Register<T, string>([positive ? "include" : "table", table, column, flag], key.Compile(), Text,
+                Sql<T, string>(table, predicate, 2, keys => [keys]), exclude?.Compile());
+        }
+
+        static (bool Positive, string? Flag) Exclusion<T>(Expression<Func<T, bool>>? exclude)
+        {
             string? flag = null;
+            bool positive = false;
             if (exclude != null)
             {
-                if (exclude.Body is not MemberExpression { Member: PropertyInfo property } member ||
+                positive = exclude.Body is UnaryExpression { NodeType: ExpressionType.Not };
+                var body = positive ? ((UnaryExpression)exclude.Body).Operand : exclude.Body;
+                if (body is not MemberExpression { Member: PropertyInfo property } member ||
                     member.Expression != exclude.Parameters[0])
                     throw new ArgumentException("Select a direct Boolean flag.", nameof(exclude));
                 flag = JsonNamingPolicy.SnakeCaseLower.ConvertName(property.Name);
             }
-            var predicate = $"{Quote(column)}=any($1)" + (flag == null ? "" : $" and not {Quote(flag)}");
-            return Register<T, string>(["table", table, column, flag], key.Compile(), Text,
-                Sql<T, string>(table, predicate, 2, keys => [keys]), exclude?.Compile());
+            return (positive, flag);
         }
 
         /// <summary>Read exact pairs of text keys. The two arrays are zipped in PostgreSQL.</summary>
@@ -204,6 +243,11 @@ public sealed partial class PostgresRootedTables<TRoot>
             ArgumentNullException.ThrowIfNull(read);
             return Register<T, string>(["external", name], key, Text, (_, keys, take, token) => read(keys, take, token));
         }
+
+        // Separate descriptors prevent a user-supplied provider name colliding with an inferred ID.
+        internal PostgresPageInput<T, string> Callback<T>(string id, Func<T, string> key,
+            Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> read) where T : class =>
+            Register<T, string>(["traversal", id], key, Text, (_, keys, take, token) => read(keys, take, token));
 
         static string Text(string key) => !string.IsNullOrEmpty(key) ? key :
             throw new InvalidOperationException("Expected a nonempty page lookup key.");

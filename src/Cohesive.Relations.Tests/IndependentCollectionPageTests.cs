@@ -437,4 +437,44 @@ public sealed class IndependentCollectionPageTests
         var page = await plan.ReadPageAsync(roots, sources, new(1, 2, 3, ExecutionRows: 7));
         Assert.Equal(2, Assert.Single(page.Rows).Visits.Count);
     }
+
+    [Fact]
+    public async Task InterleavedChildrenMatchFlatEvaluationAcrossSparseBranches()
+    {
+        Root[] roots = [new("z"), new("b"), new("a"), new("empty")];
+        Visit[] visits = [new("v3", "z", 1, "p"), new("v2", "a", 2, "p"),
+            new("v1", "z", 1, "p"), new("v4", "a", 0, "p")];
+        Note[] notes = [new("n3", "b", "B"), new("n2", "a", "A"), new("n1", "b", "B1")];
+        Place[] places = [new("p", "Dock")];
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult(visits))
+            .Bind<Note>((_, _) => Task.FromResult(notes))
+            .Bind<Place>((_, _) => Task.FromResult(places));
+        var plan = Plan();
+        var page = await plan.ReadPageAsync(roots, sources, new(4, 4, 12));
+        var canonical = await plan.EvaluateInMemoryAsync(roots, s => s
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+            .Bind(visits).Bind(places).Bind(notes));
+        Assert.Equal(JsonSerializer.Serialize(plan.Materialize(canonical)), JsonSerializer.Serialize(page.Rows));
+    }
+
+    [Fact]
+    public async Task ForwardLookupUsesProviderPositionsAndRejectsDuplicateIdentities()
+    {
+        var plan = Plan();
+        Place[] places = [new("p", "Lower"), new("P", "Upper")];
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([
+                new("v1", "a", 1, "P"), new("v2", "a", 2, "p"), new("v3", "b", 1, "P")]))
+            .Bind<Place>((_, _) => Task.FromResult(places))
+            .Bind<Note>((_, _) => Task.FromResult(Array.Empty<Note>()));
+        Root[] roots = [new("a"), new("b")];
+        var page = await plan.ReadPageAsync(roots, sources, new(2, 5, 12));
+        Assert.Equal(["Upper", "Lower", "Upper"], page.Rows.SelectMany(r => r.Visits).Select(v => v.Name));
+
+        places = [new("P", "First"), new("P", "Second")];
+        var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await plan.ReadPageAsync(roots, sources, new(2, 5, 12)));
+        Assert.Contains("duplicate identities", error.Message);
+    }
 }

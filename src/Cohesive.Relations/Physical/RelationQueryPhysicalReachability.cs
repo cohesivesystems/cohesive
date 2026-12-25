@@ -48,10 +48,9 @@ internal static class RelationQueryPhysicalReachability
         out RelationQueryPhysicalTraversalReachability reachability)
     {
         var nodes = plan.ExecutionSlice.Nodes
-            .Select(static execution => execution.CanonicalNode)
             .ToDictionary(static node => node.Id);
         if (!nodes.TryGetValue(contract.Input.Traversal, out var canonical)
-            || canonical is not TraverseRelationshipQueryNode traversalNode)
+            || canonical.CanonicalNode is not TraverseRelationshipQueryNode)
         {
             reachability = null!;
             return false;
@@ -78,7 +77,9 @@ internal static class RelationQueryPhysicalReachability
 
         List<RelationQueryTraversalInputContract> reversed = [];
         HashSet<QueryNodeId> visited = [];
-        var cursor = traversalNode.Input;
+        // A bypassed optional traversal still appears in the authored input chain.
+        // Only the effective topology describes the producers that will execute.
+        var cursor = canonical.LogicalPlan.EffectiveInputs.Single();
         while (cursor != producers[0])
         {
             if (!visited.Add(cursor) || !nodes.TryGetValue(cursor, out var intervening))
@@ -87,7 +88,7 @@ internal static class RelationQueryPhysicalReachability
                 return false;
             }
 
-            if (intervening is not TraverseRelationshipQueryNode prior
+            if (intervening.CanonicalNode is not TraverseRelationshipQueryNode prior
                 || prior.JoinKind != JoinKind.Left
                 || prior.From != contract.From)
             {
@@ -112,7 +113,7 @@ internal static class RelationQueryPhysicalReachability
             }
 
             reversed.Add(priorContracts[0]);
-            cursor = prior.Input;
+            cursor = intervening.LogicalPlan.EffectiveInputs.Single();
         }
 
         reversed.Reverse();

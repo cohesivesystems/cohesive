@@ -1,3 +1,4 @@
+using Cohesive.Relations.Model;
 using System.Collections.Immutable;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Compilation;
@@ -28,7 +29,16 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         this.sourceTypes = sourceTypes;
         independent = new(() => IndependentCollections.Compile(Plan));
         typedPlan = new(() => independent.Value?.CompileTyped(Plan));
-        changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
+        shared = Plan.InputContract.Traversals.GroupBy(t => t.ResultShape)
+            .Where(g => g.Count() > 1 && g.All(t =>
+                t.Input.Direction == RelationshipTraversalDirection.Forward &&
+                t.Cardinality == RelationshipTraversalCardinality.AtMostOne &&
+                t.Definition.TargetKey is ObservationIdentityRelationshipTargetKey))
+            .ToDictionary(g => g.Key, g => g.ToArray());
+        PageTraversals = [.. Plan.InputContract.Traversals.Where(t =>
+            !shared.TryGetValue(t.ResultShape, out var paths) || paths[0] == t)];
+        changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2)
+            { PageTraversals = PageTraversals });
     }
 
     /// <summary>Validated plan retained from nested result authoring.</summary>
