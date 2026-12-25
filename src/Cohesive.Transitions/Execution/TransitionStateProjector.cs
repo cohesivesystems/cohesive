@@ -18,22 +18,29 @@ public static class TransitionStateProjector
     public static ObservationValue Apply(ObservationValue state, TransitionDecision decision)
     {
         ArgumentNullException.ThrowIfNull(decision);
+        return ApplyChanges(state, decision.Patch);
+    }
+
+    /// <summary>Apply retained ordered changes with the same before-value checks as live projection.</summary>
+    public static ObservationValue ApplyChanges(ObservationValue state,
+        System.Collections.Immutable.ImmutableArray<TransitionExecutedPatch> changes)
+    {
         if (state.Kind != ObservationValueKind.Object)
         {
             throw new ArgumentException("Transition state projection requires a concrete object value.", nameof(state));
         }
 
-        if (decision.Patch.IsDefaultOrEmpty)
+        if (changes.IsDefaultOrEmpty)
             return state;
 
         // Assignments are applied in one copy at the end. Before-value evidence is still checked in patch order
         // against the candidate produced by every earlier patch: reads consult pending assignments first.
         var candidate = state;
-        var pending = new KeyValuePair<FieldPath, ObservationValue>[decision.Patch.Length];
+        var pending = new KeyValuePair<FieldPath, ObservationValue>[changes.Length];
         var pendingCount = 0;
-        for (var index = 0; index < decision.Patch.Length; index++)
+        for (var index = 0; index < changes.Length; index++)
         {
-            var patch = decision.Patch[index];
+            var patch = changes[index];
             foreach (var segment in patch.Path.Segments)
                 if (segment.Kind != SegmentKind.Field)
                     throw new TransitionStatePreparationException("transition.state.pathUnsupported",
@@ -140,6 +147,15 @@ public static class TransitionStateProjector
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(decision);
+        try
+        {
+            Cohesive.Transitions.Machines.EntityMachineBinding.RequireSame(entity, decision.Evidence.MachineBinding);
+        }
+        catch (InvalidOperationException error)
+        {
+            throw new TransitionStatePreparationException("transition.state.machineBindingMismatch", "/decision/evidence/machineBinding", error.Message);
+        }
+
         ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
         if (decision.Kind is not (TransitionDecisionKind.Applied or TransitionDecisionKind.NoChange
             or TransitionDecisionKind.AdmissionRejected or TransitionDecisionKind.DomainRejected))

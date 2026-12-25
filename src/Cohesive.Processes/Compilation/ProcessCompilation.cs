@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.IR;
@@ -13,7 +14,25 @@ namespace Cohesive.Processes.Compilation;
 /// </remarks>
 public sealed class CompiledProcessPlan
 {
-    readonly IReadOnlyDictionary<ExecutionNodeId, CanonicalProcessNode> nodes;
+    readonly Dictionary<ExecutionNodeId, int> nodeIndexes;
+    readonly ImmutableArray<string>[] nodeSources;
+    readonly ImmutableArray<string> fallbackSources;
+    internal bool HasReceiptCancellation { get; }
+    internal ProcessCompensationIndex? Compensation { get; }
+
+    internal bool HasCancellationRoute(ExecutionNodeId node) =>
+        FindNode(node) is RequestProcessNode request
+        && (request.Outcomes.All(branch => branch.OnCancellation != null) || RecoveryJoin(node) != null);
+
+    // Validation proves that every outcome of a group member goes directly to
+    // its one all-join. This link is independent of branch names and reply order.
+    internal JoinProcessNode? RecoveryJoin(ExecutionNodeId node) =>
+        FindNode(node) is RequestProcessNode { SettledResult: not null } request
+        && FindNode(request.Outcomes[0].Continuation.Edge.Target) is JoinProcessNode { OnCancellation: not null } join
+            ? join : null;
+
+    /// <summary>Whether cancellation must settle authored work before closing the attempt.</summary>
+    public ProcessCancellationCompletionPolicy CancellationPolicy { get; }
     internal bool RequiresReadPolicy { get; }
     internal bool RequiresDurableReadProgress { get; }
 
@@ -22,17 +41,28 @@ public sealed class CompiledProcessPlan
         CanonicalProcessDefinition definition,
         ProcessDefinitionValidationContext validationContext,
         ProcessCompilationOptions options,
-        ProcessEffectSummary effectSummary)
+        ProcessEffectSummary effectSummary,
+        ProcessCompensationIndex? compensation)
     {
+        Compensation = compensation;
         Document = document;
         Definition = definition;
+        HasReceiptCancellation = definition.Nodes.Any(node => node is JoinProcessNode { OnCancellation: not null }
+            || node is RequestProcessNode request && request.Outcomes.Any(outcome => outcome.OnCancellation != null));
+        CancellationPolicy = HasReceiptCancellation || definition.Nodes.Any(node => node is CancellationFinalizerProcessNode)
+            ? ProcessCancellationCompletionPolicy.AuthoredFinalization
+            : ProcessCancellationCompletionPolicy.Immediate;
         RequiresDurableReadProgress = definition.Nodes.Any(node => node is EvaluateRelationProcessNode { Policy.Progress: ProcessReadProgress.Durable });
         RequiresReadPolicy = definition.Nodes.Any(node => node is EvaluateRelationProcessNode { Policy: not null });
         ValidationContext = validationContext;
         Options = options;
         EffectSummary = effectSummary;
         DefinitionLink = ProcessDefinitionLink.FromValidatedProcess(document, definition);
-        nodes = definition.Nodes.ToDictionary(static node => node.Id);
+        nodeIndexes = new(definition.Nodes.Length);
+        for (var i = 0; i < definition.Nodes.Length; i++)
+            nodeIndexes.Add(definition.Nodes[i].Id, i);
+        fallbackSources = [document.Metadata.Provenance.Source.Reference];
+        nodeSources = document.Metadata.SourceMap.Entries.IsEmpty ? [] : new ImmutableArray<string>[definition.Nodes.Length];
     }
 
     /// <summary>Exact fingerprinted Process definition document.</summary>
@@ -64,13 +94,35 @@ public sealed class CompiledProcessPlan
     public ProcessDefinitionLink DefinitionLink { get; }
 
     /// <summary>Exact identity, revision, and semantic fingerprint of the compiled Process.</summary>
-    public ExecutionDefinitionReference DefinitionReference => Document.Reference;
+    public ExecutionDefinitionReference DefinitionReference => DefinitionLink.Definition;
 
     /// <summary>Resolves one validated canonical node by stable identity.</summary>
     /// <param name="id">Stable node identity from this Process definition.</param>
     /// <returns>The canonical node indexed by <paramref name="id"/>.</returns>
     /// <exception cref="KeyNotFoundException"><paramref name="id"/> is not present in this plan.</exception>
-    public CanonicalProcessNode GetNode(ExecutionNodeId id) => nodes[id];
+    public CanonicalProcessNode GetNode(ExecutionNodeId id) => Definition.Nodes[nodeIndexes[id]];
+
+    CanonicalProcessNode? FindNode(ExecutionNodeId id) =>
+        nodeIndexes.TryGetValue(id, out var index) ? Definition.Nodes[index] : null;
+
+    internal string DiagnosticLocation(ExecutionNodeId? node) =>
+        node is { } id && nodeIndexes.TryGetValue(id, out var index) ? $"/definition/nodes/{index}" : "/activation";
+
+    // Attribution belongs to this document. Equal semantic fingerprints can have different maps.
+    // Resolve only reached nodes, using the canonical resolver for prefix and ordering semantics.
+    internal ImmutableArray<string> SourceReferences(ExecutionNodeId? node)
+    {
+        if (nodeSources.Length == 0 || node is not { } id || !nodeIndexes.TryGetValue(id, out var index))
+            return fallbackSources;
+
+        ref var slot = ref nodeSources[index];
+        if (slot.IsDefault)
+        {
+            var resolved = Document.Metadata.SourceMap.ResolveReferences($"/nodes/{index}", fallbackSources[0]);
+            ImmutableInterlocked.InterlockedInitialize(ref slot, resolved);
+        }
+        return slot;
+    }
 }
 
 /// <summary>Result of attempting target-independent Process compilation.</summary>
@@ -103,3 +155,9 @@ public sealed class ProcessCompilationResult
     /// <summary>Whether compilation produced a complete executable plan.</summary>
     public bool IsSuccessful => Plan is not null && Validation.IsValid;
 }
+
+// Present only for plans with scoped requests. The validation context owns no
+// other references to these maps after compilation.
+internal sealed record ProcessCompensationIndex(
+    IReadOnlyDictionary<ExecutionNodeId, RequestContractReference> Protocols,
+    ILookup<ExecutionNodeId, ExecutionNodeId> Successors);

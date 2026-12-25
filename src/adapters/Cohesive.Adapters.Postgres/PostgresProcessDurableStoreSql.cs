@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Sql;
 using System.Collections.Immutable;
+using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -22,9 +23,11 @@ internal sealed class PostgresProcessDurableStoreSql
     const string PageFingerprintsBinding = "page-fingerprints";
     const string PageFingerprintBinding = "page-fingerprint";
     const string PageContentBinding = "page-content";
+    const string TerminalBinding = "is-terminal";
     const string PageBytesBinding = "page-bytes";
 
     readonly SqlCommandTemplate loadRoot;
+    readonly SqlCommandTemplate lockRoot;
     readonly SqlCommandTemplate loadPages;
     readonly SqlCommandTemplate findPages;
     readonly SqlCommandTemplate insertPage;
@@ -32,21 +35,25 @@ internal sealed class PostgresProcessDurableStoreSql
     readonly SqlCommandTemplate updateRoot;
     readonly SqlCommandTemplate providerNow;
     readonly long maximumAggregateResultBytes;
+    readonly PostgresProcessDurableStoreOptions options;
 
     internal PostgresProcessDurableStoreSql(PostgresProcessDurableStoreOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        this.options = options;
         maximumAggregateResultBytes = options.MaximumAggregateBytes ?? long.MaxValue;
-        loadRoot = new SqlSelectBuilder(options.Instances, InstanceAlias)
+        var root = new SqlSelectBuilder(options.Instances, InstanceAlias)
             .Select(SqlExpression.Column(InstanceAlias, "physical_revision"), "physical_revision")
             .Select(SqlExpression.Column(InstanceAlias, "storage_format"), "storage_format")
             .Select(SqlExpression.Column(InstanceAlias, "aggregate_fingerprint"), "aggregate_fingerprint")
             .Select(SqlExpression.Column(InstanceAlias, "aggregate_bytes"), "aggregate_bytes")
             .Select(SqlExpression.Column(InstanceAlias, "page_manifest"), "page_manifest")
             .Select(SqlExpression.Column(InstanceAlias, "page_count"), "page_count")
+            .Select(SqlExpression.Column(InstanceAlias, "is_terminal"), "is_terminal")
             .Where(Equal(InstanceAlias, "authority_id", AuthorityBinding))
-            .Where(Equal(InstanceAlias, "instance_id", InstanceBinding))
-            .BuildTemplate(PostgresSqlDialect.Instance);
+            .Where(Equal(InstanceAlias, "instance_id", InstanceBinding));
+        loadRoot = root.BuildTemplate(PostgresSqlDialect.Instance);
+        lockRoot = root.ForUpdate().BuildTemplate(PostgresSqlDialect.Instance);
         loadPages = CreatePageLookup(options, includeContent: true);
         findPages = CreatePageLookup(options, includeContent: false);
         insertPage = new SqlInsertBuilder(options.Pages)
@@ -56,7 +63,6 @@ internal sealed class PostgresProcessDurableStoreSql
             .Value("content_bytes", SqlExpression.RuntimeParameter(PageBytesBinding))
             .Value("created_at", SqlExpression.Intrinsic(PostgresSqlDialect.ClockTimestampIntrinsic))
             .OnConflictDoNothing(["authority_id", "page_fingerprint"])
-            .Returning(SqlExpression.UnqualifiedColumn("page_fingerprint"), "page_fingerprint")
             .BuildTemplate(PostgresSqlDialect.Instance);
         insertRoot = new SqlInsertBuilder(options.Instances)
             .Value("authority_id", SqlExpression.RuntimeParameter(AuthorityBinding))
@@ -67,6 +73,7 @@ internal sealed class PostgresProcessDurableStoreSql
             .Value("aggregate_bytes", SqlExpression.RuntimeParameter(AggregateBytesBinding))
             .Value("page_manifest", SqlExpression.RuntimeParameter(PageManifestBinding))
             .Value("page_count", SqlExpression.RuntimeParameter(PageCountBinding))
+            .Value("is_terminal", SqlExpression.RuntimeParameter(TerminalBinding))
             .Value("updated_at", SqlExpression.Intrinsic(PostgresSqlDialect.ClockTimestampIntrinsic))
             .OnConflictDoNothing(["authority_id", "instance_id"])
             .Returning(SqlExpression.UnqualifiedColumn("physical_revision"), "physical_revision")
@@ -78,6 +85,7 @@ internal sealed class PostgresProcessDurableStoreSql
             .Set("aggregate_bytes", SqlExpression.RuntimeParameter(AggregateBytesBinding))
             .Set("page_manifest", SqlExpression.RuntimeParameter(PageManifestBinding))
             .Set("page_count", SqlExpression.RuntimeParameter(PageCountBinding))
+            .Set("is_terminal", SqlExpression.RuntimeParameter(TerminalBinding))
             .Set("updated_at", SqlExpression.Intrinsic(PostgresSqlDialect.ClockTimestampIntrinsic))
             .Where(Equal(tableAlias: null, "authority_id", AuthorityBinding))
             .Where(Equal(tableAlias: null, "instance_id", InstanceBinding))
@@ -89,8 +97,28 @@ internal sealed class PostgresProcessDurableStoreSql
             .BuildTemplate(PostgresSqlDialect.Instance);
     }
 
-    internal PostgresNpgsqlCommand LoadRoot(string authority, string instance) => Command(
-        template: loadRoot,
+    internal PostgresNpgsqlCommand ListInstances(string authority, string after, int maximumInstances, bool pendingOnly = false)
+    {
+        var identity = SqlExpression.Collate(SqlExpression.Column(InstanceAlias, "instance_id"), "C");
+        var builder = new SqlSelectBuilder(options.Instances, InstanceAlias)
+            .Select(identity, "instance_id")
+            .Where(Equal(InstanceAlias, "authority_id", AuthorityBinding))
+            .Where(SqlExpression.Binary(SqlBinaryOperator.GreaterThan, identity, SqlExpression.RuntimeParameter(InstanceBinding)))
+            .OrderBy(identity).Limit(maximumInstances);
+        var parameters = new Dictionary<string, PostgresNpgsqlParameter>(StringComparer.Ordinal)
+            { [AuthorityBinding] = Text(authority), [InstanceBinding] = Text(after) };
+        if (pendingOnly)
+        {
+            builder.Where(Equal(InstanceAlias, "is_terminal", TerminalBinding));
+            parameters.Add(TerminalBinding, new(false, PostgresRelationQueryScalarType.Boolean, IsArray: false));
+        }
+        return Command(builder.BuildTemplate(PostgresSqlDialect.Instance), parameters,
+            resultTypes: [PostgresRelationQueryScalarType.Text], maximumResultBytes: MaximumRootResultBytes)
+            with { MaximumRows = maximumInstances };
+    }
+
+    internal PostgresNpgsqlCommand LoadRoot(string authority, string instance, bool forUpdate = false) => Command(
+        template: forUpdate ? lockRoot : loadRoot,
         parameters: new Dictionary<string, PostgresNpgsqlParameter>(StringComparer.Ordinal)
         {
             [AuthorityBinding] = Text(authority),
@@ -103,7 +131,8 @@ internal sealed class PostgresProcessDurableStoreSql
             PostgresRelationQueryScalarType.Text,
             PostgresRelationQueryScalarType.Int64,
             PostgresRelationQueryScalarType.Text,
-            PostgresRelationQueryScalarType.Int32
+            PostgresRelationQueryScalarType.Int32,
+            PostgresRelationQueryScalarType.Boolean
         ],
         maximumResultBytes: MaximumRootResultBytes);
 
@@ -113,19 +142,19 @@ internal sealed class PostgresProcessDurableStoreSql
     internal PostgresNpgsqlCommand FindPages(string authority, ImmutableArray<string> fingerprints) =>
         PageLookup(findPages, authority, fingerprints, includeContent: false);
 
-    internal PostgresNpgsqlCommand InsertPage(
-        string authority,
-        PostgresProcessDurablePage page) => Command(
-        template: insertPage,
-        parameters: new Dictionary<string, PostgresNpgsqlParameter>(StringComparer.Ordinal)
+    internal NpgsqlBatchCommand InsertPage(string authority, PostgresProcessDurablePage page)
+    {
+        var command = new NpgsqlBatchCommand(insertPage.Text);
+        var parameters = OrderedParameters(insertPage, new Dictionary<string, PostgresNpgsqlParameter>(StringComparer.Ordinal)
         {
             [AuthorityBinding] = Text(authority),
             [PageFingerprintBinding] = Text(page.Fingerprint),
             [PageContentBinding] = new(page.Content.AsSpan().ToArray(), PostgresRelationQueryScalarType.Bytea, IsArray: false),
             [PageBytesBinding] = new(page.Content.Length, PostgresRelationQueryScalarType.Int32, IsArray: false)
-        },
-        resultTypes: [PostgresRelationQueryScalarType.Text],
-        maximumResultBytes: MaximumRootResultBytes);
+        });
+        PostgresNpgsqlExecution.BindParameters(command.Parameters, parameters, [], permitTemporalValues: false);
+        return command;
+    }
 
     internal PostgresNpgsqlCommand InsertRoot(
         string authority,
@@ -215,7 +244,8 @@ internal sealed class PostgresProcessDurableStoreSql
             [AggregateFingerprintBinding] = Text(aggregate.AggregateFingerprint),
             [AggregateBytesBinding] = new((long)aggregate.AggregateBytes, PostgresRelationQueryScalarType.Int64, IsArray: false),
             [PageManifestBinding] = Text(aggregate.Manifest),
-            [PageCountBinding] = new(aggregate.Pages.Length, PostgresRelationQueryScalarType.Int32, IsArray: false)
+            [PageCountBinding] = new(aggregate.Pages.Length, PostgresRelationQueryScalarType.Int32, IsArray: false),
+            [TerminalBinding] = new(aggregate.IsTerminal, PostgresRelationQueryScalarType.Boolean, IsArray: false)
         };
         if (expectedRevision is { } revision)
         {
@@ -234,7 +264,12 @@ internal sealed class PostgresProcessDurableStoreSql
         SqlCommandTemplate template,
         IReadOnlyDictionary<string, PostgresNpgsqlParameter> parameters,
         ImmutableArray<PostgresRelationQueryScalarType> resultTypes,
-        long maximumResultBytes)
+        long maximumResultBytes) =>
+        new(template.Text, OrderedParameters(template, parameters), resultTypes, maximumResultBytes);
+
+    static ImmutableArray<PostgresNpgsqlParameter> OrderedParameters(
+        SqlCommandTemplate template,
+        IReadOnlyDictionary<string, PostgresNpgsqlParameter> parameters)
     {
         var ordered = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(template.Parameters.Length);
         foreach (var slot in template.Parameters)
@@ -251,11 +286,7 @@ internal sealed class PostgresProcessDurableStoreSql
             throw new InvalidOperationException(
                 "The PostgreSQL Process-store SQL invocation supplied an unused parameter binding.");
         }
-        return new(
-            Text: template.Text,
-            Parameters: ordered.MoveToImmutable(),
-            ResultTypes: resultTypes,
-            MaximumResultBytes: maximumResultBytes);
+        return ordered.MoveToImmutable();
     }
 
     static PostgresNpgsqlParameter Text(string value) =>

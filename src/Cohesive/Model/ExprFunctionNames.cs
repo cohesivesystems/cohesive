@@ -48,6 +48,9 @@ public static class ExprFunctionNames
     /// <remarks>Does not reject false, zero, empty text or empty collections, or validate nested members.</remarks>
     public const string RequireValue = "requireValue";
 
+    /// <summary>Evaluate a selector on one required object. Only the receiver must be present and non-null.</summary>
+    public const string SelectMember = "selectMember";
+
     /// <summary>Parses invariant signed decimal text exactly; rejects whitespace, exponents, grouping, overflow and rounding.</summary>
     public const string ParseDecimal = "parseDecimal";
 
@@ -57,8 +60,16 @@ public static class ExprFunctionNames
     /// <summary>Parses signed ASCII integer text into a required non-null Int64, rejecting overflow.</summary>
     public const string ParseInt64 = "parseInt64";
 
+    /// <summary>Preserve an exact non-null portable integer as an Int64.</summary>
+    public const string WidenInt64 = "widenInt64";
+
     /// <summary>Returns the sole collection item; fails on empty or ambiguous collections rather than choosing by position.</summary>
     public const string Single = "single";
+
+    /// <summary>Selects one zero-based array element and evaluates a projection in its current-item scope.</summary>
+    /// <remarks>Requires a present array, an in-range integer index, and exactly one scoped projection.
+    /// Empty arrays and invalid indices fail; no whole-array projection or copy is performed.</remarks>
+    public const string ElementAt = "elementAt";
 
     /// <summary>
     /// Function name for concatenating string arguments.

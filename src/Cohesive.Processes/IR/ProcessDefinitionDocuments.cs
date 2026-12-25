@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text.Json;
 using Cohesive.Execution;
+using Cohesive.Processes.Compilation;
 using Cohesive.Model.Serialization;
 
 namespace Cohesive.Processes.IR;
@@ -163,9 +164,10 @@ public static class ProcessDefinitionDocuments
             out definition);
     }
 
-    static DocumentValidationResult ValidateCore(
+    internal static DocumentValidationResult ValidateCore(
         ExecutionDefinitionDocument document,
-        ProcessDefinitionValidationContext? context)
+        ProcessDefinitionValidationContext? context,
+        Action<ProcessCompensationIndex>? capture = null)
     {
         ArgumentNullException.ThrowIfNull(document);
         var graph = context?.ShapeGraph;
@@ -176,18 +178,19 @@ public static class ProcessDefinitionDocuments
             candidate => ProcessDefinitionValidator.Validate(
                 candidate,
                 context,
-                definitionReference),
+                definitionReference, capture),
             out _);
     }
 
     internal static DocumentValidationResult ValidatePrepared(
         ExecutionDefinitionDocument document,
         ProcessDefinition definition,
-        ProcessDefinitionValidationContext context) => Projection.ValidatePrepared(
+        ProcessDefinitionValidationContext context,
+        Action<ProcessCompensationIndex>? capture = null) => Projection.ValidatePrepared(
             ExecutionDefinitionDocumentValidator.Validate(document, context.ShapeGraph),
             document,
             definition,
-            candidate => ProcessDefinitionValidator.Validate(candidate, context, document.Reference));
+            candidate => ProcessDefinitionValidator.Validate(candidate, context, document.Reference, capture));
 
     internal static DocumentValidationResult ValidateAuthored(
         ExecutionDefinitionDocument document,

@@ -45,7 +45,8 @@ var model = new ServiceApiBindingsBuilder()
             new(command.IdempotencyKey),
             new(new(command.InstanceId), new(command.AttemptId)),
             ObservationValue.FromObject(command.Input)),
-        project: value => DecodeFulfillmentResult(value)))
+        project: value => DecodeFulfillmentResult(value),
+        authorizationPolicyResolver: (_, requirement) => requirement.Id))
     .Build(builder.Services, persistence);
 
 app.MapServices(model);
@@ -62,6 +63,49 @@ The same API can be included in a larger `ApiDefinition.Combine` and implemented
 endpoints. Instance-owned API catalogs use `Endpoints.AcceptedProcess<TRequest, TResult>(service, ...)` to declare and atomically register both endpoints. Standalone `service.AcceptedApi(...)` remains available; `Endpoints.Include(pair.Definition)` composes an already-declared pair. The pair binding
 checks both original operations belong to the contributed definition. Separately declared services remain supported.
 `MapServiceAcceptedProcess` is available for hosts that use native route registration directly.
+
+For an existing runtime, the example assumes the host registers ASP.NET policies named
+`orders.fulfill` and `orders.results.read`. Map each requirement to the appropriate native name for
+your host. The builder resolves both operations during `Implement` and reports
+`services.api.authorizationPolicyMissing` for absent or blank mappings. Direct route registration
+checks both operations before adding either route. When the host opts into `AddCohesiveAuthorization`,
+direct registration uses same-named policies unless an explicit resolver overrides them.
+The existing-runtime builder still needs a resolver at `Implement` time, before the host is built.
+Policy names are captured once. ASP.NET still
+looks up and enforces those policies at request time. Runtime admission and read checks remain
+independent. With `BindHosted` or `BindDurable`, omitting an explicit resolver keeps the generated
+operation-scoped policies backed by invocation authorization.
+
+## Location receipt and client polling
+
+Choose the location preset for an admission-only POST with a JSON string receipt. It declares the
+same outcome mappings for HTTP and OpenAPI. It leaves the native receipt contract available through
+the original two-type-argument overload.
+
+```csharp
+var api = service.AcceptedApi<FulfillCommand, FulfillmentResult, string>(
+    "fulfill", "fulfillment-result", "/orders/fulfillment", "/orders/fulfillment/{instanceId}",
+    AcceptedProcessResponses.Location());
+```
+
+The preset returns an empty 503 on admission capacity or quota policy failure and empty 202 or
+404 for pending or missing results. Its JSON string errors are 400 Invalid, 409 Conflict, 424 Rejected,
+500 Failed and 503 Offline. Use explicit mappings for bounded waits because a combined POST must
+agree on the body type of each status.
+
+```csharp
+using var admission = await client.PostAsJsonAsync("/orders/fulfillment", command, cancellationToken);
+admission.EnsureSuccessStatusCode();
+var path = admission.Headers.Location?.OriginalString ?? throw new InvalidOperationException("Missing result path.");
+using var reply = await AcceptedProcessClient.PollAsync(client, path, TimeSpan.FromSeconds(30), cancellationToken);
+reply.EnsureSuccessStatusCode();
+var result = await reply.Content.ReadFromJsonAsync<FulfillmentResult>(cancellationToken);
+```
+
+Configure the client's base address, credentials and redirect policy. Polling accepts a local path
+and repeats GET only on 202. It respects a positive Retry-After or waits one second. The first other
+response, including an error, belongs to the caller. The polling deadline covers requests through
+terminal headers. Canceling the wait leaves the admitted execution running.
 
 ## Observable protocol
 
@@ -133,3 +177,11 @@ repeat service/process arguments. It never constructs an executor during authori
 Separately declared services remain supported for reusable contracts and independent composition.
 `ServiceApiBindingsBuilder` and its prepared `ServiceApiBindings` live in the ASP.NET adapter; these are
 route implementation/preparation objects, not a second semantic service model.
+
+## Durable admission capacity and HTTP projections
+
+Set `maximumRetainedInstances` on the worker's `DurableTaskSequentialProcessPlanCatalog`. The first admission pins the policy for its authority, tenant and process definition in a durable entity. Every admission checks that policy, including unlimited admissions and replays. A worker with an unexpected limit returns the typed admission disposition `QuotaPolicyMismatch` (HTTP 503) before claiming an identity. Scopes are discovered on first use. To raise a finite limit in place, deploy the new maximum together with `raiseQuotaFrom: oldMaximum`. The entity compares the old limit before applying the increase and preserves the count and all replay rights. During a rolling deployment, the first raising worker to touch a scope changes its policy immediately. Old workers then return 503 for submissions and replays in that scope. Drain old admission workers before enabling the raise if clients require uninterrupted admission. A decrease or change between finite and unlimited retention requires a separate migration. Initialize a fresh scope for this prerelease.
+
+The quota counts distinct retained identities per authority, tenant and process definition. Completion and failure preserve replay rights, so neither releases a slot. At capacity, a replay returns its original receipt, a conflicting payload returns 409, and a new identity returns 503. All starts consult the scope policy entity. Metered starts also serialize on that entity to atomically commit the count and scheduling action. This bounds retained identities, with no throughput or eviction guarantee. The [fulfillment pilot](https://github.com/cohesivesystems/cohesive-evals/pull/56) records the unmetered HTTP latency comparison, SDK revisions, trial order and raw samples.
+
+Use `AcceptedProcessResponses.Receipt(link => ...)` to declare a typed public receipt and chain HTTP mappings. An unsuccessful canonical execution defaults to HTTP 422. A verified engine failure defaults to 500. Use `ExecutionFailed(status, body)` for canonical outcomes and `EngineFailed(status, body)` for verified engine failures. To expose a uniformly bodyless admission 503, declare both `AtCapacity(503)` and `QuotaPolicyMismatch(503)`. Each HTTP status on an accepted-process route must have one declared body type. An empty response counts as its own type. Route construction reports conflicting alternatives, including result reads that a bounded-wait POST can return. Use `ResultFailures(500, engineFailed: ..., infrastructureError: ...)` for two distinguishable public errors with a shared status and schema. To give them independent statuses, use `EngineFailed` and `InfrastructureError` separately. On a bounded-wait POST, shared admission and read rejection kinds use the polling problem type by default. Explicit admission mappings take precedence and are checked against the combined POST contract. Missing terminal evidence retains its infrastructure classification. Routing, OpenAPI and mock clients consume the declared contract.

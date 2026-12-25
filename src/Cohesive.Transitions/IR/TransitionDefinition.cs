@@ -1,3 +1,4 @@
+using Cohesive.Transitions.Machines;
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
@@ -33,6 +34,15 @@ public sealed record TransitionSubjectCreation
     public Expr InitialObservation { get; }
 }
 
+/// <summary>How a transition accounts for its entity's authoritative machine.</summary>
+public enum EntityMachineEffect
+{
+    /// <summary>Successful paths must execute exactly one named movement.</summary>
+    Movement,
+    /// <summary>Successful paths preserve classification and execute no named movement.</summary>
+    Preserve
+}
+
 /// <summary>
 /// Canonical, portable semantic definition of one deterministic aggregate transition.
 /// </summary>
@@ -53,6 +63,9 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
     /// <param name="subjectCreation">
     /// Optional explicit absent-subject initialization. Omission requires an existing aggregate observation.
     /// </param>
+    /// <param name="machineBinding">Entity-owned lifecycle classification, retained from the entity shape.</param>
+    /// <param name="machineEffect">Movement coverage or explicit state preservation.</param>
+    /// <param name="changes">Pure net-change event projections in declaration order.</param>
     [JsonConstructor]
     public TransitionDefinition(
         ValueContract input,
@@ -61,7 +74,10 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
         ImmutableArray<TransitionAdmissionRule> preconditions,
         SequenceTransitionNode body,
         ImmutableArray<TransitionInvariant> invariants = default,
-        TransitionSubjectCreation? subjectCreation = null)
+        TransitionSubjectCreation? subjectCreation = null,
+        EntityMachineBinding? machineBinding = null,
+        EntityMachineEffect machineEffect = EntityMachineEffect.Movement,
+        ImmutableArray<TransitionChangeProjection> changes = default)
     {
         Input = input;
         Observation = observation;
@@ -70,6 +86,9 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
         Body = body;
         Invariants = invariants.IsDefault ? [] : invariants;
         SubjectCreation = subjectCreation;
+        MachineBinding = machineBinding;
+        MachineEffect = machineEffect;
+        Changes = changes.IsDefaultOrEmpty ? default : changes;
     }
 
     /// <summary>Typed invocation input contract.</summary>
@@ -96,6 +115,22 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public TransitionSubjectCreation? SubjectCreation { get; }
 
+    /// <summary>Exact entity-owned lifecycle; absent only for an unbound entity.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EntityMachineBinding? MachineBinding { get; }
+
+    /// <summary>Successful-path interpretation in the bound machine.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public EntityMachineEffect MachineEffect { get; }
+
+    /// <summary>Net-change projections for transactional publication, separate from inline body effects.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ImmutableArray<TransitionChangeProjection> Changes { get; }
+
+    internal TransitionDefinition AppendChange(TransitionChangeProjection projection) =>
+        new(Input, Observation, Outcome, Preconditions, Body, Invariants, SubjectCreation, MachineBinding,
+            MachineEffect, Changes.IsDefault ? [projection] : Changes.Add(projection));
+
     /// <summary>Compares definitions by complete persisted semantic value.</summary>
     /// <param name="other">Definition to compare with this value.</param>
     /// <returns><see langword="true"/> when every persisted semantic member is equal.</returns>
@@ -108,7 +143,10 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
         && Preconditions.SequenceEqual(other.Preconditions)
         && Body == other.Body
         && Invariants.SequenceEqual(other.Invariants)
-        && SubjectCreation == other.SubjectCreation;
+        && SubjectCreation == other.SubjectCreation
+        && Equals(MachineBinding, other.MachineBinding)
+        && MachineEffect == other.MachineEffect
+        && (Changes == other.Changes || !Changes.IsDefault && !other.Changes.IsDefault && Changes.SequenceEqual(other.Changes));
 
     /// <summary>Returns a structural hash code for persisted semantic value.</summary>
     /// <returns>A hash code derived from all typed contracts, rules, body nodes, and invariants.</returns>
@@ -130,6 +168,10 @@ public sealed record TransitionDefinition : IImmutableExecutionDefinition
         }
 
         hash.Add(SubjectCreation);
+        hash.Add(MachineBinding);
+        hash.Add(MachineEffect);
+        if (!Changes.IsDefault)
+            foreach (var change in Changes) hash.Add(change);
 
         return hash.ToHashCode();
     }
@@ -180,4 +222,28 @@ public sealed record TransitionInvariant
 
     /// <summary>Pure predicate that must hold after candidate updates are applied.</summary>
     public Expr Predicate { get; }
+}
+
+/// <summary>One pure after-decision projection. Transport and consumer policies are bound separately.</summary>
+public sealed record TransitionChangeProjection
+{
+    /// <summary>Declare a net change in the existing subject.</summary>
+    /// <param name="field">Watched field path.</param>
+    /// <param name="contract">Exact event reference.</param>
+    /// <param name="payload">Portable payload expression.</param>
+    /// <exception cref="ArgumentNullException">Missing contract or payload.</exception>
+    [JsonConstructor]
+    public TransitionChangeProjection(FieldPath field, DomainEventContractReference contract, Expr payload)
+    {
+        Field = field;
+        Contract = contract ?? throw new ArgumentNullException(nameof(contract));
+        Payload = payload ?? throw new ArgumentNullException(nameof(payload));
+    }
+
+    /// <summary>Field compared between original and final observations.</summary>
+    public FieldPath Field { get; }
+    /// <summary>Exact versioned domain fact.</summary>
+    public DomainEventContractReference Contract { get; }
+    /// <summary>Expression over the before and after bindings.</summary>
+    public Expr Payload { get; }
 }

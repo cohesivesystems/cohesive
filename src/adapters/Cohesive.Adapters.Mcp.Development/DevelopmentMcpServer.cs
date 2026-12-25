@@ -1,0 +1,115 @@
+using System.Collections.Immutable;
+using Cohesive.Model;
+using Cohesive.Relations.IR;
+using Cohesive.Api.Services;
+using System.Reflection;
+using Cohesive.Execution;
+using Cohesive.Model.Serialization;
+using Cohesive.Processes.IR;
+using Cohesive.Relations.Serialization;
+using Cohesive.Semantics;
+using Cohesive.Sdk.Discovery;
+using Cohesive.Transitions.IR;
+using ModelContextProtocol;
+using ModelContextProtocol.Server;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Cohesive.Adapters.Mcp.Development;
+
+/// <summary>Host-owned, versioned development guidance, independent of any application snapshot.</summary>
+/// <param name="Version">Exact guide revision supplied by its producer.</param>
+/// <param name="Content">Human-readable authoring and tool guidance.</param>
+public sealed record DevelopmentGuide(string Version, string Content);
+
+/// <summary>Composable stdio hosting over an explicitly configured semantic workspace.</summary>
+public static class DevelopmentMcpServer
+{
+    static readonly string Version = typeof(DevelopmentMcpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+    static readonly DevelopmentGuide DefaultGuide = new(Version, ReadResource("AuthoringGuide.md"));
+
+    internal static DevelopmentGuide Learn(string? topic, string? query, bool full, string? example)
+    {
+        if (example is not null)
+        {
+            if (full || query is not null)
+                throw new ArgumentException("Use example alone or with its topic. Omit query and full.");
+            return new(Version, SdkCatalog.FindExample(example, topic).Snippet);
+        }
+        topic ??= "capabilities";
+        // Keep index/search validation and full examples identical to the CLI.
+        if (full || topic == "capabilities" || query is not null)
+            return new(Version, SdkCatalog.Learn(topic, query));
+
+        var entry = SdkCatalog.Get(topic);
+        var preview = entry.Card;
+        // Runnable examples start with an authoring note before their setup instructions.
+        if (entry.Source is not null)
+        {
+            preview += $"\nUse learn(example: …) once per group. {SdkCatalog.ExampleList(topic)}.";
+            preview += "\n" + entry.Details.Split("\n\n", 2)[0];
+        }
+        if (SdkCatalog.ServiceContext(topic) is { } context)
+            preview += $"\n{context} {SdkCatalog.ServiceHint}";
+        return new(Version, $"{preview}\nFor the complete guide use learn(topic: \"{topic}\", full: true).");
+    }
+
+    /// <summary>Creates the standalone server's conventional validator configuration.</summary>
+    /// <param name="root">Repository root.</param>
+    /// <param name="bundlePath">Repository-relative export path.</param>
+    /// <returns>A workspace with domain-owned execution/relation validators and endpoint inspection readers.</returns>
+    /// <exception cref="ArgumentException">The workspace paths are invalid.</exception>
+    /// <remarks>Custom hosts may construct SemanticWorkspace directly with their own domain-owned validators.</remarks>
+    public static SemanticWorkspace CreateDefaultWorkspace(string root, string bundlePath) =>
+        InspectionWorkspace.Open(root, bundlePath);
+
+    /// <summary>Runs the same tools over a caller-configured workspace without loading plug-ins or application assemblies.</summary>
+    /// <param name="workspace">Workspace owning validator policy and repository scope.</param>
+    /// <param name="guide">Optional host-specific guidance; null uses the adapter's versioned guide.</param>
+    /// <param name="cancellationToken">Stops the stdio session.</param>
+    /// <returns>Completes when the client disconnects or cancellation ends the session.</returns>
+    /// <exception cref="ArgumentNullException">The workspace is null.</exception>
+    /// <exception cref="ArgumentException">The supplied guide version or content is empty.</exception>
+    /// <exception cref="OperationCanceledException">The session is cancelled.</exception>
+    /// <exception cref="IOException">Stdio transport fails.</exception>
+    public static async Task RunAsync(SemanticWorkspace workspace, DevelopmentGuide? guide = null, CancellationToken cancellationToken = default)
+    {
+        var options = CreateOptions(workspace, guide);
+        await using var server = McpServer.Create(new StdioServerTransport(options), options);
+        await server.RunAsync(cancellationToken);
+    }
+
+    internal static McpServerOptions CreateOptions(SemanticWorkspace workspace, DevelopmentGuide? guide = null)
+    {
+        ArgumentNullException.ThrowIfNull(workspace);
+        guide ??= DefaultGuide;
+        ArgumentException.ThrowIfNullOrWhiteSpace(guide.Version);
+        ArgumentException.ThrowIfNullOrWhiteSpace(guide.Content);
+        var tools = new DevelopmentTools(workspace, guide);
+        // Positional record fields are required by the advertised schema even when nullable.
+        // Keep nulls on the wire, including the last page's nextOffset.
+        var serializer = new JsonSerializerOptions(McpJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never
+        };
+        McpServerTool Tool(Delegate method) => McpServerTool.Create(method, new() { SerializerOptions = serializer });
+
+        return new()
+        {
+            ServerInfo = new() { Name = "cohesive-development", Version = Version },
+            ServerInstructions = "Use learn for guidance without a snapshot. Use learn(example: API name) for focused snippets. Filter workspace by kind and retain snapshotId. Use explain for a bounded summary. Use inspect sourceMappings to locate declarations and references to find direct consumers and impact for bounded transitive evidence paths. Edit owning source and re-export. ChangedInputs means the model is stale. Use compatibility with both snapshots for directional portable HTTP/JSON contract findings. Read limitations; this server never edits IR or executes application code.",
+            ToolCollection =
+            [
+                Tool(tools.Workspace), Tool(tools.Lookup), Tool(tools.Resolve), Tool(tools.TracePost),
+                Tool(tools.Explain), Tool(tools.Inspect), Tool(tools.Check),
+                Tool(tools.Compare), Tool(tools.Learn), Tool(tools.References), Tool(tools.Impact), Tool(tools.Compatibility)
+            ]
+        };
+    }
+
+    static string ReadResource(string name)
+    {
+        using var reader = new StreamReader(typeof(DevelopmentMcpServer).Assembly.GetManifestResourceStream(name)!);
+        return reader.ReadToEnd();
+    }
+}

@@ -13,6 +13,82 @@ namespace Cohesive.Tests.Model;
 
 public sealed class ObservationValueTests
 {
+    sealed class AliasedProperties(List<string> reads)
+    {
+        [JsonPropertyName("z")]
+        public int First { get { reads.Add(nameof(First)); return 1; } }
+
+        [JsonPropertyName("a")]
+        public string? Middle { get { reads.Add(nameof(Middle)); return null; } }
+
+        [JsonPropertyName("z")]
+        public int Last { get { reads.Add(nameof(Last)); return 2; } }
+    }
+
+    [Fact]
+    public void ClrProjectionReadsAllGettersBeforeOrderingAndKeepsLastAlias()
+    {
+        var reads = new List<string>();
+        var fields = ObservationValue.FromObject(new AliasedProperties(reads)).Fields!;
+        Assert.Equal(["First", "Middle", "Last"], reads);
+        Assert.Equal(["a", "z"], fields.Keys);
+        Assert.Equal(ObservationValue.Null, fields["a"]);
+        Assert.Equal(2, fields["z"].Int64);
+        Assert.False(fields.ContainsKey("Z"));
+    }
+
+    public sealed record SequencedRow(string Id, [property: JsonPropertyName("sequence")] int Sequence);
+    public sealed record OptionalSequence(int? Sequence);
+    public sealed class UnreadableSequence
+    {
+        public int Sequence => throw new InvalidOperationException("Cannot read sequence.");
+    }
+
+    static ObservationLayout ProjectionLayout<T>() where T : notnull =>
+        ObservationLayout.Create(new ClrShapeGraphBuilder().UsePublicJsonContracts(JsonSerializerOptions.Default)
+            .AddShape<T>().BuildResult().GetShape<T>());
+
+    [Fact]
+    public void CompiledIntReaderMatchesCanonicalSlotsWithoutBoxing()
+    {
+        var layout = ProjectionLayout<SequencedRow>();
+        var project = ObservationValue.CompileCompleteScalarProjection(typeof(SequencedRow), layout);
+        Assert.NotNull(project);
+        var slots = new ObservationValue[layout.Count + 2];
+        foreach (var sequence in new[] { int.MinValue, -1, 0, 1, int.MaxValue })
+        {
+            var row = new SequencedRow("stop", sequence);
+            var canonical = ObservationValue.FromObject(row);
+            project(row, slots, 1);
+            for (var ordinal = 0; ordinal < layout.Count; ordinal++)
+                Assert.Equal(canonical.GetProperty(layout.FieldIdentities[ordinal]), slots[ordinal + 1]);
+        }
+        Assert.Equal(ObservationValueKind.Undefined, slots[0].Kind);
+        Assert.Equal(ObservationValueKind.Undefined, slots[^1].Kind);
+
+        var repeated = new SequencedRow("stop", int.MinValue);
+        project(repeated, slots, 1);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+            project(repeated, slots, 1);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0L, allocated);
+    }
+
+    [Fact]
+    public void CompiledIntReaderPreservesGetterExceptionsAndNullableFallback()
+    {
+        var row = new UnreadableSequence();
+        var layout = ProjectionLayout<UnreadableSequence>();
+        var project = ObservationValue.CompileCompleteScalarProjection(typeof(UnreadableSequence), layout);
+        Assert.NotNull(project);
+        var canonical = Assert.Throws<System.Reflection.TargetInvocationException>(() => ObservationValue.FromObject(row));
+        var compiled = Assert.Throws<System.Reflection.TargetInvocationException>(() =>
+            project(row, new ObservationValue[layout.Count], 0));
+        Assert.Equal(canonical.InnerException!.Message, Assert.IsType<InvalidOperationException>(compiled.InnerException).Message);
+        Assert.Null(ObservationValue.CompileCompleteScalarProjection(typeof(OptionalSequence), ProjectionLayout<OptionalSequence>()));
+    }
+
     [Theory]
     [InlineData("0", "0")]
     [InlineData("-0.000", "0")]
@@ -146,6 +222,73 @@ public sealed class ObservationValueTests
         var ex = Assert.Throws<InvalidOperationException>(() => ObservationValue.FromObject(node));
 
         Assert.Contains("Cyclic CLR object graphs", ex.Message, StringComparison.Ordinal);
+    }
+
+    sealed record Branch(object? Value);
+    readonly record struct Box(object? Value);
+
+    [Fact]
+    public void ShallowReferenceProjectionAllocatesOnlyAsMuchAsPreboxedValues()
+    {
+        // Identical property layouts. Value receivers never enter the reference path.
+        object flat = new Branch("leaf");
+        object nested = new Branch(flat);
+        object boxed = new Box("leaf");
+        object boxedNested = new Box(boxed);
+        Assert.True(ObservationValue.DeepEquals(ObservationValue.FromObject(boxedNested), ObservationValue.FromObject(nested)));
+        Assert.InRange(Measure(flat) - Measure(boxed), -4096L, 4096L);
+        Assert.InRange(Measure(nested) - Measure(boxedNested), -4096L, 4096L);
+
+        static long Measure(object input)
+        {
+            for (var i = 0; i < 512; i++)
+                _ = ObservationValue.FromObject(input);
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 2048; i++)
+                _ = ObservationValue.FromObject(input);
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void ProjectionDetectsBackEdgesAcrossObjectsCollectionsAndValueReceivers(int ancestor)
+    {
+        var map = new Dictionary<string, object>();
+        var items = new object[1];
+        var leaf = new Branch(items);
+        var root = new Branch(new Box(map));
+        map["next"] = leaf;
+        object[] path = [root, map, leaf, items];
+        items[0] = path[ancestor];
+        Assert.Throws<InvalidOperationException>(() => ObservationValue.FromObject(root));
+        Assert.Throws<InvalidOperationException>(() => ObservationValue.FromClrPropertyBag(root));
+
+        items[0] = "ok";
+        Assert.True(ObservationValue.DeepEquals(
+            ObservationValue.FromObject(root), ObservationValue.FromClrPropertyBag(root)));
+    }
+
+    [Fact]
+    public void ProjectionUnwindsRepeatedSiblingsAndUsesReferenceIdentityAtEveryDepth()
+    {
+        var leaf = new EqualNode();
+        var nodes = Enumerable.Repeat(leaf, 4096).ToArray();
+        var graph = new EqualNode { Next = new EqualNode { Next = nodes } };
+        var value = ObservationValue.FromObject(graph);
+        var items = value.GetProperty("Next").GetProperty("Next").Array;
+        Assert.Equal(nodes.Length, items.Length);
+        Assert.All(items, item => Assert.Equal(ObservationValue.Null, item.GetProperty("Next")));
+    }
+
+    sealed class EqualNode
+    {
+        public object? Next { get; init; }
+        public override bool Equals(object? obj) => obj is EqualNode;
+        public override int GetHashCode() => 0;
     }
 
     [Fact]

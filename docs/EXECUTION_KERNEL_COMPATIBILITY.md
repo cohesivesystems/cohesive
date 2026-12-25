@@ -473,8 +473,8 @@ synchronous host port supplies explicit Transition, Relation/Query, and Signal-t
 while semantic cancellation is observed only at an activation safe point; no `CancellationToken`, task, repository,
 clock, or provider type enters canonical state. A target-neutral asynchronous host port is a physical execution
 interpretation of that same evidence boundary. `ProcessReferenceInterpreter.ActivateAsync` suspends on one exact
-unmaterialized occurrence, awaits it with an `OperationContext`, and re-enters the unchanged reducer with the
-retained result. Caller cancellation aborts physical execution without manufacturing a semantic decision. Typed
+host occurrence, awaits it with an `OperationContext`, and resumes the invocation-local reducer at that
+occurrence in canonical token order. Caller cancellation aborts physical execution without manufacturing a semantic decision. Typed
 Process Relation/Query handler catalogs remain runtime deployment projections and require the exact canonical
 definition identity, revision, and fingerprint for both authored Relations and hosted Queries. Duplicate exact
 registrations and conflicting fingerprints fail at catalog construction. Outcome-aware typed registrations preserve

@@ -1,3 +1,4 @@
+using Cohesive.Transitions.Machines;
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
@@ -296,6 +297,14 @@ public enum TransitionTraceEventKind
 /// <summary>One event in deterministic semantic execution order.</summary>
 public sealed record TransitionTraceEvent
 {
+    // Reads, predicates, outcomes and initialization need neither group. Keep
+    // both optional so round-tripping never depends on inferring fields from Kind.
+    sealed record Write(FieldPath? Path, PortableValue? Before, bool? Changed);
+    sealed record Routing(ExecutionNodeId? SelectedCase, ExecutionDefinitionReference? Contract, ExecutionNodeId? Edge);
+
+    readonly Write? write;
+    readonly Routing? routing;
+
     [JsonConstructor]
     internal TransitionTraceEvent(
         int sequence,
@@ -315,13 +324,11 @@ public sealed record TransitionTraceEvent
         Kind = kind;
         Node = node;
         Access = access;
-        Path = path;
-        SelectedCase = selectedCase;
-        Before = before;
+        if (path is not null || before is not null || changed is not null)
+            write = new(path, before, changed);
+        if (selectedCase is not null || contract is not null || edge is not null)
+            routing = new(selectedCase, contract, edge);
         After = after;
-        Changed = changed;
-        Contract = contract;
-        Edge = edge;
         Detail = detail;
     }
 
@@ -338,25 +345,25 @@ public sealed record TransitionTraceEvent
     public TransitionObservationAccess? Access { get; }
 
     /// <summary>Written path for patch and derived-field events.</summary>
-    public FieldPath? Path { get; }
+    public FieldPath? Path => write?.Path;
 
     /// <summary>Selected case or fallback identity for branch events.</summary>
-    public ExecutionNodeId? SelectedCase { get; }
+    public ExecutionNodeId? SelectedCase => routing?.SelectedCase;
 
     /// <summary>Value before an executed write.</summary>
-    public PortableValue? Before { get; }
+    public PortableValue? Before => write?.Before;
 
     /// <summary>Value after an executed write.</summary>
     public PortableValue? After { get; }
 
     /// <summary>Whether an executed write changed semantic value.</summary>
-    public bool? Changed { get; }
+    public bool? Changed => write?.Changed;
 
     /// <summary>Referenced interaction or Machine definition for emission and movement events.</summary>
-    public ExecutionDefinitionReference? Contract { get; }
+    public ExecutionDefinitionReference? Contract => routing?.Contract;
 
     /// <summary>Moved Machine edge identity for movement events.</summary>
-    public ExecutionNodeId? Edge { get; }
+    public ExecutionNodeId? Edge => routing?.Edge;
 
     /// <summary>Stable explanatory detail for predicate and outcome events.</summary>
     public string? Detail { get; }
@@ -365,7 +372,7 @@ public sealed record TransitionTraceEvent
 /// <summary>Ordered, provenance-pinned evidence for one Transition activation.</summary>
 public sealed class TransitionExecutionEvidence
 {
-    /// <summary>Creates execution evidence from its authoritative ordered trace.</summary>
+    /// <summary>Creates execution evidence from its authoritative ordered trace and lifecycle authority.</summary>
     /// <param name="definition">Exact originating Transition definition.</param>
     /// <param name="activation">Stable activation identity.</param>
     /// <param name="trace">Complete ordered semantic trace.</param>
@@ -374,10 +381,12 @@ public sealed class TransitionExecutionEvidence
     /// entry.
     /// </exception>
     /// <exception cref="ArgumentNullException"><paramref name="definition"/> is <see langword="null"/>.</exception>
+    /// <param name="machineBinding">Lifecycle authority checked by execution; null for unbound entities.</param>
     public TransitionExecutionEvidence(
         ExecutionDefinitionReference definition,
         ActivationId activation,
-        ImmutableArray<TransitionTraceEvent> trace)
+        ImmutableArray<TransitionTraceEvent> trace,
+        EntityMachineBinding? machineBinding = null)
     {
         Definition = Guard.RequireNotNull(definition);
         if (string.IsNullOrWhiteSpace(activation.Value))
@@ -395,7 +404,12 @@ public sealed class TransitionExecutionEvidence
 
         Activation = activation;
         Trace = trace;
+        MachineBinding = machineBinding;
     }
+
+    /// <summary>Lifecycle authority checked during execution and required during entity state preparation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public EntityMachineBinding? MachineBinding { get; }
 
     /// <summary>Exact originating Transition definition.</summary>
     public ExecutionDefinitionReference Definition { get; }
@@ -484,6 +498,10 @@ public sealed class TransitionDecision
 
     /// <summary>Terminal semantic decision category.</summary>
     public TransitionDecisionKind Kind { get; }
+
+    /// <summary>True for an applied transition or an accepted no-change outcome.</summary>
+    [JsonIgnore]
+    public bool IsAccepted => Kind is TransitionDecisionKind.Applied or TransitionDecisionKind.NoChange;
 
     /// <summary>Typed authored outcome when the terminal category carries one.</summary>
     public PortableValue? Outcome { get; }

@@ -5,6 +5,13 @@ using Cohesive.Relations.Compilation;
 
 namespace Cohesive.Relations.Execution;
 
+/// <summary>A query exceeded its configured complete-result budget. No partial result is available.</summary>
+public class RelationQueryResultLimitExceededException : InvalidOperationException
+{
+    /// <summary>Describe the budget violation for internal diagnostics.</summary>
+    public RelationQueryResultLimitExceededException(string message) : base(message) { }
+}
+
 /// <summary>A prepared execution binding for one canonical query and its local typed result projection.</summary>
 /// <typeparam name="TInput">Canonical invocation parameter type.</typeparam>
 /// <typeparam name="TResult">Application result type, including the definition's empty-result policy.</typeparam>
@@ -27,6 +34,7 @@ public interface IRelationQueryReader<TInput, TResult>
     /// <param name="input">Value for the definition's invocation parameter.</param>
     /// <param name="cancellationToken">Cancels delegated backend work and result acquisition.</param>
     /// <returns>The definition's typed result; absence follows its declared projection policy.</returns>
+    /// <exception cref="RelationQueryResultLimitExceededException">The complete result exceeds a row or byte budget.</exception>
     /// <exception cref="OperationCanceledException">The invocation was canceled.</exception>
     /// <remarks>Validation, provider and projection failures propagate. No implicit retry or partial-success fallback
     /// is permitted by this contract. The caller retains ownership of resources supplied at registration.</remarks>
@@ -57,4 +65,13 @@ public interface IRelationQueryRowsReader
     Task<ImmutableArray<ObservationValue>> ReadAsync(
         IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
         CancellationToken cancellationToken = default);
+}
+
+
+/// <summary>Invoke a prepared parameterless row query without supplying a placeholder.</summary>
+public static class ParameterlessRelationQueryReader
+{
+    /// <summary>Read the complete parameterless result with the reader's declared consistency and bounds.</summary>
+    public static Task<TResult> ReadAsync<TResult>(this IRelationQueryReader<Unit, TResult> reader,
+        CancellationToken cancellationToken = default) => reader.ReadAsync(Unit.Value, cancellationToken);
 }

@@ -1,6 +1,7 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Identity;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
@@ -31,13 +32,25 @@ public sealed class ServiceEphemeralProcessBinding : ServiceBinding
         Host = host ?? throw new ArgumentNullException(nameof(host));
     }
 
+    /// <summary>Bind an exact atomic Process. Only the target can supply its transaction-scoped host.</summary>
+    public ServiceEphemeralProcessBinding(string operationId, IAtomicProcessBinding binding)
+        : base(operationId)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+        AtomicScope = binding.Scope;
+        Authority = binding.Scope.Authority;
+        Executor = EphemeralProcessExecutor.BindAtomic(binding);
+    }
+
     /// <summary>Prepared canonical execution; contains no invocation state.</summary>
     public EphemeralProcessExecutor Executor { get; }
+    internal bool RequiresActor { get; init; }
     /// <summary>Host-associated authority; logical tenant is supplied by invocation admission.</summary>
     public string Authority { get; }
     /// <summary>Optional exact deterministic classifier of the successful public output.</summary>
     public DeterministicHostedQueryBinding? ResultClassifier { get; }
-    internal Func<OperationContext, ExecutionApiInvocationContext, IAsyncProcessReferenceHost> Host { get; }
+    internal InteractionAuthorityScope? AtomicScope { get; }
+    internal Func<OperationContext, ExecutionApiInvocationContext, IAsyncProcessReferenceHost>? Host { get; }
 
     internal override void Validate(ServiceOperation operation)
     {
@@ -74,24 +87,32 @@ public sealed partial class ServiceRuntime
         try
         {
             var invocation = await AdmitProcessAsync(context, operation, binding.Authority, ProcessStartWireNames.Start,
-                operation.Process).ConfigureAwait(false);
+                operation.Process, binding.AtomicScope).ConfigureAwait(false);
             if (invocation is null)
                 return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "The caller is not authorized to invoke this operation.");
+            if (binding.RequiresActor && (!input.TryGetField(FieldPath.FromField(nameof(IActorCommand.Actor)), out var actor)
+                || actor.Kind != ObservationValueKind.String || actor.GetString() != context.GetIdentityContextOrDefault()?.Actor.Id))
+                return Reject(ApiResultKind.Forbidden, "services.authorization.actorMismatch", "Expected the authenticated actor.");
             evidence.Record("authorityAdmitted");
             var materialized = PortableValue.Concrete(binding.Executor.Plan.Definition.Input, input);
             if (!PortableExecutionValidator.Validate(materialized, binding.Executor.Plan.ValidationContext.ShapeGraph).IsValid)
                 return Reject(ApiResultKind.ValidationFailed, "services.process.inputInvalid", "Input must satisfy the exact Process contract.");
             context.ThrowIfCancellationRequested();
-            var host = binding.Host(context, invocation)
-                ?? throw new InvalidOperationException("The Process host factory returned null.");
             var attribution = new ProcessControlCommandContext(new($"ephemeral/{invocationIdentity.ProcessInstanceId.Value}"),
                 new($"ephemeral/{invocationIdentity.ProcessInstanceId.Value}"), invocationIdentity.ProcessInstanceId,
                 invocation.Authorization, invocation.IssuedAtUtc, invocation.Provenance);
-            var execution = await binding.Executor.ExecuteAsync(context, invocationIdentity, materialized,
-                new(invocation.Authorization.AuthorityScope, new(invocationIdentity.ProcessInstanceId.Value),
-                    new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
-                    binding.Executor.Plan.Document.Metadata.Provenance),
-                new StartAttributedHost(host, attribution), operation.Execution!.Timeout!.Value).ConfigureAwait(false);
+            var activation = new ProcessActivationContext(invocation.Authorization.AuthorityScope,
+                new(invocationIdentity.ProcessInstanceId.Value),
+                new(InteractionDurabilityDemand.ActivationLocal, InteractionVisibilityDemand.ActivationLocal),
+                binding.Executor.Plan.Document.Metadata.Provenance);
+            var timeout = operation.Execution!.Timeout!.Value;
+            var execution = binding.Host is null
+                ? await binding.Executor.ExecuteAtomicAsync(context, invocationIdentity, materialized, activation,
+                    timeout, attribution).ConfigureAwait(false)
+                : await binding.Executor.ExecuteAsync(context, invocationIdentity, materialized, activation,
+                    binding.Host(context, invocation)
+                        ?? throw new InvalidOperationException("The Process host factory returned null."),
+                    timeout, attribution).ConfigureAwait(false);
             var decision = execution.Decision;
             evidence.Record("processExecutionCompleted");
             var kind = decision.Disposition switch
@@ -109,6 +130,20 @@ public sealed partial class ServiceRuntime
             }
             return new(kind, execution, decision.Diagnostics, evidence.Complete(kind));
         }
+        catch (EphemeralProcessExecutionException exception) when (binding.AtomicScope is not null
+            && exception.InnerException is Cohesive.Identity.MembershipUnavailableException)
+        {
+            throw new Cohesive.Identity.MembershipUnavailableException(exception.InnerException);
+        }
+        catch (Cohesive.Identity.MembershipDeniedException) when (binding.AtomicScope is not null)
+        {
+            return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "Current membership denied admission.");
+        }
+        catch (EphemeralProcessExecutionException exception) when (binding.AtomicScope is not null
+            && exception.InnerException is UnauthorizedAccessException)
+        {
+            return Reject(ApiResultKind.Forbidden, "services.authorization.resourceDenied", "The caller cannot access this resource.");
+        }
         catch (Exception exception)
         {
             evidence.Fail(exception);
@@ -121,15 +156,4 @@ public sealed partial class ServiceRuntime
             return new(kind, null, [new(code, DiagnosticSeverity.Error, message)], evidence.Complete(kind));
         }
     }
-
-    sealed class StartAttributedHost(IAsyncProcessReferenceHost host, ProcessControlCommandContext attribution) : IAsyncProcessReferenceHost
-    {
-        public ValueTask<ProcessOperationResult> EvaluateRelationAsync(OperationContext context, ProcessRelationEvaluation evaluation) =>
-            host.EvaluateRelationAsync(context, evaluation.WithInvocationStartContext(attribution));
-        public ValueTask<ProcessOperationResult> InvokeTransitionAsync(OperationContext context, ProcessTransitionInvocation invocation) =>
-            host.InvokeTransitionAsync(context, invocation);
-        public ValueTask<ProcessSignalTargetResult> ResolveSignalTargetAsync(OperationContext context, ProcessSignalTargetResolution resolution) =>
-            host.ResolveSignalTargetAsync(context, resolution);
-    }
-
 }

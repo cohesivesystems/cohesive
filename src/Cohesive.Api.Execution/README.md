@@ -107,6 +107,13 @@ decision and conditional commit. API CLR types are checked projections of the Tr
 
 `IdentityServiceInvocationAuthorization` interprets declared requirements as explicit capabilities in
 normalized identity grants and checks logical entity ownership independently of physical placement.
+When binding a protected read or PostgreSQL atomic command, each resource must expose the
+policy's exact logical field as a single string. For example, `Tenant` and `tenant` can map to
+the same database column yet fail binding with `services.binding.ownershipFieldInvalid`.
+Check JSON aliases on every loaded entity and creation target. Binding validates the shape.
+A missing value or a different owner still denies access at invocation.
+See `cohesive learn atomic-service` and run the sample with `--existing-host` to add a
+service to an existing ASP.NET host using `ForServices()`.
 It adds the existing `Cohesive.Identity` dependency to this optional composition package. Generic API
 consumers still do not acquire storage, identity or Process runtime dependencies through `Cohesive.Api`.
 
@@ -560,3 +567,158 @@ ASP.NET hosts can pass `RequestIdentityTargeting.For<TInput>` to `FromPolicy` or
 and operation-context access during preparation. Future requests still need the operation
 middleware and a resolved identity: absence returns a 401 failure before flag evaluation,
 not an anonymous targeting default. Startup cannot prove future request identity.
+
+## Entity transition discovery
+
+`ServiceRuntime.InspectTransitionsAsync` exposes actor-specific, snapshot-bound availability of registered
+entity transitions, using the existing authorization policy and canonical Transition interpreter without writes.
+See [transition discovery](Services/TRANSITION_DISCOVERY.md) for capability grants, visibility policy, input
+requirements, result semantics and execution rechecks.
+
+## Typed hosted execution
+
+Pass the same repositories to `declaration.Bind(process, orders, inventory, reservations)` or
+`declaration.PrepareProcess(process, orders, inventory, reservations)`. Both match exact observation
+contracts and reject duplicate or missing authorities during setup. Use the resolver overload for
+additional interaction contracts or native queries.
+
+```csharp
+var execution = await hosted.ExecuteAsync(context, new(new(operationId), new("attempt/1")), input);
+var result = execution.RequireResult();
+```
+
+The host supplies the declared operation. The caller supplies the instance and attempt. Inspect
+`execution.Response` for the original service kind, diagnostics, trace and decision before requiring
+success. Cancellation propagates. A missing, redacted or nonterminal result raises an invalid operation
+error. Incompatible JSON raises a decoding error. Record constructor requirements and enum converters
+apply. Reusing an identity does not itself make ephemeral side effects durable.
+
+### Commands with a route subject and JSON body
+
+A subject group can mix route-only commands, commands with JSON input and protected reads.
+Supply a typed projection to declare the body and form the atomic Process input.
+
+```csharp
+.Post("renew", "/books/{id}/renew", renew,
+    (string id, Renewal body) => new RenewBook(id, body.Days))
+```
+
+The route supplies the subject. The shared HTTP reader rejects invalid JSON or a null body
+with 400 and unsupported media with 415 before calling the projection. Use the Process
+for business rules and the group's normal outcome mapping for its result.
+
+### Declare access and input rules once
+
+```csharp
+public sealed record Renewal([property: Required] string Copy, int Days);
+
+// Inside an ApiBindingModel constructor
+var group = Service.Define(new("library"), new("1"), renew.Provenance)
+    .Subjects<Decision>(new("books.write"), TimeSpan.FromSeconds(5),
+        r => r.Accepted(Decision.Accepted).NotFound(Decision.Missing),
+        read: new("books.read"),
+        access: new("branch", new("BranchId")),
+        inputs: InputValidator.Create(o => o.UseDataAnnotations()))
+    .Post("renew", "/books/{id}/renew", renew,
+        (string id, Renewal body) => new RenewBook(id, body.Copy, body.Days),
+        validate: body => body.Days > 0)
+    .Get("status", "/books/{id}", books, book => book.OnLoan)
+    .GetMany("loans", "/loans", books, where: b => b.OnLoan,
+        select: b => new Loan(b.Id), read: new("loans.review"))
+    .Build();
+Bindings.BindAtomic(new("library", "north"), group);
+```
+
+An explicit operation permission replaces the group default for that operation. A service-wide
+requirement set with `Require` still applies. Missing read permissions fail during authoring.
+The entity overload uses the same declared ownership field for the mandatory scope filter and
+runtime admission. Binding rejects substitution of a different identity policy. Defaults lower
+to the same operation requirements and query as their explicit equivalents.
+
+The optional `IInputValidator` prepares each declared HTTP body type during authoring.
+Typed CLR projection needs preserved metadata and dynamic code. The supported DataAnnotations subset
+covers required and length constraints. A further typed `validate` predicate runs only after the
+contract passes. A rejected decoded body yields the declared 400 problem with code
+`services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
+mapping are part of the portable Process. Keep business invariants inside transitions or Processes
+for callers that bypass HTTP.
+
+### Return a typed view after an atomic command
+
+A reservation can be newly applied or already recorded. Both callers should receive the
+current balance. Declare the outcome table and grant once for the service.
+
+```csharp
+var service = Service.Define(new("shop/orders"), new("1"), reserve.Provenance)
+    .Subjects<Decision>(new("orders.write"), r => r
+        .Ok(Decision.Applied, Decision.Replay)
+        .NotFound(Decision.Missing)
+        .Conflict(Decision.Refused, "Unavailable"),
+        access: new("tenant", new("Tenant")))
+    .Post("reserve", "/orders/{id}/reserve", reserve, project: ReadBalance)
+    .Build();
+
+async Task<SubjectResult<Balance>> ReadBalance(OperationContext context, string id) =>
+    await balances.ReadAsync(id, context.CancellationToken) is { } row
+        ? SubjectResult<Balance>.Ok(row)
+        : SubjectResult<Balance>.NotFound();
+```
+
+The command grant must include disclosure of this view. Restrict the reader to the authorized
+scope and subject. The reader runs after commit, so it may observe later changes. A missing or
+conflicting view returns 404 or 409 without reversing the command. A failed read is safe to retry
+only if the command itself is idempotent. The typed reader belongs to HTTP binding and does not
+enter the portable Process.
+
+The default timeout is five seconds per command. Pass a timeout before the response rules to
+override it for the group. Each Process declares its isolation. A POST can override the write
+grant. With a coded conflict, an unhandled strict transition rejection or singleton cardinality
+mismatch rolls back and uses the same 409 body. Authorization and infrastructure failures remain
+distinct. A handled TryTransition result is an ordinary decision.
+
+Use `Bindings.BindAtomic(scope, service)` for a DI host. An existing ASP.NET host can instead
+register same-named policies with `AddCohesiveAuthorization()` and call
+`app.MapServices(service, persistence.ForServices(), scope)` after preparing storage.
+Both paths validate the group, bind one transaction per command and stage the routes before
+publication. The ASP.NET policy does not replace runtime ownership checks.
+
+For a command with a bounded PostgreSQL query, supply an additional grant through
+`ForServices(authorizeQuery: ...)`. Check the operation and exact query reference, and constrain
+the input and scope. A missing grant fails setup. Receipt-enabled mappings require explicit
+`atomicReceipts: AtomicReceiptPolicy.StateOnly` for existing-row commands using state for
+idempotency. This cannot bypass a receipt, history or outbox store attached to the service.
+
+### A second current grant on an atomic command
+
+Use a directory-backed subject group and an input implementing `IActorCommand` with a required
+`string Actor`. The service checks that field against the authenticated principal even for
+direct invocations. A literal command path can bind just the authenticated caller.
+It still requires a JSON object and current directory membership. Extra fields cannot replace the actor.
+
+```csharp
+.PostAs("close", "/desk/close", new CloseDesk(domain),
+    actor => new CloseDeskCommand(actor.Id), requireEmptyObject: true, write: new("desk.control"))
+```
+
+The optional `requireEmptyObject: true` accepts `{}` and rejects unknown fields before executing the command. Omit it to ignore extra fields. Both forms require a JSON object. Neither needs a request DTO or converter.
+
+For typed JSON on a literal path pass `[]` and use the route, caller and body overload.
+When the route identifies a subject, declare the required parameter names.
+
+```csharp
+.PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),
+    ["id", "reference"],
+    (route, caller) =>
+        new Approval(route["id"], route["reference"], caller.Id),
+    write: new("requests.approve"),
+    participant: ParticipantGrant.On(domain.Requests, domain.Approve,
+        row => row.ProposedBy, new("requests.write")))
+```
+
+The two-argument mapping accepts a JSON object and ignores its fields. To use validated body fields,
+add a typed third argument to the mapping. PostgreSQL checks the caller on every attempt. Immediately before applying the selected
+transition it reads the other user from the locked entity and holds both local membership
+locks until commit. By default the users must differ. A replay path that returns before
+that transition rechecks only the caller. Route every first acceptance through the guarded
+transition. The policy is local to this service binding and covers one existing subject,
+one direct, required text field and one grant. It cannot protect writes made outside this binding.

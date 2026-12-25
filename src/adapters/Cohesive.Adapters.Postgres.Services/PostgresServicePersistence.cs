@@ -1,3 +1,7 @@
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
+using Cohesive.Processes.Execution;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Cohesive.Api.Execution.Services;
@@ -42,16 +46,55 @@ public static class PostgresServicePersistenceExtensions
     /// <param name="receipts">Optional validated receipt storage from the same data source.</param>
     /// <param name="stateHistory">Optional schema-validated state authority for all registered entities.</param>
     /// <param name="outbox">Optional validated direct-transition outbox, independent of state authority.</param>
+    /// <param name="atomicReceipts">StateOnly explicitly allows existing-row commands to share mappings used for receipt writes elsewhere. Attached stores still cannot be bypassed.</param>
+    /// <param name="authorizeQuery">Additional permission for an exact bounded projection after command admission. Required for atomic relation queries.</param>
     /// <returns>A resolver sharing repositories by exact observation contract. No connection is opened.</returns>
     public static IServicePersistence ForServices(this PostgresPersistenceRegistration persistence,
-        PostgresTransitionReceiptStorage? receipts = null, PostgresEntityHistoryStorage? stateHistory = null, PostgresEntityOutboxStorage? outbox = null)
+        PostgresTransitionReceiptStorage? receipts = null, PostgresEntityHistoryStorage? stateHistory = null, PostgresEntityOutboxStorage? outbox = null,
+        AtomicReceiptPolicy atomicReceipts = AtomicReceiptPolicy.Reject,
+        Func<OperationContext, ServiceProcessOperation, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery = null)
     {
         ArgumentNullException.ThrowIfNull(persistence);
-        return new ServicePersistence(persistence, receipts, stateHistory, outbox);
+        if (!Enum.IsDefined(atomicReceipts)) throw new ArgumentOutOfRangeException(nameof(atomicReceipts));
+        return new ServicePersistence(persistence, receipts, stateHistory, outbox, atomicReceipts, authorizeQuery);
     }
 
-    sealed class ServicePersistence(PostgresPersistenceRegistration persistence, PostgresTransitionReceiptStorage? receipts, PostgresEntityHistoryStorage? stateHistory, PostgresEntityOutboxStorage? outbox) : IServicePersistence
+    sealed class ServicePersistence(PostgresPersistenceRegistration persistence, PostgresTransitionReceiptStorage? receipts, PostgresEntityHistoryStorage? stateHistory, PostgresEntityOutboxStorage? outbox,
+        AtomicReceiptPolicy atomicReceipts,
+        Func<OperationContext, ServiceProcessOperation, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? authorizeQuery) : IAtomicServicePersistence
     {
+        public bool SupportsCurrentMembership => true;
+
+        public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+            ParticipantGrant? participant = null)
+        {
+            // The local transaction path cannot yet enlist these repository attachments.
+            if (receipts is not null || stateHistory is not null || outbox is not null)
+                throw new NotSupportedException("Atomic PostgreSQL processes cannot bypass configured receipts, history or outbox storage.");
+            if (participant is not null && authorization is not IdentityServiceInvocationAuthorization { Directory: not null })
+                throw new NotSupportedException("Participant checks require a current membership directory.");
+            Func<OperationContext, ExecutionDefinitionReference, PortableValue, ValueTask<bool>>? allowQuery =
+                authorizeQuery is null ? null : (context, query, input) => authorizeQuery(context, operation, query, input);
+            if (authorization is IdentityServiceInvocationAuthorization { Directory: { } directory } policy)
+            {
+                if (directory is not PostgresMembershipDirectory postgres ||
+                    !ReferenceEquals(postgres.Source, persistence.Runtime.DataSource))
+                    throw new NotSupportedException("Current membership requires the same PostgreSQL data source as the command.");
+                return persistence.BindAtomicCore(model.Definition, scope, model.Dependencies,
+                    (_, snapshot) => ValueTask.FromResult(policy.Owns(snapshot, scope.Tenant!)), null,
+                    entity => policy.ValidateResource(operation, entity),
+                    (context, tx) => postgres.AdmitAsync(context, tx, policy, operation, scope.Tenant!),
+                    authorizeQuery: allowQuery, receipts: atomicReceipts,
+                    guarded: participant?.Transition, check: participant is null ? null :
+                        (context, tx, row) => PostgresMembershipDirectory.RequireParticipantAsync(context, tx, policy, participant, row));
+            }
+            return persistence.BindAtomic(model.Definition, scope, model.Dependencies,
+                (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),
+                validateResource: entity => authorization.ValidateResource(operation, entity),
+                authorizeQuery: allowQuery, receipts: atomicReceipts);
+        }
+
         readonly Dictionary<ValueContract, IEntityRepository> repositories = [];
         readonly Dictionary<object, Dictionary<(int Rows, long Bytes), object>> queries = new(ReferenceEqualityComparer.Instance);
         public IEntityRepository Repository(ValueContract observation)

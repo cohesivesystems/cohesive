@@ -2,12 +2,40 @@ using System.Collections.Immutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Cohesive.Model.Serialization;
+using Cohesive.Execution;
 using Cohesive.Storage.Processes;
 
 namespace Cohesive.Adapters.Postgres;
 
-/// <summary>Deterministic canonical aggregate paging owned by the PostgreSQL Process-store adapter.</summary>
-internal static class PostgresProcessDurableStorePaging
+/// <summary>Bound the number of independent checkpoint histories in one PostgreSQL store.</summary>
+internal sealed class PostgresProcessReaders
+{
+    internal const int Capacity = 16;
+    readonly Lock gate = new();
+    readonly Dictionary<ProcessInstanceId, PostgresProcessDurableStorePaging> readers = new(Capacity);
+    readonly Queue<ProcessInstanceId> order = new(Capacity);
+
+    // FIFO keeps hits read-only. All database access, verification and decoding
+    // happen outside the lock. An in-flight reader remains safe after eviction.
+    internal PostgresProcessDurableStorePaging For(ProcessInstanceId instanceId)
+    {
+        lock (gate)
+        {
+            if (readers.TryGetValue(instanceId, out var reader))
+                return reader;
+
+            if (readers.Count == Capacity)
+                readers.Remove(order.Dequeue());
+            reader = new(instanceId);
+            readers.Add(instanceId, reader);
+            order.Enqueue(instanceId);
+            return reader;
+        }
+    }
+}
+
+/// <summary>Deterministic canonical aggregate paging for one addressed Process instance.</summary>
+internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instanceId)
 {
     internal const string Format = "cohesive-postgres-process-pages/content-defined-sha256-v1";
     const string FingerprintPrefix = "sha256-v1:";
@@ -39,10 +67,19 @@ internal static class PostgresProcessDurableStorePaging
             AggregateFingerprint: Fingerprint(content),
             AggregateBytes: content.Length,
             Manifest: string.Join('\n', retained.Select(static page => page.Fingerprint)),
-            Pages: retained);
+            Pages: retained,
+            IsTerminal: IsTerminal(aggregate));
     }
 
-    internal static ProcessDurableAggregateDocument Reconstruct(
+    internal static bool IsTerminal(ProcessDurableAggregateDocument aggregate) =>
+        aggregate.Checkpoint.Continuation.Terminal.Kind != ExecutionTerminalOutcomeKind.None;
+
+    // One weak entry per reader. Neither caller-owned buffers nor uncommitted graphs
+    // enter the cache. Collection or concurrent replacement only costs a fresh decode.
+    sealed record Entry(byte[] Content, ProcessDurableAggregateDocument Aggregate);
+    WeakReference<Entry>? previous;
+
+    internal ProcessDurableAggregateDocument Reconstruct(
         string aggregateFingerprint,
         long aggregateBytes,
         string manifest,
@@ -98,11 +135,22 @@ internal static class PostgresProcessDurableStorePaging
                 "The PostgreSQL Process aggregate fingerprint does not match its reconstructed canonical content.");
         }
 
+        // Always verify the current root and pages first. Only identical bytes may
+        // share the immutable result of a prior successful canonical round trip.
+        var prior = Volatile.Read(ref previous);
+        Entry? entry = null;
+        if (prior is not null && prior.TryGetTarget(out entry)
+            && content.AsSpan().SequenceEqual(entry.Content))
+        {
+            return entry.Aggregate;
+        }
+
         ProcessDurableAggregateDocument aggregate;
         try
         {
-            aggregate = JsonSerializer.Deserialize<ProcessDurableAggregateDocument>(content, JsonOptions)
-                ?? throw new JsonException("A PostgreSQL Process aggregate cannot deserialize to null.");
+            aggregate = entry is not null && !entry.Aggregate.CommitReceipts.IsEmpty
+                ? DecodeSuccessor(content, entry)
+                : DecodeCanonical(content);
         }
         catch (JsonException exception)
         {
@@ -110,6 +158,19 @@ internal static class PostgresProcessDurableStorePaging
                 "The PostgreSQL Process aggregate is not a valid canonical durable-store aggregate.",
                 exception);
         }
+        if (aggregate.InstanceId != instanceId)
+        {
+            throw new InvalidDataException(
+                $"Process aggregate root '{instanceId.Value}' reconstructed content for '{aggregate.InstanceId.Value}'.");
+        }
+        Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
+        return aggregate;
+    }
+
+    static ProcessDurableAggregateDocument DecodeCanonical(ReadOnlySpan<byte> content)
+    {
+        var aggregate = JsonSerializer.Deserialize<ProcessDurableAggregateDocument>(content, JsonOptions)
+            ?? throw new JsonException("A PostgreSQL Process aggregate cannot deserialize to null.");
         var canonical = StrictDocumentJson.GetCanonicalBytes(aggregate, JsonOptions);
         if (!canonical.AsSpan().SequenceEqual(content))
         {
@@ -117,6 +178,85 @@ internal static class PostgresProcessDurableStorePaging
                 "The PostgreSQL Process aggregate differs from its unique canonical JSON encoding.");
         }
         return aggregate;
+    }
+
+    // Lease changes retain all receipts. A commit can insert one at any ordinal.
+    // Keep only the new item in the temporary envelope, then let the authoritative
+    // aggregate constructor validate the complete ordered history and instance.
+    static ProcessDurableAggregateDocument DecodeSuccessor(ReadOnlySpan<byte> content, Entry prior)
+    {
+        var receipts = prior.Aggregate.CommitReceipts;
+        var old = new Utf8JsonReader(prior.Content, ReaderOptions);
+        var next = new Utf8JsonReader(content, ReaderOptions);
+        if (!FindHistory(ref old) || !FindHistory(ref next))
+            return DecodeCanonical(content);
+
+        int start = (int)next.BytesConsumed;
+        int inserted = -1;
+        Range insertion = default;
+        for (int i = 0; i < receipts.Length; i++)
+        {
+            if (!NextReceipt(ref old, out var known) ||
+                !NextReceipt(ref next, out var current))
+                return DecodeCanonical(content);
+            if (content[current].SequenceEqual(prior.Content.AsSpan(known)))
+                continue;
+            if (inserted >= 0 || !NextReceipt(ref next, out var following)
+                || !content[following].SequenceEqual(prior.Content.AsSpan(known)))
+                return DecodeCanonical(content);
+            inserted = i;
+            insertion = current;
+        }
+        if (inserted < 0 && content[(int)next.BytesConsumed..].StartsWith(","u8))
+        {
+            if (!NextReceipt(ref next, out insertion))
+                return DecodeCanonical(content);
+            inserted = receipts.Length;
+        }
+        var tail = content[(int)next.BytesConsumed..];
+        if (!tail.StartsWith("]"u8))
+            return DecodeCanonical(content);
+
+        // Only whole, previously verified objects and literal comma separators
+        // were removed. All other bytes must still round-trip exactly.
+        var added = content[insertion];
+        var reduced = GC.AllocateUninitializedArray<byte>(start + added.Length + tail.Length);
+        content[..start].CopyTo(reduced);
+        added.CopyTo(reduced.AsSpan(start));
+        tail.CopyTo(reduced.AsSpan(start + added.Length));
+        var changed = DecodeCanonical(reduced);
+        if (inserted >= 0)
+            receipts = receipts.Insert(inserted, changed.CommitReceipts.Single());
+        return new(changed.Checkpoint, changed.Revision, changed.WorkerLease, changed.LatestWorkerFence,
+            changed.LocalState, changed.LocalMutationReceipts, receipts);
+    }
+
+    static readonly JsonReaderOptions ReaderOptions = new() { MaxDepth = JsonOptions.MaxDepth };
+
+    static bool FindHistory(ref Utf8JsonReader reader)
+    {
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            return false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            if (reader.ValueTextEquals("commitReceipts"u8))
+                return reader.Read() && reader.TokenType == JsonTokenType.StartArray;
+            reader.Skip();
+        }
+        return false;
+    }
+
+    static bool NextReceipt(ref Utf8JsonReader reader, out Range receipt)
+    {
+        receipt = default;
+        // A JSON reader accepts whitespace. The canonical spelling permits exactly
+        // one comma between objects and no space on either side of the comma.
+        long expected = reader.BytesConsumed + (reader.TokenType == JsonTokenType.StartArray ? 0 : 1);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject || reader.TokenStartIndex != expected)
+            return false;
+        reader.Skip();
+        receipt = (int)expected..(int)reader.BytesConsumed;
+        return true;
     }
 
     internal static ImmutableArray<string> ParseManifest(string manifest)
@@ -158,15 +298,27 @@ internal static class PostgresProcessDurableStorePaging
             hash = Roll(hash, content[cursor]);
             cursor++;
         }
-        var mask = (ulong)(options.TargetPageBytes - 1);
+        // Gear's low bits depend only on a short suffix. Repeated JSON field names
+        // can miss a low-bit mask for the entire page, forcing fixed-size cuts.
+        // Use the high bits and retain a content-derived cut even on a mask miss.
+        var threshold = ulong.MaxValue / (uint)options.TargetPageBytes;
+        // Limit rescanning to a constant factor even for a very small configured minimum.
+        var fallbackStart = offset + options.MaximumPageBytes / 4;
+        var bestHash = ulong.MaxValue;
+        var boundary = limit;
         while (cursor < limit)
         {
             hash = Roll(hash, content[cursor]);
             cursor++;
-            if ((hash & mask) == 0)
-                break;
+            if (hash <= threshold)
+                return cursor - offset;
+            if (cursor >= fallbackStart && hash < bestHash)
+            {
+                bestHash = hash;
+                boundary = cursor;
+            }
         }
-        return cursor - offset;
+        return boundary - offset;
     }
 
     static ulong Roll(ulong hash, byte value) => unchecked((hash << 1) + Gear[value]);
@@ -217,4 +369,5 @@ internal sealed record PostgresProcessDurablePagedAggregate(
     string AggregateFingerprint,
     int AggregateBytes,
     string Manifest,
-    ImmutableArray<PostgresProcessDurablePage> Pages);
+    ImmutableArray<PostgresProcessDurablePage> Pages,
+    bool IsTerminal);

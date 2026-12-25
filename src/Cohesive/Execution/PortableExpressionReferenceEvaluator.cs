@@ -83,7 +83,7 @@ internal readonly record struct PortableExpressionValue(
         _ => throw new ArgumentOutOfRangeException(nameof(State), State, "Unsupported runtime value state.")
     };
 
-    public PortableExpressionValue Project(FieldPath path, int startIndex = 0)
+    public PortableExpressionValue Project(FieldPath path, int startIndex = 0, PortableValueState missingFieldState = PortableValueState.Absent)
     {
         if (State is PortableValueState.Absent or PortableValueState.Null
             or PortableValueState.Unknown or PortableValueState.Failed or PortableValueState.Missing)
@@ -114,7 +114,7 @@ internal readonly record struct PortableExpressionValue(
             }
 
             if (!current.TryGetProperty(segment.Segment, out current))
-                return Absent;
+                return new(missingFieldState, default);
         }
 
         return FromObservation(current);
@@ -164,23 +164,41 @@ internal readonly record struct PortableExpressionValue(
     };
 }
 
-internal sealed class PortableExpressionEvaluationContext
+/// <summary>One synchronous evaluation environment. A nested item only shadows the current item.</summary>
+internal abstract class PortableExpressionEvaluationContext
 {
-    public required Func<ValueBindingId, PortableExpressionValue> ResolveBinding { get; init; }
+    public abstract PortableExpressionValue ResolveBinding(ValueBindingId binding);
+    public abstract PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path);
+    public abstract PortableExpressionValue ResolveParameter(string parameter);
 
-    public required Func<ValueBindingId?, FieldPath, PortableExpressionValue> ResolveField { get; init; }
+    public virtual PortableExpressionValue? CurrentItem => null;
 
-    public required Func<string, PortableExpressionValue> ResolveParameter { get; init; }
+    // Execution defaults to authoritative absence. Observation interpreters may require missing evidence.
+    public PortableValueState MissingFieldState { get; init; } = PortableValueState.Absent;
 
-    public PortableExpressionValue? CurrentItem { get; init; }
+    public PortableExpressionEvaluationContext WithCurrentItem(PortableExpressionValue item) =>
+        new ItemScope(this, item) { MissingFieldState = MissingFieldState };
 
-    public PortableExpressionEvaluationContext WithCurrentItem(PortableExpressionValue item) => new()
+    sealed class ItemScope(PortableExpressionEvaluationContext parent, PortableExpressionValue item)
+        : PortableExpressionEvaluationContext
     {
-        ResolveBinding = ResolveBinding,
-        ResolveField = ResolveField,
-        ResolveParameter = ResolveParameter,
-        CurrentItem = item
-    };
+        public override PortableExpressionValue? CurrentItem => item;
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding) => parent.ResolveBinding(binding);
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path) => parent.ResolveField(binding, path);
+        public override PortableExpressionValue ResolveParameter(string parameter) => parent.ResolveParameter(parameter);
+    }
+
+    /// <summary>Adapts callers that supply local resolution functions.</summary>
+    internal sealed class Callbacks : PortableExpressionEvaluationContext
+    {
+        public required Func<ValueBindingId, PortableExpressionValue> Binding { get; init; }
+        public required Func<ValueBindingId?, FieldPath, PortableExpressionValue> Field { get; init; }
+        public required Func<string, PortableExpressionValue> Parameter { get; init; }
+
+        public override PortableExpressionValue ResolveBinding(ValueBindingId binding) => Binding(binding);
+        public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path) => Field(binding, path);
+        public override PortableExpressionValue ResolveParameter(string parameter) => Parameter(parameter);
+    }
 }
 
 internal sealed class PortableExpressionReferenceEvaluator
@@ -323,7 +341,7 @@ internal sealed class PortableExpressionReferenceEvaluator
             return (context.CurrentItem ?? throw Failure(
                     PortableExpressionEvaluationError.EvaluationContextUnavailable,
                     "The expression requires a current-item scope that is not available."))
-                .Project(path, startIndex: 1);
+                .Project(path, startIndex: 1, missingFieldState: context.MissingFieldState);
         }
 
         return context.ResolveField(explicitBinding, path);
@@ -383,6 +401,14 @@ internal sealed class PortableExpressionReferenceEvaluator
             : conditional.IfFalse,
         context);
 
+    PortableExpressionValue EvaluateCoalesce(CallExpr call, PortableExpressionEvaluationContext context)
+    {
+        var value = Evaluate(call.Arguments[0], context);
+        return value.State is PortableValueState.Null or PortableValueState.Absent or PortableValueState.Missing
+            ? Evaluate(call.Arguments[1], context)
+            : value;
+    }
+
     PortableExpressionValue EvaluateCall(CallExpr call, PortableExpressionEvaluationContext context)
     {
         if (!ExprSemanticsCatalog.Default.TryGetFunction(call.Function, out var definition)
@@ -394,14 +420,21 @@ internal sealed class PortableExpressionReferenceEvaluator
         }
         return call.Function switch
         {
+            ExprFunctionNames.Coalesce => EvaluateCoalesce(call, context),
             ExprFunctionNames.RequireValue => PortableExpressionValue.Concrete(
                 Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)),
             ExprFunctionNames.Contains => EvaluateContains(call, context),
+            ExprFunctionNames.WidenInt64 => Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)
+                is { Kind: ObservationValueKind.Int64 } integer
+                    ? PortableExpressionValue.Concrete(integer) : throw InvalidOperand("widenInt64 requires an integer."),
             ExprFunctionNames.Count => EvaluateCount(call, context),
             ExprFunctionNames.EndsWith => EvaluateTextPredicate(call, context, static (value, part) => value.EndsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.StartsWith => EvaluateTextPredicate(call, context, static (value, part) => value.StartsWith(part, StringComparison.Ordinal)),
             ExprFunctionNames.TextContains => EvaluateTextPredicate(call, context, static (value, part) => value.Contains(part, StringComparison.Ordinal)),
             ExprFunctionNames.Object => EvaluateObject(call, context),
+            ExprFunctionNames.SelectMember => Evaluate(call.Arguments[1], context.WithCurrentItem(
+                PortableExpressionValue.Concrete(Evaluate(call.Arguments[0], context).RequireConcrete(call.Function)))),
+            ExprFunctionNames.ElementAt => EvaluateElementAt(call, context),
             ExprFunctionNames.Select => EvaluateSelect(call, context),
             ExprFunctionNames.Append => EvaluateAppend(call, context),
             ExprFunctionNames.AppendRange => EvaluateAppendRange(call, context),
@@ -462,15 +495,36 @@ internal sealed class PortableExpressionReferenceEvaluator
 
     PortableExpressionValue EvaluateObject(CallExpr call, PortableExpressionEvaluationContext context)
     {
-        var fields = ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
+        var count = call.Arguments.Length / 2;
+        var fields = count > SmallObservationFields.ProjectionLimit
+            ? ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal)
+            : null;
+        var compact = fields is null ? new KeyValuePair<string, ObservationValue>[count] : [];
         for (var index = 0; index < call.Arguments.Length; index += 2)
         {
             var key = RequireString(Evaluate(call.Arguments[index], context), call.Function);
-            if (string.IsNullOrWhiteSpace(key) || fields.ContainsKey(key))
+            var slot = index / 2;
+            // A duplicate must fail before evaluating its value expression.
+            if (string.IsNullOrWhiteSpace(key) || (fields is not null
+                ? fields.ContainsKey(key)
+                : SmallObservationFields.FindSlot(compact.AsSpan(0, slot), key) != slot))
                 throw InvalidOperand($"Expression function 'object' requires unique non-empty string keys; received '{key}'.");
-            fields.Add(key, Evaluate(call.Arguments[index + 1], context).RequireEmbeddable(call.Function));
+            var value = Evaluate(call.Arguments[index + 1], context).RequireEmbeddable(call.Function);
+            if (fields is not null)
+                fields.Add(key, value);
+            else
+                compact[slot] = new(key, value);
         }
-        return PortableExpressionValue.Concrete(ObservationValue.FromObject(fields.ToImmutable()));
+        return PortableExpressionValue.Concrete(ObservationValue.FromObject(fields is not null
+            ? fields.ToImmutable()
+            : SmallObservationFields.FromOwnedProperties(compact, count)));
+    }
+
+    PortableExpressionValue EvaluateElementAt(CallExpr call, PortableExpressionEvaluationContext context)
+    {
+        var source = RequireArray(Evaluate(call.Arguments[0], context), call.Function);
+        var index = RequireIndex(Evaluate(call.Arguments[1], context), source.Count - 1, call.Function);
+        return Evaluate(call.Arguments[2], context.WithCurrentItem(PortableExpressionValue.FromObservation(source[index])));
     }
 
     PortableExpressionValue EvaluateSelect(CallExpr call, PortableExpressionEvaluationContext context)

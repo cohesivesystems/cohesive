@@ -65,7 +65,7 @@ public sealed class ApiEndpointRouteBuilderExtensionsTests
         Assert.Equal(["POST"], endpoints[1].Metadata.GetMetadata<IHttpMethodMetadata>()!.HttpMethods);
 
         var get = endpoints[0];
-        Assert.Equal("GetById", get.Metadata.GetMetadata<IEndpointNameMetadata>()!.EndpointName);
+        Assert.Equal(definition.Operations[0].Id.ToString(), get.Metadata.GetMetadata<IEndpointNameMetadata>()!.EndpointName);
         Assert.Equal("Get a shipment by id.", get.Metadata.GetMetadata<IEndpointSummaryMetadata>()!.Summary);
         Assert.Equal(
             "Loads the shipment read model from the API surface.",
@@ -171,6 +171,30 @@ public sealed class ApiEndpointRouteBuilderExtensionsTests
         Assert.Empty(((IEndpointRouteBuilder)app)
             .DataSources
             .SelectMany(static source => source.Endpoints));
+    }
+
+    [Fact]
+    public void HostPolicyConvention_RequiresRegistrationAndHonorsExplicitResolver()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Services.AddCohesiveAuthorization()
+            .AddPolicy("execution.inspect", policy => policy.RequireAuthenticatedUser());
+        var app = builder.Build();
+        app.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance));
+        var endpoint = Assert.Single(((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints));
+        Assert.Equal("execution.inspect", Assert.Single(endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>()).Policy);
+
+        var missing = WebApplication.CreateSlimBuilder();
+        missing.Services.AddCohesiveAuthorization();
+        var other = missing.Build();
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            other.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance)));
+        Assert.Contains("execution.inspect", error.Message);
+        Assert.Empty(((IEndpointRouteBuilder)other).DataSources.SelectMany(s => s.Endpoints));
+        other.MapApiEndpoint(SecuredInspectEndpoint(), (string instance) => Results.Ok(instance),
+            authorizationPolicyResolver: ResolvePolicy);
+        var custom = Assert.Single(((IEndpointRouteBuilder)other).DataSources.SelectMany(s => s.Endpoints));
+        Assert.Equal(InspectPolicy, Assert.Single(custom.Metadata.GetOrderedMetadata<IAuthorizeData>()).Policy);
     }
 
     [Fact]

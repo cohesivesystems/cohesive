@@ -109,6 +109,41 @@ public sealed record ProcessChildCancellationIntent
 
     /// <summary>Authored semantic purpose of the child work.</summary>
     public ProcessChildPurpose Purpose { get; }
+
+    /// <summary>Observe one terminal child acknowledgement for this exact cancellation intent.
+    /// A child can complete before the cancellation reaches it.</summary>
+    /// <param name="operation">Retained child invocation and its terminal acknowledgement.</param>
+    /// <param name="observedAtUtc">Earliest UTC observation time, no earlier than the cancellation request.</param>
+    /// <returns>Closure evidence for the owning parent. Provider effects remain separate.</returns>
+    /// <exception cref="ArgumentException">The observation time is not UTC.</exception>
+    /// <exception cref="InvalidOperationException">The invocation is foreign, unresolved or has an unmapped outcome.</exception>
+    public ProcessChildCancellationClosure ObserveClosure(DurableOperationState operation, DateTimeOffset observedAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        if (observedAtUtc.Offset != TimeSpan.Zero)
+            throw new ArgumentException("A closure observation must use the UTC offset.", nameof(observedAtUtc));
+        if (operation.OperationId != RequestEmission ||
+            operation.Request.Context.Origin is not ProcessInteractionOrigin parent ||
+            parent.Definition != ParentDefinition || parent.Continuation != ParentContinuation || parent.Node != Node ||
+            operation.Request.ResponseTarget is not ProcessTokenInteractionTarget response || response.Token != Token ||
+            operation.Request.ChildTarget is not { } target || target.OwnerToken != Owner ||
+            target.Definition != ChildDefinition || target.Continuation != ChildContinuation ||
+            ChildRegistrationId != ProcessReferenceIdentities.ChildRegistration(
+                ParentContinuation, Owner, Node, target.Occurrence, target.ProgressIdentity) ||
+            IntentId != ProcessReferenceIdentities.ChildCancellationIntent(ParentContinuation, ChildRegistrationId, RequestEmission) ||
+            operation.Acknowledgement is not { } acknowledgement)
+            throw new InvalidOperationException("Child closure requires the exact invocation and a terminal acknowledgement.");
+
+        var mapping = target.OutcomeMapping;
+        var id = acknowledgement.Outcome.Id;
+        var terminal = id == mapping.Completed ? ExecutionTerminalOutcomeKind.Completed
+            : id == mapping.Failed ? ExecutionTerminalOutcomeKind.Failed
+            : id == mapping.Cancelled ? ExecutionTerminalOutcomeKind.Cancelled
+            : id == mapping.Terminated ? ExecutionTerminalOutcomeKind.Terminated
+            : throw new InvalidOperationException("Child acknowledgement is outside the declared terminal mapping.");
+        return new(IntentId, ChildContinuation, terminal,
+            observedAtUtc < acknowledgement.AcknowledgedAtUtc ? acknowledgement.AcknowledgedAtUtc : observedAtUtc);
+    }
 }
 
 /// <summary>Exact runtime observation that one propagated child cancellation reached terminal closure.</summary>

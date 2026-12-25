@@ -20,11 +20,12 @@ public sealed class RelationQueryBoundRealizationCompilerTests
     static readonly RelationQueryTargetCapabilityEvidenceId UnrelatedEvidence = new("evidence/unrelated");
 
     [Fact]
-    public void Compute_RetainsExistingBoundBinaryProfileGoldenDigest()
+    public void Compute_RetainsBoundBinaryProfileGoldenDigest()
     {
         var request = CreateRequest(LoadCustomerRelationFixture.RepresentativeQueryDocument);
         var report = RelationQueryBoundRealizationCompiler.Compile(request, CreateCompleteProjection(request));
-        Assert.Equal("b27758408ef99b5289f4138dcfbb81ed23e4ff8479a0e6b5a1ef34212650be09", RelationQueryBoundRealizationFingerprinter.Compute(report).Value);
+        // The report includes the target capability inventory, including widenInt64 and selectMember.
+        Assert.Equal("26ae81c68798a69b56e7f2b190f8f8135f3faf9150810d1e767b4ae025e5d8a0", RelationQueryBoundRealizationFingerprinter.Compute(report).Value);
     }
 
     [Fact]

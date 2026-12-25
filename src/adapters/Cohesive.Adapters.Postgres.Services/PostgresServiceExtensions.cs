@@ -1,6 +1,9 @@
 using Cohesive.Relations.Execution;
 using Cohesive.Adapters.Postgres.Infra;
 using Cohesive.Api.Execution.Services;
+using Cohesive.Api.Services;
+using Cohesive.Execution;
+using Cohesive.Processes.Authoring;
 using Cohesive.Infra;
 using Cohesive.Infra.Realization;
 using Cohesive.Relations.Authoring;
@@ -12,6 +15,26 @@ namespace Cohesive.Adapters.Postgres.Services;
 /// <summary>Prepares selected service queries through the existing PostgreSQL compiler, for runtime and Infra.</summary>
 public static class PostgresServiceExtensions
 {
+    /// <summary>Bind a single finite Process with the same authorization policy at admission and on each locked row.</summary>
+    /// <remarks>The trusted tenant is the physical partition for this target. The Process supplies isolation.</remarks>
+    public static ServiceRuntime BindAtomicService<TInput, TResult>(this PostgresPersistenceRegistration storage,
+        ExecutionDefinitionDocument declaration, Process<TInput, TResult> process,
+        InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
+        IServiceInvocationAuthorization authorization)
+    {
+        ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(process);
+        ArgumentNullException.ThrowIfNull(authorization);
+        var validation = ServiceDefinitionDocuments.ValidateAndProject(declaration, out var definition);
+        if (!validation.IsValid) throw new ServiceBindingValidationException(validation);
+        if (definition!.Operations is not [ServiceProcessOperation operation] || operation.Process != process.Reference)
+            throw new ArgumentException("Expected one service operation referencing this exact Process.", nameof(declaration));
+        var binding = storage.BindAtomic(process, scope, dependencies,
+            (context, snapshot) => authorization.AuthorizeResourceAsync(context, operation, snapshot),
+            validateResource: entity => authorization.ValidateResource(operation, entity));
+        return new ServiceRuntime(declaration, [new ServiceEphemeralProcessBinding(operation.Id, binding)], authorization);
+    }
+
     /// <summary>Prepares endpoint-selected queries once and contributes their requirements and native evidence.</summary>
     /// <param name="resource">Canonical resource receiving the prepared attachment.</param>
     /// <param name="bindings">Offline database mappings.</param>

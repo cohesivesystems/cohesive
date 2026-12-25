@@ -35,7 +35,17 @@ public sealed record ApiValidationProblem(
     string Code,
     string Message,
     IReadOnlyList<ApiValidationIssue> Issues,
-    string? Target = null);
+    string? Target = null)
+{
+    /// <summary>HTTP status when projected as a Problem Details document.</summary>
+    public int? Status { get; init; }
+
+    /// <summary>Short title for a Problem Details response.</summary>
+    public string? Title { get; init; }
+
+    /// <summary>Public explanation of a classified rejection.</summary>
+    public string? Detail { get; init; }
+}
 
 /// <summary>
 /// Standard conflict problem payload for state, version, or concurrency conflicts.
@@ -53,6 +63,9 @@ public sealed record ApiConflictProblem(
 /// <summary>Stable problem codes shared by semantic execution and transport adapters.</summary>
 public static class ApiProblemCodes
 {
+    /// <summary>The entire query result cannot fit within the selected read budgets.</summary>
+    public const string QueryResultLimitExceeded = "services.query.resultLimitExceeded";
+
     /// <summary>A conditional commit lost to a concurrent writer; no automatic retry is implied.</summary>
     public const string ConcurrencyConflict = "services.concurrency.conflict";
 }

@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Cohesive.Transitions.Model;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.IR;
@@ -9,6 +10,14 @@ namespace Cohesive.Transitions.Authoring;
 /// </summary>
 public static class DomainModelDsl
 {
+    /// <summary>Filter an entity by a typed invocation input, retaining its exact state graph.</summary>
+    public static FilteredQuery<T, TInput> Where<T, TInput>(this DomainEntity<T> entity,
+        Expression<Func<T, TInput, bool>> predicate) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        return RelationQuery.Where(predicate, entity.QueryShape);
+    }
+
     /// <summary>Starts a query source directly from an entity's authoritative state graph.</summary>
     /// <typeparam name="T">Entity state type.</typeparam>
     /// <param name="author">Caller-owned query authoring session.</param>

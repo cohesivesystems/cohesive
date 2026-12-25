@@ -1,6 +1,8 @@
 using System.Runtime.ExceptionServices;
 using Npgsql;
+using Cohesive.Adapters.Sql;
 using Cohesive.Prelude;
+using Cohesive.Storage;
 using Cohesive.Model;
 using Cohesive.Transitions.Model;
 using Cohesive.Transitions.Authoring;
@@ -88,7 +90,39 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <summary>Database identity covered by these mappings.</summary>
     public PostgresRelationQueryDatabaseId Database { get; }
 
+    readonly List<Action<PostgresPartitionInitialization>> partitionDefaults = [];
+
+    internal void ApplyDefaults(PostgresPartitionInitialization partition)
+    {
+        foreach (var declare in partitionDefaults)
+            declare(partition);
+    }
+
+    /// <summary>Map an entity with a required initial row for each trusted host partition.</summary>
+    /// <remarks>Call AddPostgresPartition(key) on the host after registering this store. The pure factory
+    /// runs during preparation, never during schema migration or per request. Existing rows are retained.</remarks>
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping,
+        Func<string, T> initialForPartition) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(initialForPartition);
+        return state.Edit(() =>
+        {
+            Entity(entity, mapping);
+            partitionDefaults.Add(p => p.Ensure(entity, initialForPartition(p.Key)));
+            return this;
+        });
+    }
+
+    /// <summary>Configure an entity mapping and its initial row for AddPostgresPartition(key).</summary>
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity,
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure, Func<string, T> initialForPartition) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(initialForPartition);
+        return ConfigureEntity(entity, configure, initialForPartition);
+    }
+
     /// <summary>Validates and attaches the exact canonical entity and native mapping.</summary>
+    /// <remarks>For a required row per site, supply initialForPartition and call AddPostgresPartition(site).</remarks>
     /// <typeparam name="T">Canonical entity state.</typeparam>
     /// <param name="entity">Canonical entity authority.</param>
     /// <param name="mapping">Native table and field bindings.</param>
@@ -96,14 +130,41 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">Mapping is invalid or the entity is already attached.</exception>
     /// <exception cref="InvalidOperationException">The bindings have been frozen by Define.</exception>
-    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping) where T : notnull
+    public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping) where T : notnull =>
+        RegisterEntity(entity, mapping, audit: null);
+
+    /// <summary>Place an entity with its runtime conventions. Bind asynchronously before serving writes.</summary>
+    /// <typeparam name="T">Entity state.</typeparam>
+    /// <param name="runtime">Configured entity and required conventions.</param>
+    /// <param name="mapping">Physical placement of the canonical fields.</param>
+    /// <returns>This setup builder.</returns>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">Invalid or duplicate mapping.</exception>
+    /// <exception cref="InvalidOperationException">The bindings are frozen.</exception>
+    public PostgresPersistenceBindings Entity<T>(EntityRuntime<T> runtime, PostgresEntityRepositoryMapping mapping) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+        return RegisterEntity(runtime.Entity, mapping, runtime.AuditPolicy, runtime.RequiresRecovery, runtime.Events);
+    }
+
+    readonly Dictionary<QualifiedShapeId, EntityAuditPolicy> audits = [];
+    readonly Dictionary<QualifiedShapeId, EntityEventPolicy> events = [];
+    readonly HashSet<QualifiedShapeId> recoverable = [];
+
+    PostgresPersistenceBindings RegisterEntity<T>(DomainEntity<T> entity, PostgresEntityRepositoryMapping mapping,
+        EntityAuditPolicy? audit, bool recovery = false, EntityEventPolicy? eventPolicy = null) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(mapping);
         PostgresEntityRepository.ValidateMapping(entity.Definition, mapping);
         return state.Edit(() =>
         {
+            if (readTables.ContainsKey(entity.Definition.StateShape.QualifiedId))
+                throw new ArgumentException("A read table already maps this entity shape.", nameof(entity));
             Tables.Add(entity.Definition.StateShape.QualifiedId, (entity.Definition, mapping));
+            if (audit is not null) audits.Add(entity.Definition.StateShape.QualifiedId, audit);
+            if (eventPolicy is not null) events.Add(entity.Definition.StateShape.QualifiedId, eventPolicy);
+            if (recovery) recoverable.Add(entity.Definition.StateShape.QualifiedId);
             return this;
         });
     }
@@ -134,7 +195,11 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <exception cref="ArgumentException">A mapping is invalid or duplicated.</exception>
     /// <exception cref="InvalidOperationException">The bindings are frozen or required mapping fields are missing.</exception>
     public PostgresPersistenceBindings Entity<T>(DomainEntity<T> entity,
-        Action<PostgresEntityRepositoryMappingBuilder<T>> configure) where T : notnull
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure) where T : notnull =>
+        ConfigureEntity(entity, configure, null);
+
+    PostgresPersistenceBindings ConfigureEntity<T>(DomainEntity<T> entity,
+        Action<PostgresEntityRepositoryMappingBuilder<T>> configure, Func<string, T>? initialForPartition) where T : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         ArgumentNullException.ThrowIfNull(configure);
@@ -142,7 +207,8 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         {
             var builder = PostgresEntityRepositoryMapping.For(entity);
             configure(builder);
-            return Entity(entity, builder.Build());
+            var mapping = builder.Build();
+            return initialForPartition is null ? Entity(entity, mapping) : Entity(entity, mapping, initialForPartition);
         });
     }
 
@@ -169,6 +235,9 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// the association; the existing explicit runtime-binding overload supports additional replication configuration.</remarks>
     /// <exception cref="ArgumentNullException">Data source or authority is null.</exception>
     /// <exception cref="ArgumentException">The data source is multi-host or the authority is invalid.</exception>
+    /// <remarks>After schema setup, use AddPostgresPartition at host startup or InitializePartitionAsync
+    /// on the registration to ensure required rows for each new partition without resetting existing data.</remarks>
+    /// <exception cref="InvalidOperationException">A runtime convention requires asynchronous binding.</exception>
     public PostgresPersistenceRegistration Bind(NpgsqlDataSource dataSource, string authority) =>
         Bind(new PostgresNpgsqlRuntimeBinding(Database, dataSource, authority));
 
@@ -177,7 +246,16 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     /// <returns>Runtime registration sharing immutable mappings; data-source ownership remains with the caller.</returns>
     /// <exception cref="ArgumentNullException">Runtime is null.</exception>
     /// <exception cref="ArgumentException">Database identities differ.</exception>
+    /// <exception cref="InvalidOperationException">A runtime convention requires asynchronous binding.</exception>
     public PostgresPersistenceRegistration Bind(PostgresNpgsqlRuntimeBinding runtime)
+    {
+        var registration = Attach(runtime);
+        if (audits.Count != 0 || recoverable.Count != 0 || events.Count != 0 || publications.Count != 0)
+            throw new InvalidOperationException("Entity conventions require BindAsync or PrepareAsync before admitting writes.");
+        return registration;
+    }
+
+    PostgresPersistenceRegistration Attach(PostgresNpgsqlRuntimeBinding runtime)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         if (runtime.Database != Database) throw new ArgumentException("Offline and runtime database identities must match.", nameof(runtime));
@@ -200,7 +278,25 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         return preparedQueries.Get(request, PrepareCore);
     }
 
-    PostgresRelationQueryCompiledArtifact PrepareCore(RelationQueryCompilationRequest request)
+    PostgresRelationQueryCompiledArtifact PrepareCore(RelationQueryCompilationRequest request) =>
+        CompileQuery(request, new PostgresRelationQueryCompiler(productSchema));
+
+    internal PostgresRelationQueryCompiledArtifact PreparePartitionRows(RelationQueryCompilationRequest request,
+        PostgresRelationQueryPartitionScope scope)
+    {
+        // Constrain each physical scan before joining, preserving unmatched left-join rows.
+        return CompileQuery(request, new PostgresRelationQueryCompiler(productSchema, (table, alias) =>
+        {
+            var mapping = Mapping(table.Shape);
+            if (mapping.PartitionField != scope.SourceSelector)
+                throw new ArgumentException("Partition selector differs from the registered mapping.", nameof(scope));
+            var column = mapping.FieldByName[mapping.PartitionField].Column.Value;
+            return SqlExpression.Binary(SqlBinaryOperator.Equal, SqlExpression.Column(alias, column),
+                SqlExpression.Constant(scope.CanonicalValue));
+        }));
+    }
+
+    PostgresRelationQueryCompiledArtifact CompileQuery(RelationQueryCompilationRequest request, PostgresRelationQueryCompiler compiler)
     {
         var compilation = RelationQueryStaticCompiler.Compile(request);
         if (!compilation.IsSuccessful) throw new RelationQueryPreparationException("query preparation", compilation);
@@ -208,18 +304,34 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
         var builder = RelationQueryPlacement.For(plan);
         var source = builder.Source("postgres/query", PostgresRelationQuerySourceTargetProfile.Default, new(Database.Value));
         foreach (var input in plan.InputContract.Sources)
-            Place(builder.Place(input, source), input.Shape);
+        {
+            var placed = builder.Place(input, source);
+            if (readTables.TryGetValue(input.Shape, out var read))
+            {
+                if (read.Key.Length == 1)
+                    placed.Identity(read.Key[0], read.Columns[read.Key[0]].Name);
+                else
+                    placed.Identity("tuple/v1:" + System.Text.Json.JsonSerializer.Serialize(read.Key.Select(path => read.Columns[path].Name)));
+                placed.FieldsBySemanticPath();
+            }
+            else
+                Place(placed, input.Shape);
+        }
         foreach (var input in plan.InputContract.Traversals)
             Place(builder.Place(input, source), input.ResultShape);
         var placement = builder.Build().RequireValue();
         var binding = PostgresRelationQueryBinding.For(placement).Database(Database);
-        foreach (var input in placement.Inputs) binding.Table(input, Mapping(input.Shape));
+        foreach (var input in placement.Inputs)
+        {
+            if (readTables.TryGetValue(input.Shape, out var read))
+                read.Bind(binding, input);
+            else
+                binding.Table(input, Mapping(input.Shape));
+        }
         var storage = binding.Build().RequireValue();
         var feasibility = RelationQueryRealizationCompiler.Compile(plan, PostgresRelationQueryTargetProfile.Default,
             PostgresRelationQueryTargetProfile.Policy, RelationQueryResultObservability.NotRequested);
-        var compiler = new PostgresRelationQueryCompiler();
-        var bound = compiler.Realize(new(plan, feasibility, placement.Placement), storage);
-        var native = compiler.Compile(new RelationQueryNativeCompilationRequest(plan, bound, placement.Placement), storage);
+        var native = compiler.Compile(new RelationQueryBoundRealizationRequest(plan, feasibility, placement.Placement), storage);
         if (!native.IsSuccessful) throw new PostgresQueryPreparationException(compilation, native);
         var artifact = native.Artifacts.Single();
         return artifact;

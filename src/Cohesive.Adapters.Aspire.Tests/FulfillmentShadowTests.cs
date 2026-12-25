@@ -1,7 +1,9 @@
+using Cohesive.Transitions.Authoring;
 using Cohesive.Adapters.Elastic;
 using Cohesive.Adapters.Marten;
 using Marten;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Builder;
 using Cohesive.Adapters.AspNet;
 using Cohesive.Adapters.AspNet.Services;
@@ -24,7 +26,7 @@ using Npgsql.Replication;
 
 namespace Cohesive.Adapters.Aspire.Tests;
 
-public sealed class FulfillmentShadowTests
+public sealed partial class FulfillmentShadowTests
 {
     static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() } };
 
@@ -161,9 +163,305 @@ public sealed class FulfillmentShadowTests
         Provenance = new(new("test/storage", "1"), new("test/storage"))
     };
 
+    sealed class RowsFactAttribute : FactAttribute
+    {
+        public RowsFactAttribute()
+        {
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("COHESIVE_SHADOW_POSTGRES")))
+                Skip = "Requires an isolated logical-replication PostgreSQL orders database.";
+        }
+    }
+
+    static NpgsqlDataSource Operators(string connection) => NpgsqlDataSource.Create(
+        new NpgsqlConnectionStringBuilder(connection) { Pooling = false, Enlist = false }.ConnectionString);
+
+    [RowsFact]
+    public async Task Rooted_rows_worker_republishes_both_orders_sharing_stock_and_preserves_unrelated_row()
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_SHADOW_POSTGRES")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var app = ModelActivator.Create<OrderMaterializationApplication>(services => services.AddSingleton(new FulfillmentHistoryPolicy()));
+        var bindings = app.Orders.Storage.Bindings;
+        await bindings.PrepareSchemaAsync(database);
+        var id = Guid.NewGuid().ToString("N");
+        var a = "A" + id;
+        var b = "B" + id;
+        var u = "U" + id;
+        var sku = "S" + id;
+        var table = "rooted_" + id;
+        async Task Execute(string sql, params string[] values)
+        {
+            await using var cmd = database.CreateCommand(sql);
+            foreach (var value in values) cmd.Parameters.AddWithValue(value);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        async Task<string> Version(string root)
+        {
+            await using var cmd = database.CreateCommand($"SELECT xmin::text FROM {table} WHERE order_id = $1");
+            cmd.Parameters.AddWithValue(root);
+            return (string)(await cmd.ExecuteScalarAsync())!;
+        }
+        try
+        {
+            await Execute("INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ($1,'local','Draft',0),($2,'local','Draft',0),($3,'local','Draft',0)", a,b,u);
+            await Execute("INSERT INTO cohesive_inventory(sku,partition_key,available,observation_version) VALUES ($1,'local',10,0),($2,'local',5,0)", sku,u);
+            await Execute("INSERT INTO cohesive_reservations(reservation_id,order_id,sku,partition_key,quantity,observation_version) VALUES ($1,$1,$4,'local',1,0),($2,$2,$4,'local',1,0),($3,$3,$3,'local',1,0)", a,b,u,sku);
+            await Execute("INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ($1,'local','Draft',0)", "empty"+id);
+            await using var operators = Operators(connection);
+            var target = bindings.Bind(database, "tests/rows").MaterializeAsyncRows(AvailabilityRows(app.Orders.Domain),
+                table, new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"), new()
+                {
+                    OperatorDataSource = operators,
+                    ScheduleName = table,
+                    ConfigureStorage = options => options with
+                    {
+                        Publication = table,
+                        Slot = input => table + "_" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                            System.Text.Encoding.UTF8.GetBytes(input.Value)))[..12]
+                    }
+                });
+            await target.InitializeAsync();
+            var schedule = target.Schedule;
+            Task<PostgresRootedRowsWorker<ReservationAvailability>> Bind() => target.BindWorkerAsync(
+                () => new LogicalReplicationConnection(connection), new byte[32], "test-slots/v1");
+            using var worker = await Bind();
+            await worker.RunOnceAsync();
+            Assert.Null(Assert.Single(await target.ReadAsync("empty"+id)).ReservationId);
+            var vu = await Version(u);
+            var va = await Version(a);
+            var vb = await Version(b);
+            await Execute("UPDATE cohesive_inventory SET available=8,observation_version=observation_version+1 WHERE sku=$1", sku);
+            using var restarted = await Bind();
+            await restarted.RunOnceAsync();
+            Assert.NotEqual(va, await Version(a));
+            Assert.NotEqual(vb, await Version(b));
+            Assert.Equal(vu, await Version(u));
+            var byOrder = target;
+            Assert.Equal(8, Assert.Single(await byOrder.ReadAsync(a)).Available);
+            Assert.Equal(8, Assert.Single(await byOrder.ReadAsync(b)).Available);
+            Assert.Equal(5, Assert.Single(await byOrder.ReadAsync(u)).Available);
+            await Execute($"DELETE FROM {table} WHERE order_id=$1", a);
+            var requested = await schedule.RequestResyncAsync();
+            await restarted.RunOnceAsync();
+            Assert.Equal(requested, (await schedule.CheckpointAsync()).Applied);
+            Assert.Equal(8, Assert.Single(await byOrder.ReadAsync(a)).Available);
+        }
+        finally
+        {
+            await Execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE starts_with(slot_name,$1)", table+"_");
+            await Execute($"DROP PUBLICATION IF EXISTS {table}");
+            await Execute($"DROP FUNCTION IF EXISTS {table}_changed() CASCADE; DROP TABLE IF EXISTS {table}_progress,{table}_request,{table}");
+            await Execute("DELETE FROM cohesive_reservations WHERE sku IN ($1,$2)", sku,u);
+            await Execute("DELETE FROM cohesive_inventory WHERE sku IN ($1,$2)", sku,u);
+            await Execute("DELETE FROM cohesive_orders WHERE order_id IN ($1,$2,$3,$4)", a,b,u,"empty"+id);
+        }
+    }
+
+    // Each database has independent source rows and progress; logical slot names share a cluster namespace.
+    static async Task InDatabase(Func<NpgsqlDataSource, string, Task> test)
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_SHADOW_POSTGRES")!);
+        await using var admin = NpgsqlDataSource.Create(settings.ConnectionString);
+        var name = "rooted_" + Guid.NewGuid().ToString("N");
+        await using (var create = admin.CreateCommand($"CREATE DATABASE {name}"))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            settings.Database = name;
+            await using var database = NpgsqlDataSource.Create(settings.ConnectionString);
+            await test(database, settings.ConnectionString);
+        }
+        finally
+        {
+            await using var drop = admin.CreateCommand($"DROP DATABASE {name} WITH (FORCE)");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    static async Task<PostgresAsyncRows<ReservationAvailability>> ScopedAvailability(NpgsqlDataSource database,
+        PostgresAsyncRowsOptions? options = null)
+    {
+        var domain = new FulfillmentDomain();
+        var mappings = new FulfillmentPostgresMappings(domain);
+        using var connection = database.CreateConnection();
+        var bindings = PostgresPersistenceBindings.Define(new(connection.Database), storage =>
+        {
+            storage.Schema(PostgresSchemaInitialization.CreateIfMissing, _ => { });
+            storage.Entity(domain.Orders, mappings.Orders);
+            storage.Entity(domain.Inventory, mappings.Inventory);
+            storage.Entity(domain.Reservations, mappings.Reservations);
+        });
+        await bindings.PrepareSchemaAsync(database);
+        return bindings.Bind(database, "scope-test").MaterializeAsyncRows(AvailabilityRows(domain),
+            "availability_rows", new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"), options);
+    }
+
+    [RowsFact]
+    public Task Unfiltered_projection_scopes_root_and_join_scans_during_repair_and_catchup() =>
+        InDatabase(async (database, connection) =>
+        {
+            await using var operators = Operators(connection);
+            var target = await ScopedAvailability(database, new() { OperatorDataSource = operators });
+            await using var seed = database.CreateCommand("""
+                INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version)
+                VALUES ('A','local','Draft',0),('B','other','Draft',0);
+                INSERT INTO cohesive_inventory(sku,partition_key,available,observation_version) VALUES ('X','other',9,0);
+                INSERT INTO cohesive_reservations(reservation_id,order_id,sku,partition_key,quantity,released,observation_version)
+                VALUES ('r','A','X','local',1,false,0),('foreign','A','X','other',1,false,0);
+                """);
+            await seed.ExecuteNonQueryAsync();
+            await target.InitializeAsync();
+            using var worker = await target.BindWorkerAsync(() => new LogicalReplicationConnection(connection), new byte[32]);
+            await worker.RunOnceAsync();
+            Assert.Empty(await target.ReadAsync("B"));
+            Assert.Null(Assert.Single(await target.ReadAsync("A")).Available);
+            await using var change = database.CreateCommand("""
+                UPDATE cohesive_inventory SET available=99, observation_version=1 WHERE sku='X';
+                UPDATE cohesive_reservations SET quantity=3, observation_version=1 WHERE reservation_id='r';
+                INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ('C','other','Draft',0);
+                """);
+            await change.ExecuteNonQueryAsync();
+            await worker.RunOnceAsync();
+            var row = Assert.Single(await target.ReadAsync("A"));
+            Assert.Equal(3, row.Quantity);
+            Assert.Null(row.Available);
+            Assert.Empty(await target.ReadAsync("C"));
+            await target.Schedule.RequestResyncAsync();
+            await worker.RunOnceAsync();
+            Assert.Empty(await target.ReadAsync("B"));
+            Assert.Empty(await target.ReadAsync("C"));
+        });
+
+    [RowsFact]
+    public Task Same_projection_in_two_databases_uses_distinct_slots_and_checks_existing_slot_ownership() =>
+        InDatabase(async (first, _) => await InDatabase(async (second, _) =>
+        {
+            static async Task<string[]> Slots(NpgsqlDataSource db)
+            {
+                await using var cmd = db.CreateCommand("SELECT array_agg(slot_name::text ORDER BY slot_name) FROM pg_replication_slots WHERE database=current_database()");
+                return (string[])(await cmd.ExecuteScalarAsync())!;
+            }
+            await (await ScopedAvailability(first)).InitializeAsync();
+            var firstSlots = await Slots(first);
+            Assert.Equal(3, firstSlots.Length);
+            var target = await ScopedAvailability(second);
+            await target.InitializeAsync();
+            await target.InitializeAsync();
+            var secondSlots = await Slots(second);
+            Assert.Equal(3, secondSlots.Length);
+            Assert.Empty(firstSlots.Intersect(secondSlots));
+
+            async Task RejectSlot(string name)
+            {
+                var index = 0;
+                var bad = await ScopedAvailability(second, new() { ConfigureStorage = native => native with
+                    { Slot = input => index++ == 0 ? name : native.Slot(input) } });
+                Assert.Contains("permanent pgoutput slot in the current database",
+                    (await Assert.ThrowsAsync<InvalidOperationException>(() => bad.InitializeAsync())).Message);
+            }
+            await RejectSlot(firstSlots[0]);
+            var wrongPlugin = "wrong_" + Guid.NewGuid().ToString("N");
+            await using var create = second.CreateCommand("SELECT pg_create_logical_replication_slot($1,'test_decoding')");
+            create.Parameters.AddWithValue(wrongPlugin);
+            await create.ExecuteNonQueryAsync();
+            await RejectSlot(wrongPlugin);
+        }));
+
+    sealed record OrderKey(string Id);
+
+    sealed class StartupRead(Func<Task> read) : IHostedService
+    {
+        public Task StartAsync(CancellationToken token) => read();
+        public Task StopAsync(CancellationToken token) => Task.CompletedTask;
+    }
+
+    [RowsFact]
+    public Task Root_only_worker_backfills_and_publishes_a_new_root() =>
+        InDatabase(async (database, connection) =>
+        {
+            var domain = new FulfillmentDomain();
+            var mappings = new FulfillmentPostgresMappings(domain);
+            using var native = database.CreateConnection();
+            var bindings = PostgresPersistenceBindings.Define(new(native.Database), storage =>
+            {
+                storage.Schema(PostgresSchemaInitialization.CreateIfMissing, _ => { });
+                storage.Entity(domain.Orders, mappings.Orders);
+            });
+            await bindings.PrepareSchemaAsync(database);
+            var query = RelationQuery.Expression();
+            var orders = query.Source(domain.Orders);
+            var ids = query.RowsByRoot<OrderKey>().From(orders).Key(orders, o => o.Id, row => row.Id)
+                .BuildRows(new("test/ids"));
+            await using var operators = Operators(connection);
+            var target = bindings.Bind(database, "ids").MaterializeAsyncRows(ids, "order_ids",
+                new(new("tenant/local"), FulfillmentDomain.PartitionField, "local"), new() { OperatorDataSource = operators });
+            async Task Insert(string id)
+            {
+                await using var insert = database.CreateCommand("INSERT INTO cohesive_orders(order_id,partition_key,status,observation_version) VALUES ($1,'local','Draft',0)");
+                insert.Parameters.AddWithValue(id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await Insert("before");
+            var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder();
+            // Even an earlier registered service must see the published baseline in StartAsync.
+            builder.Services.AddSingleton<IHostedService>(new StartupRead(async () =>
+                Assert.Equal(new OrderKey("before"), Assert.Single(await target.ReadAsync("before")))));
+            builder.Services.AddPostgresRowsWorker(target, () => new LogicalReplicationConnection(connection), new byte[32]);
+            using var host = builder.Build();
+            await host.StartAsync();
+            await Insert("after");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            while ((await target.ReadAsync("after", deadline.Token)).Length == 0)
+                await Task.Delay(50, deadline.Token);
+            await host.StopAsync();
+            // Host shutdown can log and swallow a background failure during settlement.
+            var worker = Assert.Single(host.Services.GetServices<IHostedService>().OfType<BackgroundService>());
+            Assert.NotNull(worker.ExecuteTask);
+            Assert.True(worker.ExecuteTask.IsCanceled || worker.ExecuteTask.IsCompletedSuccessfully,
+                worker.ExecuteTask.Exception?.ToString() ?? "The worker did not stop.");
+            Assert.Equal(new OrderKey("after"), Assert.Single(await target.ReadAsync("after")));
+        });
+
+    [Fact]
+    public async Task Async_rows_derive_routes_from_the_projection_and_reject_an_unrelated_key()
+    {
+        var app = ModelActivator.Create<OrderMaterializationApplication>(services => services.AddSingleton(new FulfillmentHistoryPolicy()));
+        await using var database = NpgsqlDataSource.Create("Host=localhost;Database=orders");
+        var persistence = app.Orders.Storage.Bindings.Bind(database, "tests/rows");
+        var partition = new PostgresRelationQueryPartitionScope(new("tenant/local"), FulfillmentDomain.PartitionField, "local");
+        var query = RelationQuery.Expression();
+        var orders = query.Source(app.Orders.Domain.Orders);
+        var ids = query.RowsByRoot<OrderKey>().From(orders).Key(orders, o => o.Id, row => row.Id).BuildRows(new("test/ids"));
+        Assert.Single(persistence.MaterializeAsyncRows(ids, "order_ids", partition).Impact.Routes);
+        var availability = persistence.MaterializeAsyncRows(AvailabilityRows(app.Orders.Domain), "order_availability", partition);
+        Assert.Equal(3, availability.Impact.Routes.Length);
+        var missingLease = await Assert.ThrowsAsync<ArgumentException>(() =>
+            availability.BindWorkerAsync(() => throw new InvalidOperationException("Unexpected connection"), new byte[32]));
+        Assert.Equal("operatorDataSource", missingLease.ParamName);
+        var wrong = query.RowsByRoot<OrderKey>().From(orders).Key(orders, o => o.Partition, row => row.Id).BuildRows(new("test/wrong"));
+        Assert.Contains("mapped identity", Assert.Throws<ArgumentException>(() =>
+            persistence.MaterializeAsyncRows(wrong, "invalid", partition)).Message);
+    }
+
+    static RootedRowProjection<ReservationAvailability> AvailabilityRows(FulfillmentDomain domain)
+    {
+        var query = RelationQuery.Expression();
+        var orders = query.Source(domain.Orders);
+        var reservations = orders.TraverseInverse(domain.ReservationOrder);
+        var inventory = reservations.Traverse(domain.ReservationItem);
+        return query.RowsByRoot<ReservationAvailability>().From(inventory)
+            .Key(orders, order => order.Id, row => row.OrderId)
+            .Field(row => row.ReservationId, reservations, reservation => reservation.Id)
+            .Field(row => row.Sku, inventory, item => item.Sku)
+            .Field(row => row.Quantity, reservations, reservation => reservation.Quantity)
+            .Field(row => row.Available, inventory, item => item.Available)
+            .BuildRows(new("fulfillment/availability"));
+    }
+
     [ShadowFact]
     public async Task Native_shadow_resumes_then_tracks_updates_reparenting_and_deletes_without_changing_live_reads()
     {
+        const int MaximumQuiescentComparisons = 5;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = timeout.Token;
         var application = ModelActivator.Create<OrderMaterializationApplication>(services => services.AddSingleton(new FulfillmentHistoryPolicy())
@@ -206,8 +504,7 @@ public sealed class FulfillmentShadowTests
             Assert.Equal(MaterializationRebuildShardDisposition.BaselineCompleteCatchUpRequired,
                 (await rebuild.RunShardAsync(context, attempt, Assert.Single(runtime.Compilation.Plan.Shards).Id)).Disposition);
             await CatchUp("baseline");
-            await AssertMatchesLive(first, second);
-            var approvedComparison = await Compare();
+            var approvedComparison = await AssertMatchesLive(first, second);
             // CLI JSON is the operator artifact consumed by worker admission.
             approvedComparison = JsonSerializer.Deserialize<MaterializationShadowComparison>(JsonSerializer.Serialize(approvedComparison))!;
             var native = new ServicePersistenceBuilder().Query(model.Queries.OrderDetails, (_, _) => live).Build();
@@ -250,6 +547,19 @@ public sealed class FulfillmentShadowTests
             Assert.False(moving.Matches);
             await CatchUp("after-movement");
             await AssertMatchesLive(first, second);
+            // A WAL cut is cluster-wide: unrelated WAL can invalidate an otherwise equal read.
+            // Force that race once and require a new, fully stable comparison before accepting parity.
+            var comparisonReads = 0;
+            var quiescent = await CompareQuiescent(async (generation, limit, token) =>
+            {
+                var values = await target.ReadValuesAsync(OperationContext.Create(cancellationToken: token), generation, limit);
+                if (++comparisonReads == 1)
+                    // Transactional emission commits (and flushes) before the verifier captures its after-cut.
+                    await Execute("SELECT pg_logical_emit_message(true, 'shadow-test', 'unrelated-wal')");
+                return values;
+            });
+            Assert.True(quiescent.Matches, JsonSerializer.Serialize(quiescent));
+            Assert.InRange(comparisonReads, 2, MaximumQuiescentComparisons);
             await Assert.ThrowsAsync<InvalidOperationException>(() => MaterializationShadowVerification.CompareAsync(runtime, context, convergence!,
                 (generation, limit, token) => target.ReadValuesAsync(OperationContext.Create(cancellationToken: token), generation, limit), maximumItems: 1));
             var beforeReplay = await Snapshot();
@@ -265,7 +575,7 @@ public sealed class FulfillmentShadowTests
                 && row.GetProperty("_source").GetProperty("value").GetProperty("Id").GetString() == first);
             await Execute("DELETE FROM cohesive_orders WHERE order_id=$1", second);
             await CatchUp("empty");
-            var empty = await Compare();
+            var empty = await CompareQuiescent();
             Assert.True(empty.Matches);
             Assert.Equal(0, empty.LiveCount);
             Assert.Equal(0, empty.ShadowCount);
@@ -352,9 +662,24 @@ public sealed class FulfillmentShadowTests
         }
         Task<MaterializationShadowComparison> Compare() => MaterializationShadowVerification.CompareAsync(runtime, context, convergence!,
             (generation, limit, token) => target.ReadValuesAsync(OperationContext.Create(cancellationToken: token), generation, limit));
-        async Task AssertMatchesLive(params string[] orders)
+        async Task<MaterializationShadowComparison> CompareQuiescent(
+            Func<MaterializationGenerationId, int, CancellationToken, Task<IReadOnlyDictionary<string, Cohesive.Model.ObservationValue>>>? readCandidate = null)
         {
-            var comparison = await Compare();
+            // Keep the production verifier conservative. Retry only an otherwise equal, fresh read
+            // invalidated by WAL movement, and never carry evidence between comparison attempts.
+            for (var attempt = 1; ; attempt++)
+            {
+                var comparison = await MaterializationShadowVerification.CompareAsync(runtime, context, convergence!,
+                    readCandidate ?? ((generation, limit, token) => target.ReadValuesAsync(OperationContext.Create(cancellationToken: token), generation, limit)));
+                if (comparison.SourceStable || !comparison.Fresh || !comparison.Missing.IsEmpty
+                    || !comparison.Extra.IsEmpty || !comparison.Changed.IsEmpty || attempt == MaximumQuiescentComparisons)
+                    return comparison;
+                await Task.Delay(TimeSpan.FromMilliseconds(50), ct);
+            }
+        }
+        async Task<MaterializationShadowComparison> AssertMatchesLive(params string[] orders)
+        {
+            var comparison = await CompareQuiescent();
             Assert.True(comparison.Matches, JsonSerializer.Serialize(comparison));
             var rows = await Snapshot();
             foreach (var order in orders)
@@ -365,6 +690,7 @@ public sealed class FulfillmentShadowTests
                     .Select(row => row.GetProperty("value")).Single(value => value.GetProperty("Id").GetString() == order);
                 Assert.True(JsonElement.DeepEquals(expected, actual), $"Live: {expected}; shadow: {actual}");
             }
+            return comparison;
         }
     }
 

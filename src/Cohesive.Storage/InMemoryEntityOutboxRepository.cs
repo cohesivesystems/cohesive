@@ -8,12 +8,12 @@ namespace Cohesive.Storage;
 /// <summary>
 /// In-memory observation repository with atomic outbox support for one logical observation type.
 /// </summary>
-public sealed class InMemoryEntityOutboxRepository : IEntityOutboxRepository, IEntityTransitionOperationRepository
+public sealed partial class InMemoryEntityOutboxRepository : IEntityOutboxRepository, IEntityTransitionOperationRepository
 {
     readonly Lock gate = new();
     readonly Dictionary<string, EntitySnapshot> snapshotsByKey = new(StringComparer.Ordinal);
     readonly Dictionary<string, HashSet<string>> partitionKeysByObservationId = new(StringComparer.Ordinal);
-    readonly Dictionary<ProcessOperationOccurrence, EntityTransitionOperationReceipt> transitionOperationReceipts = [];
+    readonly Dictionary<EntityTransitionOperationIdentity, EntityTransitionOperationReceipt> transitionOperationReceipts = [];
     readonly Dictionary<string, EntityTransitionOperationReceipt> creationTransitionOperationReceiptsBySubject =
         new(StringComparer.Ordinal);
     readonly List<InteractionEnvelope> outboxEnvelopes = [];
@@ -365,6 +365,7 @@ public sealed class InMemoryEntityOutboxRepository : IEntityOutboxRepository, IE
                 return Task.FromResult(EntityTransitionCommitProtocol.Conflict(commit));
             var snapshot = new EntitySnapshot(commit.Write.Entity, partitionKey, new(CreateConcurrencyToken()));
             receipt = new(commit, snapshot, context.UtcNow);
+            audit?.Append(snapshot, context.GetAuditAttribution());
             snapshotsByKey[key] = snapshot;
             transitionOperationReceipts.Add(commit.Request.Operation, receipt);
             if (commit.SubjectCondition == EntityTransitionSubjectCondition.MustBeAbsent)
@@ -390,6 +391,7 @@ public sealed class InMemoryEntityOutboxRepository : IEntityOutboxRepository, IE
             Entity: write.Entity,
             PartitionKey: partitionKey,
             ConcurrencyToken: new(CreateConcurrencyToken()));
+        audit?.Append(snapshot, context.GetAuditAttribution());
         snapshotsByKey[key] = snapshot;
         TrackObservation(snapshot.Entity.EntityId.Value, partitionKey);
         return snapshot;

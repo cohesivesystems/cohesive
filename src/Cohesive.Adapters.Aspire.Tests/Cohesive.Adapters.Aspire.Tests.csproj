@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <CohesiveIrProducer>tests that vary hand-built query definitions</CohesiveIrProducer>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -16,6 +17,7 @@
     <Using Include="Xunit" />
     <EmbeddedResource Include="Fixtures/ConcurrentSchema.sql" LogicalName="ConcurrentSchema.sql" />
     <EmbeddedResource Include="Fixtures/FailingSchema.sql" LogicalName="FailingSchema.sql" />
+    <EmbeddedResource Include="../../eng/examples/aspire-first/migrations/002-reservation-cancellation.sql" LogicalName="Migration002.sql" />
     <EmbeddedResource Include="../../eng/examples/aspire-first/migrations/001-explicit-collations.sql" LogicalName="Migration001.sql" />
   </ItemGroup>
   <ItemGroup>

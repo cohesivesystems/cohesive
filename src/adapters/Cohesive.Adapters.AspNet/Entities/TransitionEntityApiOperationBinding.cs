@@ -20,24 +20,6 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
     readonly Func<EntityApiCommitContext, TransitionEmissionLoweringPolicy>? createEmissionPolicy;
 
     internal TransitionEntityApiOperationBinding(
-        string operationName,
-        CompiledTransitionPlan plan,
-        Func<EntityApiRequestContext, object?, object?>? createTransitionInput,
-        Func<EntityApiCommitContext, EntitySnapshot, IResult> createResult,
-        Func<EntityApiRequestContext, object?, EntityConcurrencyToken?>? getExpectedConcurrencyToken,
-        InteractionContractCatalog? interactionContracts,
-        Func<EntityApiCommitContext, TransitionEmissionLoweringPolicy>? createEmissionPolicy)
-        : base(operationName)
-    {
-        this.plan = plan ?? throw new ArgumentNullException(nameof(plan));
-        this.createTransitionInput = createTransitionInput;
-        this.createResult = createResult ?? throw new ArgumentNullException(nameof(createResult));
-        this.getExpectedConcurrencyToken = getExpectedConcurrencyToken;
-        this.interactionContracts = interactionContracts;
-        this.createEmissionPolicy = createEmissionPolicy;
-    }
-
-    internal TransitionEntityApiOperationBinding(
         ApiEndpoint endpoint,
         CompiledTransitionPlan plan,
         Func<EntityApiRequestContext, object?, object?>? createTransitionInput,
@@ -57,6 +39,7 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
 
     internal override Delegate CreateHandler(ApiOperation operation, EntityApiEndpointOptions options)
     {
+        Cohesive.Transitions.Machines.EntityMachineBinding.RequireSame(options.Entity, plan.Definition.MachineBinding);
         if (operation.TransitionReference != plan.DefinitionReference)
         {
             throw new InvalidOperationException(
@@ -65,15 +48,13 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
                 + $"'{plan.DefinitionReference.RevisionId.Value}'.");
         }
 
+        var reader = HttpRequestBindingSupport.Prepare(operation);
         return async (OperationContext operationContext, HttpContext httpContext) =>
         {
             var repository = EntityApiRequestSupport.ResolveRepository(httpContext, options);
             var entityId = EntityApiRequestSupport.GetRequiredEntityId(httpContext, options);
-            var request = await EntityApiRequestSupport.ReadBodyRequestAsync(
-                    httpContext,
-                    operation,
-                    operationContext.CancellationToken)
-                .ConfigureAwait(false);
+            var (request, failure) = await reader.ReadAsync(httpContext, operationContext.CancellationToken).ConfigureAwait(false);
+            if (failure is not null) return failure;
             var initialRequestContext = new EntityApiRequestContext(
                 operationContext,
                 httpContext,
@@ -93,13 +74,12 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
             var input = createTransitionInput is null
                 ? request
                 : createTransitionInput(requestContext, request);
+            var commandInput = ToPortableValue(input, plan.Definition.Input,
+                isSupplied: createTransitionInput is not null || operation.RequestType != typeof(void));
             var decision = TransitionReferenceInterpreter.DecideFullState(
                 plan,
                 options.CreateActivationId(httpContext, operation),
-                ToPortableValue(
-                    input,
-                    plan.Definition.Input,
-                    isSupplied: createTransitionInput is not null || operation.RequestType != typeof(void)),
+                commandInput,
                 PortableValue.Concrete(
                     plan.Definition.Observation,
                     ObservationValue.FromObject(state.Fields)));
@@ -139,7 +119,7 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
             try
             {
                 updated = await EntityApiRequestSupport.CommitAsync(
-                        commitContext, options, expectedToken, envelopes)
+                        commitContext, options, expectedToken, envelopes, commandInput)
                     .ConfigureAwait(false);
             }
             catch (ObservationConcurrencyConflictException)

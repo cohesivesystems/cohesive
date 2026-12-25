@@ -15,6 +15,55 @@ public sealed partial class ProcessDurableRuntime
 
     internal int RegisteredOperationGateLeaseCount => operationGates.RegisteredLeaseCount;
 
+    /// <summary>Require reconciliation before the first dispatch of a restored pending Request.</summary>
+    /// <remarks>
+    /// Fence the previous writer and hold ordinary workers until this checkpoint is confirmed.
+    /// Retain the affected identities outside the restored store until then. No adapter is invoked.
+    /// Subsequent workers use the normal reconciliation path, even without the original host instruction.
+    /// </remarks>
+    public async Task<ProcessDurableOperationResult> RequireInitialReconciliationAsync(
+        OperationContext context,
+        CompiledProcessPlan plan,
+        ProcessInstanceId instanceId,
+        EmissionId operationId)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(plan);
+        RequireInstance(instanceId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operationId.Value, nameof(operationId));
+        context.ThrowIfCancellationRequested();
+        var diagnostics = ValidateCapabilities(plan);
+        if (!diagnostics.IsEmpty)
+            return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: diagnostics);
+
+        using var operationGate = await operationGates.AcquireAsync(
+            (instanceId, operationId), context.CancellationToken).ConfigureAwait(false);
+        using var gate = await instanceGates.AcquireAsync(instanceId, context.CancellationToken).ConfigureAwait(false);
+        var acquired = await AcquireOperationWorkerAsync(context, plan, instanceId, operationId).ConfigureAwait(false);
+        if (acquired.Failure is not null)
+            return acquired.Failure;
+        var snapshot = acquired.Snapshot ?? throw new InvalidOperationException("Missing owned operation snapshot.");
+        var operation = FindOperation(snapshot.Checkpoint, operationId)
+            ?? throw new InvalidOperationException("Missing owned operation.");
+        if (operation.Status == DurableOperationStatus.ReconciliationRequired
+            && operation.CurrentAttempt?.Failure?.Phase == DurableOperationFailurePhase.HistoryLoss)
+            return CurrentOperationResult(ProcessDurableRuntimeDisposition.Replayed, snapshot, operation, null);
+        if (operation.Status != DurableOperationStatus.Pending || !HasOpenOriginAttempt(snapshot.Checkpoint, operation))
+            return new(ProcessDurableRuntimeDisposition.Rejected, snapshot, operation,
+                diagnostics: [OperationBlocked("Initial reconciliation requires an open pending Request.")]);
+        if (operation.Binding.ReconciliationTarget is null)
+            return AdapterIncompatible(snapshot, operation, "The Request has no declared reconciliation target.");
+        var now = context.UtcNow;
+        if (HasElapsedDeadline(operation, now))
+            return DeadlineBlockedResult(snapshot, operation, null);
+
+        var executor = new DurableOperationReferenceExecutor(plan.ValidationContext.InteractionContracts
+            ?? throw new InvalidOperationException("A durable Request requires the compiled interaction catalog."));
+        var guarded = executor.RequireInitialReconciliation(operation,
+            ProcessDurableRuntimeIdentities.OperationAttempt(operationId, 1), options.WorkerId, now);
+        return await CommitOperationCutAsync(context, plan, snapshot, guarded).ConfigureAwait(false);
+    }
+
     /// <summary>Advances one retained durable Request through all currently safe physical stages.</summary>
     /// <param name="context">Explicit cancellation, clock, identity, and tracing context.</param>
     /// <param name="plan">Exact compiled Process definition selected for restore validation.</param>
@@ -49,7 +98,7 @@ public sealed partial class ProcessDurableRuntime
         }
         context.ThrowIfCancellationRequested();
 
-        var capabilityDiagnostics = ValidateCapabilities();
+        var capabilityDiagnostics = ValidateCapabilities(plan);
         if (!capabilityDiagnostics.IsEmpty)
         {
             return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: capabilityDiagnostics);
@@ -923,6 +972,74 @@ public sealed partial class ProcessDurableRuntime
         }
     }
 
+    /// <summary>Records a trusted operator's decision for one escalated Request and admits the reply.</summary>
+    /// <remarks>
+    /// The host must authorize the operator and verify the supplied evidence. This never invokes the
+    /// adapter. Retry the same decision after an uncertain commit, then resume normal Request execution.
+    /// A previously dispositioned reply cannot be overwritten, including a confirmed refusal.
+    /// </remarks>
+    /// <param name="context">Cancellation and observation clock.</param>
+    /// <param name="plan">Exact compiled Process definition.</param>
+    /// <param name="instanceId">Owner of the escalated Request.</param>
+    /// <param name="identity">Operation, source attempt and fence from the retained escalation intent.</param>
+    /// <param name="outcome">Verified terminal outcome of the original Request.</param>
+    /// <param name="evidence">Materialized audit evidence for the operator decision.</param>
+    /// <param name="replyOrigin">Exact reply origin when required by the protocol.</param>
+    /// <returns>The durable disposition, operation and snapshot, including any unresolved commit.</returns>
+    /// <exception cref="ArgumentNullException">A required argument is null.</exception>
+    /// <exception cref="ArgumentException">The instance, evidence or observation time is invalid.</exception>
+    /// <exception cref="OperationCanceledException">The caller cancels the operation.</exception>
+    public async Task<ProcessDurableOperationResult> ResolveEscalationAsync(
+        OperationContext context,
+        CompiledProcessPlan plan,
+        ProcessInstanceId instanceId,
+        DurableOperationRecoveryIdentity identity,
+        RequestTerminalOutcome outcome,
+        PortableValue evidence,
+        InteractionOrigin? replyOrigin = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(plan);
+        RequireInstance(instanceId);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(outcome);
+        ArgumentNullException.ThrowIfNull(evidence);
+        context.ThrowIfCancellationRequested();
+        var diagnostics = ValidateCapabilities(plan);
+        if (!diagnostics.IsEmpty)
+            return new(ProcessDurableRuntimeDisposition.Incompatible, diagnostics: diagnostics);
+
+        var operationId = identity.OperationId;
+        using var operationGate = await operationGates.AcquireAsync(
+            (instanceId, operationId), context.CancellationToken).ConfigureAwait(false);
+        using var gate = await instanceGates.AcquireAsync(instanceId, context.CancellationToken).ConfigureAwait(false);
+        var loaded = await LoadOperationSnapshotAsync(context, plan, instanceId, operationId).ConfigureAwait(false);
+        if (loaded.Failure is not null)
+            return loaded.Failure;
+        var snapshot = loaded.Snapshot ?? throw new InvalidOperationException("Missing escalation snapshot.");
+        var operation = FindOperation(snapshot.Checkpoint, operationId)
+            ?? throw new InvalidOperationException("Missing escalation operation.");
+        var executor = new DurableOperationReferenceExecutor(plan.ValidationContext.InteractionContracts
+            ?? throw new InvalidOperationException("A durable Request requires the compiled interaction catalog."));
+
+        // Check the decision before touching the lease. Duplicate and rejected decisions are read-only.
+        // If acknowledgement was saved but admission was interrupted, finish admission on exact replay.
+        var recorded = executor.ResolveEscalation(operation, identity, outcome, evidence, replyOrigin, context.UtcNow);
+        if (recorded.Disposition == DurableOperationObservationDisposition.Acknowledged)
+        {
+            var acquired = await AcquireLoadedOperationWorkerAsync(context, plan, instanceId, operationId, snapshot)
+                .ConfigureAwait(false);
+            if (acquired.Failure is not null)
+                return acquired.Failure;
+            snapshot = acquired.Snapshot ?? throw new InvalidOperationException("Missing owned escalation snapshot.");
+            operation = FindOperation(snapshot.Checkpoint, operationId)
+                ?? throw new InvalidOperationException("Missing owned escalation operation.");
+            recorded = executor.ResolveEscalation(operation, identity, outcome, evidence, replyOrigin, context.UtcNow);
+        }
+        return await PersistRecoveryAsync(context, plan, snapshot, operation, executor, recorded,
+            ProcessDurableRuntimeDisposition.Replayed, lastCommit: null).ConfigureAwait(false);
+    }
+
     async Task<ProcessDurableOperationResult> RecordReconciliationAsync(
         OperationContext context,
         CompiledProcessPlan plan,
@@ -952,6 +1069,20 @@ public sealed partial class ProcessDurableRuntime
             sourceFence,
             observation,
             context.UtcNow);
+        return await PersistRecoveryAsync(context, plan, snapshot, operation, executor, recorded,
+            disposition, lastCommit).ConfigureAwait(false);
+    }
+
+    async Task<ProcessDurableOperationResult> PersistRecoveryAsync(
+        OperationContext context,
+        CompiledProcessPlan plan,
+        ProcessDurableStoreSnapshot snapshot,
+        DurableOperationState operation,
+        DurableOperationReferenceExecutor executor,
+        DurableOperationObservationResult recorded,
+        ProcessDurableRuntimeDisposition disposition,
+        ProcessDurableCommit? lastCommit)
+    {
         if (!ReferenceEquals(recorded.State, operation))
         {
             var persisted = await CommitOperationCutAsync(
@@ -1521,6 +1652,18 @@ public sealed partial class ProcessDurableRuntime
         var loaded = loadedResult.Snapshot
             ?? throw new InvalidOperationException("A successful durable operation load returned no snapshot.");
 
+        return await AcquireLoadedOperationWorkerAsync(context, plan, instanceId, operationId, loaded)
+            .ConfigureAwait(false);
+    }
+
+    async Task<(ProcessDurableStoreSnapshot? Snapshot, ProcessDurableOperationResult? Failure)>
+        AcquireLoadedOperationWorkerAsync(
+            OperationContext context,
+            CompiledProcessPlan plan,
+            ProcessInstanceId instanceId,
+            EmissionId operationId,
+            ProcessDurableStoreSnapshot loaded)
+    {
         var acquired = await AcquireOrRenewExactAsync(
                 context,
                 plan,
@@ -1955,36 +2098,8 @@ public sealed partial class ProcessDurableRuntime
         && origin.Continuation.ProcessAttemptId == checkpoint.Control.CurrentAttempt.AttemptId
         && checkpoint.Continuation.Terminal.Kind == ExecutionTerminalOutcomeKind.None
         && (checkpoint.Control.Mode == ProcessControlMode.Running
-            || IsActiveCancellationFinalizer(checkpoint, operation)
-            || IsCancellationRequestedChild(checkpoint, operation))
+            || checkpoint.IsCancellationProtocolOperation(operation.OperationId))
         && checkpoint.Control.CurrentAttempt.Disposition == ProcessControlAttemptDisposition.Current;
-
-    static bool IsActiveCancellationFinalizer(
-        ProcessDurableCheckpoint checkpoint,
-        DurableOperationState operation) =>
-        checkpoint.Control.Mode == ProcessControlMode.Cancelling
-        && checkpoint.Continuation.CancellationFinalization?.Phase
-            == ProcessCancellationFinalizationPhase.FinalizerActive
-        && operation.Request.ChildTarget is { } target
-        && checkpoint.Continuation.Children.Any(child =>
-            child.Purpose == ProcessChildPurpose.Compensation
-            && child.Disposition == ProcessChildDisposition.Active
-            && child.RequestEmission == operation.OperationId
-            && child.Process == target.Definition
-            && child.Continuation == target.Continuation);
-
-    static bool IsCancellationRequestedChild(
-        ProcessDurableCheckpoint checkpoint,
-        DurableOperationState operation) =>
-        checkpoint.Control.Mode == ProcessControlMode.Cancelling
-        && checkpoint.Continuation.CancellationFinalization?.Phase
-            == ProcessCancellationFinalizationPhase.WaitingForPropagatedChildren
-        && operation.Request.ChildTarget is { } target
-        && checkpoint.Continuation.Children.Any(child =>
-            child.Disposition == ProcessChildDisposition.CancellationRequested
-            && child.RequestEmission == operation.OperationId
-            && child.Process == target.Definition
-            && child.Continuation == target.Continuation);
 
     static ProcessDurableOperationResult ClosedOriginOperationResult(
         ProcessDurableStoreSnapshot snapshot,

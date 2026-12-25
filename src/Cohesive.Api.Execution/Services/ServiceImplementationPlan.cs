@@ -14,6 +14,14 @@ namespace Cohesive.Api.Execution.Services;
 /// <remarks>Author on one thread. Reading Definition freezes the plan and validates complete coverage.</remarks>
 public sealed class ServiceImplementationPlan
 {
+    /// <summary>Check the linked atomic subject commands without opening storage or invoking a handler.</summary>
+    /// <exception cref="PreparationException">A rejection-only branch follows a strict call.</exception>
+    public void ValidateRejectionHandling()
+    {
+        foreach (var implementation in Implementations)
+            implementation.Service?.CommandModel?.ValidateRejectionHandling();
+    }
+
     readonly List<ApiDefinition> definitions = [];
     readonly HashSet<ApiEndpointId> supplied = [];
     readonly List<ServiceEndpointImplementation> implementations = [];
@@ -114,13 +122,31 @@ public sealed class ServiceImplementationPlan
     /// <summary>Admits both operations of a fingerprint-pinned admission/result pair atomically.</summary>
     /// <typeparam name="TRequest">Command input.</typeparam><typeparam name="TResult">Terminal result.</typeparam>
     /// <param name="definition">Owning API.</param><param name="pair">Original pair retaining its exact service document.</param>
-    public void ImplementProcess<TRequest, TResult>(ApiDefinition definition, ServiceAcceptedProcessApi<TRequest, TResult> pair) where TRequest : class
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    public void ImplementProcess<TRequest, TResult, TReceipt>(ApiDefinition definition, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt> pair) where TRequest : class
     {
         ArgumentNullException.ThrowIfNull(pair);
         Contribute(definition, () =>
         {
             ImplementServiceOperation(definition, pair.Start, pair.Declaration, pair.StartOperationId);
             ImplementServiceOperation(definition, pair.Result, pair.Declaration, pair.ResultOperationId);
+        });
+    }
+
+    /// <summary>Admits an atomic subject command and the repositories selected by its generated dependencies.</summary>
+    /// <typeparam name="T">The finite command outcomes.</typeparam>
+    /// <param name="definition">Owning API.</param>
+    /// <param name="command">Subject projection retaining the exact atomic process.</param>
+    public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var (dependencies, process) = command.Requirements();
+        Contribute(definition, () =>
+        {
+            var required = dependencies.RepositoryRequirements(process);
+            RequireRepositories(required);
+            RequireQueries(dependencies);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required, command.CommandModel);
         });
     }
 
@@ -137,7 +163,30 @@ public sealed class ServiceImplementationPlan
         ImplementServiceOperation(definition, endpoint, service, endpoint.OperationId);
     }
 
-    void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId)
+    /// <summary>Admit the exact entity repository for a protected subject read.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceSubjectRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            RequireRepositories([read.Observation]);
+            ImplementCore(definition, read.Endpoint, read.Operation.Query, read.Observation, new(read.Declaration, read.Operation));
+        });
+    }
+
+    /// <summary>Record the bounded, authorized collection and its exact service query together.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceCollectionRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            var reference = read.Register(this);
+            ImplementCore(definition, read.Endpoint, reference, null, new(read.Declaration, read.Operation));
+        });
+    }
+
+    void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
+        ImmutableArray<ValueContract> atomicRepositories = default, IAtomicCommandModel? commandModel = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
         var operation = service.GetDefinition<ServiceDefinition>().Operations.SingleOrDefault(item => item.Id == operationId);
@@ -149,10 +198,11 @@ public sealed class ServiceImplementationPlan
         };
         if (endpoint.Id.Value != ServiceApiProjection.OperationIdentity(service.Reference, operationId))
             throw Error("services.api.operationMismatch", $"Endpoint '{endpoint.Id}' does not project service operation '{operationId}'.");
-        ImplementCore(definition, endpoint, execution, null, new(service, operation!));
+        ImplementCore(definition, endpoint, execution, null, new(service, operation!) { CommandModel = commandModel }, atomicRepositories);
     }
 
-    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null)
+    void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null,
+        ImmutableArray<ValueContract> atomicRepositories = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         state.Edit(() =>
@@ -161,7 +211,21 @@ public sealed class ServiceImplementationPlan
                 throw Error("services.api.foreignEndpoint", $"Endpoint '{endpoint.Id}' is not from the declared API.");
             if (!supplied.Add(endpoint.Id))
                 throw Error("services.api.duplicateImplementation", $"Endpoint '{endpoint.Id}' has competing implementations.");
-            implementations.Add(new(endpoint.Operation, execution, repository) { Service = service });
+            implementations.Add(new(endpoint.Operation, execution, repository) { Service = service, AtomicRepositories = atomicRepositories });
+            return this;
+        });
+    }
+
+    /// <summary>Includes native queries selected by a process service in storage admission.</summary>
+    /// <param name="dependencies">Exact process dependency selections.</param>
+    /// <exception cref="ServiceBindingValidationException">Query bounds, authority or consistency conflict.</exception>
+    /// <exception cref="ArgumentNullException">Dependencies are null.</exception>
+    public void RequireQueries(ServiceDependencies dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+        state.Edit(() =>
+        {
+            foreach (var selection in dependencies.Queries) queries = queries.Select(selection);
             return this;
         });
     }
@@ -177,12 +241,7 @@ public sealed class ServiceImplementationPlan
         state.Edit(() =>
         {
             var reference = ServiceQueryBinding.GetReference(revision, query.CompilationRequest);
-            var existing = queries.Queries.FirstOrDefault(item => item.Reference.DefinitionId == reference.DefinitionId);
-            if (existing is null) queries = queries.Query(query, revision, rows, bytes, consistency);
-            else if (existing.Reference != reference
-                || RelationQueryCompilationRequestReference.From(existing.Request) != RelationQueryCompilationRequestReference.From(query.CompilationRequest)
-                || existing.MaximumRows != rows || existing.MaximumBytes != bytes || existing.Consistency != consistency)
-                throw Error("services.api.querySelectionMismatch", "One query authority must have one revision, preparation bound and consistency requirement.");
+            queries = queries.Select(new(reference, query.CompilationRequest, rows, bytes, consistency), "services.api.querySelectionMismatch");
             return reference;
         });
 

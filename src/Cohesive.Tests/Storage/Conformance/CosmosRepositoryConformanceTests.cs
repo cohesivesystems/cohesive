@@ -2,6 +2,7 @@ using Cohesive.Adapters.Cosmos;
 using Cohesive.ExecutionKernel.TestFixtures.Storage;
 using Cohesive.Storage;
 using Microsoft.Azure.Cosmos;
+using Cohesive.Transitions.Authoring;
 
 namespace Cohesive.Tests.Storage.Conformance;
 
@@ -11,7 +12,40 @@ public sealed class CosmosRepositoryConformanceTests
 
     [CosmosTheory]
     [MemberData(nameof(EntityRepositoryConformance.AllCases), MemberType = typeof(EntityRepositoryConformance))]
-    public async Task Conforms(RepositoryProbe probe)
+    public Task Conforms(RepositoryProbe probe) => WithContainer(async container =>
+    {
+        var repository = Repository(container, RunControlFixture.Entity);
+        await EntityRepositoryConformance.Verify(repository, probe);
+    });
+
+    [CosmosTheory]
+    [InlineData(RepositoryProbe.DirectOutbox)]
+    [InlineData(RepositoryProbe.OperationReceipt)]
+    [InlineData(RepositoryProbe.ReceiptRace)]
+    public Task EntityAuditCommitsOnceWithReceiptsAndOutbox(RepositoryProbe probe) => WithContainer(async container =>
+    {
+        var control = new DomainModelBuilder().Entity<RunControl>("adoption/run-control");
+        var repository = Repository(container, control.Definition).WithAudit(EntityAudit.For(control).Field(x => x.Status));
+        await EntityRepositoryConformance.Verify(repository, probe);
+        var timeline = await repository.Audit.ReadAsync("tenant/a", "run/1");
+        // The receipt probe advances the entity again before replaying the original receipt.
+        string[] expected = probe == RepositoryProbe.OperationReceipt
+            ? ["Status scheduled → running", "Status running → completed"]
+            : ["Status scheduled → running"];
+        Assert.Equal(expected, timeline!.Changes.Select(c => c.Summary));
+    });
+
+    static CosmosEntityOutboxRepository Repository(Container container, Cohesive.Transitions.Model.EntityDefinition entity)
+    {
+        var policy = new EntityPartitionKeyPolicy("adoption tenant",
+            static (_, row) => row.Observation.GetField(nameof(RunControl.Tenant)).GetRequiredString(),
+            static (_, _) => "tenant/a");
+        return new CosmosEntityOutboxRepository(entity, container, partitionKeyPolicy: policy,
+            itemIdSelector: static row => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(row.EntityId.Value))));
+    }
+
+    internal static async Task WithContainer(Func<Container, Task> test)
     {
         var serializerOptions = EntityStorageJson.CreateOptions();
         // Cosmos adds service-owned fields such as _rid and _ts to its outer item document.
@@ -33,13 +67,7 @@ public sealed class CosmosRepositoryConformanceTests
         try
         {
             var container = (await database.CreateContainerAsync(new ContainerProperties("entities", "/partitionKey"))).Container;
-            var policy = new EntityPartitionKeyPolicy("adoption tenant",
-                static (_, entity) => entity.Observation.GetField(nameof(RunControl.Tenant)).GetRequiredString(),
-                static (_, _) => "tenant/a");
-            var repository = new CosmosEntityOutboxRepository(RunControlFixture.Entity, container, partitionKeyPolicy: policy,
-                itemIdSelector: static entity => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(entity.EntityId.Value))));
-            await EntityRepositoryConformance.Verify(repository, probe);
+            await test(container);
         }
         finally { await database.DeleteAsync(); }
     }
@@ -51,7 +79,7 @@ public sealed class CosmosRepositoryConformanceTests
         Assert.Throws<InvalidOperationException>(() => serializer.ToStream(RunControlFixture.Write(RunControlFixture.Initial()).Entity));
     }
 
-    sealed class CosmosTheoryAttribute : TheoryAttribute
+    internal sealed class CosmosTheoryAttribute : TheoryAttribute
     {
         public CosmosTheoryAttribute()
         {

@@ -1,4 +1,8 @@
 using Cohesive.Api;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -23,6 +27,30 @@ public delegate string? AspNetAuthorizationPolicyResolver(
 /// </summary>
 public static class ApiEndpointRouteBuilderExtensions
 {
+    /// <summary>
+    /// Opts into mapping declared requirements to same-named ASP.NET policies across this host.
+    /// Register each policy before building the app. A missing policy rejects mapping.
+    /// Explicit route resolvers take precedence and may target dynamic policy providers.
+    /// </summary>
+    public static AuthorizationBuilder AddCohesiveAuthorization(this IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        services.TryAddSingleton<NamedPolicies>();
+        return services.AddAuthorizationBuilder();
+    }
+
+    sealed class NamedPolicies(IOptions<AuthorizationOptions> options)
+    {
+        public string Resolve(ApiOperation operation, ApiAuthorizationRequirement requirement)
+        {
+            if (options.Value.GetPolicy(requirement.Id) is null)
+                throw new InvalidOperationException(
+                    $"Register ASP.NET policy '{requirement.Id}' for API operation '{operation.Id}' " +
+                    "or supply an explicit authorization policy resolver.");
+            return requirement.Id;
+        }
+    }
+
     extension(IEndpointRouteBuilder endpoints)
     {
         /// <summary>
@@ -32,7 +60,7 @@ public static class ApiEndpointRouteBuilderExtensions
         /// <param name="handlerFactory">Factory that supplies one handler for each operation.</param>
         /// <param name="configure">Optional callback that configures each mapped endpoint.</param>
         /// <param name="authorizationPolicyResolver">
-        /// Optional interpreter from semantic requirements to ASP.NET policy names. It is required when any mapped
+        /// Optional interpreter from semantic requirements to ASP.NET policy names. Without AddCohesiveAuthorization it is required when any mapped
         /// operation declares an authorization requirement.
         /// </param>
         /// <returns>Mapped route builders in definition order.</returns>
@@ -62,7 +90,7 @@ public static class ApiEndpointRouteBuilderExtensions
                 }
 
                 authorizationPolicies[i] = ResolveAuthorizationPolicies(
-                    endpoint.Operation,
+                    endpoints, endpoint.Operation,
                     authorizationPolicyResolver);
             }
 
@@ -114,7 +142,7 @@ public static class ApiEndpointRouteBuilderExtensions
         /// </summary>
         /// <param name="endpoint">Endpoint whose HTTP projection is mapped.</param>
         /// <param name="handler">Minimal API handler.</param>
-        /// <param name="endpointNameSelector">Optional selector for the ASP.NET endpoint name.</param>
+        /// <param name="endpointNameSelector">Optional selector for the ASP.NET endpoint name; defaults to the canonical operation ID.</param>
         /// <param name="configure">Optional callback that configures the mapped endpoint.</param>
         /// <param name="authorizationPolicyResolver">
         /// Optional interpreter from semantic requirements to ASP.NET policy names. It is required when the
@@ -136,7 +164,7 @@ public static class ApiEndpointRouteBuilderExtensions
             ArgumentNullException.ThrowIfNull(endpoints);
             ArgumentNullException.ThrowIfNull(endpoint);
             ArgumentNullException.ThrowIfNull(handler);
-            var policies = ResolveAuthorizationPolicies(endpoint.Operation, authorizationPolicyResolver);
+            var policies = ResolveAuthorizationPolicies(endpoints, endpoint.Operation, authorizationPolicyResolver);
             return MapApiEndpointCore(
                 endpoints,
                 endpoint,
@@ -160,7 +188,7 @@ public static class ApiEndpointRouteBuilderExtensions
         var http = operation.Http ?? throw new InvalidOperationException(
             $"API endpoint '{endpoint.Id}' does not declare an HTTP projection and cannot be mapped to ASP.NET.");
         var builder = endpoints.MapMethods(http.Route, [http.Method], handler);
-        var endpointName = endpointNameSelector?.Invoke(operation) ?? operation.Name;
+        var endpointName = endpointNameSelector?.Invoke(operation) ?? operation.Id.ToString();
         ApplyMetadata(builder, operation, http, endpointName: endpointName);
         configure?.Invoke(builder, operation);
 
@@ -170,18 +198,24 @@ public static class ApiEndpointRouteBuilderExtensions
         return builder;
     }
 
+    internal static AspNetAuthorizationPolicyResolver? HostPolicyResolver(IEndpointRouteBuilder endpoints) =>
+        endpoints.ServiceProvider.GetService<NamedPolicies>() is { } named ? named.Resolve : null;
+
     static IReadOnlyList<string> ResolveAuthorizationPolicies(
+        IEndpointRouteBuilder endpoints,
         ApiOperation operation,
         AspNetAuthorizationPolicyResolver? resolver)
     {
         var requirements = operation.AuthorizationRequirements;
         if (requirements.Count == 0)
             return [];
+        resolver ??= HostPolicyResolver(endpoints);
         if (resolver is null)
         {
             throw new InvalidOperationException(
                 $"API operation '{operation.Id}' declares authorization requirements but no ASP.NET " +
-                "authorization policy resolver was supplied; endpoint mapping was rejected.");
+                "authorization policy resolver was supplied. Register same-named policies with " +
+                "AddCohesiveAuthorization() or supply authorizationPolicyResolver.");
         }
 
         var policies = new List<string>(requirements.Count);
@@ -218,8 +252,19 @@ public static class ApiEndpointRouteBuilderExtensions
         if (!string.IsNullOrWhiteSpace(operation.Description))
             builder.WithDescription(operation.Description);
 
-        if (http.Body is not null)
-            builder.Accepts(http.Body.BodyType, "application/json");
+        if (http.Body is { } body)
+        {
+            // Preserve the DTO for API Explorer. Content-type matching stays in the reader
+            // so routing cannot substitute a bodyless 415 before the handler runs.
+            if (operation.Results.Any(r => r.Kind == ApiResultKind.UnsupportedMediaType))
+                builder.Add(endpoint =>
+                {
+                    if (!endpoint.Metadata.OfType<Microsoft.AspNetCore.Http.Metadata.IAcceptsMetadata>().Any())
+                        endpoint.Metadata.Add(new Microsoft.AspNetCore.Http.Metadata.AcceptsMetadata([], body.BodyType));
+                });
+            else
+                builder.Accepts(body.BodyType, "application/json");
+        }
 
         if (http.Query is not null)
             builder.WithMetadata(http.Query);

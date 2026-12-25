@@ -26,6 +26,10 @@ public interface IServiceInvocationAuthorization
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<ScopeRef?> AdmitAsync(OperationContext context, ServiceOperation operation);
 
+    /// <summary>Check policy prerequisites on a bound resource before any row is loaded.</summary>
+    /// <remarks>Policies with no structural requirements need no preparation. This does not grant access.</remarks>
+    void ValidateResource(ServiceOperation operation, EntityDefinition entity) { }
+
     /// <summary>Authorizes the exact runtime-loaded resource; false rejects without evaluating or committing.</summary>
     /// <exception cref="OperationCanceledException">Invocation cancellation was observed.</exception>
     ValueTask<bool> AuthorizeResourceAsync(OperationContext context, ServiceOperation operation, EntitySnapshot snapshot);
@@ -63,6 +67,9 @@ public static class ServiceBindingDiagnosticCodes
     /// <summary>The native binding cannot realize the selected acquisition consistency.</summary>
     public const string QueryPlacementUnsupported = "services.binding.queryPlacementUnsupported";
 
+    /// <summary>A protected resource cannot supply the declared logical owner.</summary>
+    public const string OwnershipFieldInvalid = "services.binding.ownershipFieldInvalid";
+
     /// <summary>A point lookup repository has no fixed trusted partition.</summary>
     public const string LookupPartitionMissing = "services.binding.lookupPartitionMissing";
 
@@ -78,11 +85,22 @@ public static class ServiceBindingDiagnosticCodes
 }
 
 /// <summary>Structured declaration/binding diagnostics retained for human and agent inspection.</summary>
-public sealed class ServiceBindingValidationException : ArgumentException
+public sealed class ServiceBindingValidationException : ArgumentException, Prelude.IPreparationDiagnostic
 {
+    /// <summary>Primary diagnostic for preflight. Validation retains the complete set.</summary>
+    public string Code => Validation.Diagnostics.FirstOrDefault()?.Code ?? "services.invalidBinding";
+
     /// <summary>Retains the existing document-validation result without flattening diagnostic evidence.</summary>
     public ServiceBindingValidationException(DocumentValidationResult validation)
-        : base(string.Join("; ", validation.Diagnostics.Select(d => $"{d.Code}: {d.Message}"))) => Validation = validation;
+        : base(string.Join("; ", validation.Diagnostics.Select(Describe))) => Validation = validation;
+    static string Describe(DocumentValidationDiagnostic diagnostic)
+    {
+        var reference = diagnostic.Evidence?.SourceReferences.FirstOrDefault() ?? diagnostic.Location;
+        return string.IsNullOrWhiteSpace(reference)
+            ? $"{diagnostic.Code}: {diagnostic.Message}"
+            : $"{diagnostic.Code} at {reference}: {diagnostic.Message}";
+    }
+
     /// <summary>Canonical diagnostics identifying the invalid declaration or unsupported binding guarantee.</summary>
     public DocumentValidationResult Validation { get; }
     internal static ServiceBindingValidationException Error(string code, string message, string location) =>
@@ -110,11 +128,13 @@ public sealed class ServiceTransitionBinding : ServiceBinding
     /// <summary>Associates an operation with its prepared plan and invocation-scoped repository resolver.</summary>
     /// <exception cref="ArgumentNullException">A dependency is null.</exception>
     /// <exception cref="ArgumentException">The operation identity is empty.</exception>
+    /// <exception cref="InvalidOperationException">The plan omits or changes the entity machine binding.</exception>
     public ServiceTransitionBinding(string operationId, CompiledTransitionPlan plan, EntityDefinition entity,
         Func<OperationContext, IEntityRepository> repository) : base(operationId)
     {
         Plan = plan ?? throw new ArgumentNullException(nameof(plan));
         EntityBinding = new(entity, repository);
+        Cohesive.Transitions.Machines.EntityMachineBinding.RequireSame(entity, plan.Definition.MachineBinding);
         if (plan.Definition.Observation != ValueContract.FromShape(entity.Shape))
             throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ObservationMismatch,
                 "The plan observation contract must match the bound entity state contract.", "/binding/entity");
@@ -170,17 +190,25 @@ public sealed partial class ServiceRuntime
         internal ServiceBinding Binding => Resolution.Value;
     }
     readonly IServiceInvocationAuthorization authorization;
+
+    /// <summary>True when authorization denials must conceal results even after HTTP preflight.</summary>
+    public bool UsesCurrentMembership => authorization is IdentityServiceInvocationAuthorization { Directory: not null };
+    readonly IServiceInvocationAuthorization discoveryAuthorization;
     readonly ExecutionDefinitionReference definitionReference;
 
     string ServiceOperationIdentity(string operationId) =>
         ServiceApiProjection.OperationIdentity(definitionReference, operationId);
 
     /// <summary>Admits a canonical declaration and its exact physical bindings without resolving repositories.</summary>
+    /// <param name="service">Canonical service declaration.</param>
+    /// <param name="bindings">Exact operation bindings.</param>
+    /// <param name="authorization">Invocation authorization policy.</param>
+    /// <param name="discoveryAuthorization">Optional host-owned visibility policy; defaults to invocation policy.</param>
     /// <exception cref="ArgumentException">The declaration or binding set is invalid or requires unsupported guarantees.</exception>
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     public ServiceRuntime(ExecutionDefinitionDocument service, IEnumerable<ServiceBinding> bindings,
-        IServiceInvocationAuthorization authorization)
-        : this(service, BindingFactories(bindings), authorization, eager: true) { }
+        IServiceInvocationAuthorization authorization, IServiceInvocationAuthorization? discoveryAuthorization = null)
+        : this(service, BindingFactories(bindings), authorization, eager: true, discoveryAuthorization) { }
 
     /// <summary>Admits declaration and complete factory coverage without preparing unused operation bindings.</summary>
     /// <remarks>Each factory is invoked once, thread-safely, when its operation first needs a binding.
@@ -191,12 +219,14 @@ public sealed partial class ServiceRuntime
     /// <param name="service">Canonical service declaration.</param>
     /// <param name="bindings">Exactly one immutable binding factory per declared operation; copied on admission.</param>
     /// <param name="authorization">Invocation-scoped authority policy.</param>
+    /// <param name="discoveryAuthorization">Optional host-owned visibility policy; defaults to invocation policy.</param>
     /// <returns>A runtime with independently deferred exact operation bindings.</returns>
     /// <exception cref="ArgumentException">The declaration or factory coverage is invalid.</exception>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
     public static ServiceRuntime CreateDeferred(ExecutionDefinitionDocument service,
-        IReadOnlyDictionary<string, Func<ServiceBinding>> bindings, IServiceInvocationAuthorization authorization) =>
-        new(service, bindings, authorization, eager: false);
+        IReadOnlyDictionary<string, Func<ServiceBinding>> bindings, IServiceInvocationAuthorization authorization,
+        IServiceInvocationAuthorization? discoveryAuthorization = null) =>
+        new(service, bindings, authorization, eager: false, discoveryAuthorization);
 
     /// <summary>Prepares and validates every operation binding for explicit host preflight.</summary>
     /// <remarks>Does not authorize a caller or qualify backend availability. Reuses successful preparation;
@@ -218,11 +248,12 @@ public sealed partial class ServiceRuntime
     }
 
     ServiceRuntime(ExecutionDefinitionDocument service, IReadOnlyDictionary<string, Func<ServiceBinding>> bindings,
-        IServiceInvocationAuthorization authorization, bool eager)
+        IServiceInvocationAuthorization authorization, bool eager, IServiceInvocationAuthorization? discoveryAuthorization = null)
     {
         ArgumentNullException.ThrowIfNull(service);
         ArgumentNullException.ThrowIfNull(bindings);
         this.authorization = authorization ?? throw new ArgumentNullException(nameof(authorization));
+        this.discoveryAuthorization = discoveryAuthorization ?? authorization;
         var validation = ServiceDefinitionDocuments.ValidateAndProject(service, out var definition);
         if (!validation.IsValid)
             throw new ServiceBindingValidationException(validation);
@@ -250,6 +281,20 @@ public sealed partial class ServiceRuntime
                     throw ServiceBindingValidationException.Error("services.binding.inexact",
                         "A binding factory must return its declared operation.", "/bindings");
                 binding.Validate(operation);
+                switch (binding)
+                {
+                    case SubjectReadBinding read:
+                        authorization.ValidateResource(operation, read.Repository.EntityDefinition);
+                        break;
+                    case ServiceTransitionBinding transition:
+                        authorization.ValidateResource(operation, transition.Entity);
+                        if (!ReferenceEquals(authorization, this.discoveryAuthorization))
+                            this.discoveryAuthorization.ValidateResource(operation, transition.Entity);
+                        break;
+                    case ServiceProcessEntityResultBinding result:
+                        authorization.ValidateResource(operation, result.Entity.Entity);
+                        break;
+                }
                 return binding;
             });
             if (eager) _ = resolution.Value;
@@ -342,10 +387,7 @@ public sealed partial class ServiceRuntime
             if (snapshot is null)
                 return Reject(ApiResultKind.NotFound, "services.subject.missing", "/subject", "The subject was not found in the authorized scope.");
             evidence.Record("subjectLoaded");
-            if (snapshot.Entity.EntityId.Value != subject
-                || (readOptions.PartitionKey is not null && snapshot.PartitionKey != readOptions.PartitionKey)
-                || (snapshot.LoadedFields is not null && repository.EntityDefinition.Shape.Fields.Any(f => !snapshot.LoadedFields.Contains(f.Name.Value))))
-                throw new InvalidOperationException("The repository returned an inexact or partial subject snapshot.");
+            ValidateTransitionSnapshot(repository, snapshot, subject, readOptions.PartitionKey);
             if (!await authorization.AuthorizeResourceAsync(context, linked.Operation, snapshot).ConfigureAwait(false))
                 return Reject(ApiResultKind.Forbidden, "services.authorization.resourceDenied", "/authorization/resource", "The caller is not authorized for this resource.");
             evidence.Record("resourceAuthorized");
@@ -389,7 +431,7 @@ public sealed partial class ServiceRuntime
             context.ThrowIfCancellationRequested();
             try
             {
-                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken)).ConfigureAwait(false);
+                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken) { Decision = decision, CommandInput = input }).ConfigureAwait(false);
 
                 evidence.Record("commitCompleted");
                 return Complete(ApiResultKind.Success, committed, decision, []);

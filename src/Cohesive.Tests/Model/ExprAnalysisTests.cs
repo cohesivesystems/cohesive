@@ -14,6 +14,25 @@ public sealed class ExprAnalysisTests
     static readonly ScalarTypeRef Int64Type = new(ScalarTypeKind.Int64);
     static readonly ValueBindingId LoadBinding = new("load");
 
+    [Fact]
+    public void Binary_capabilities_reuse_the_stable_identifier_for_each_known_operator()
+    {
+        foreach (var op in Enum.GetValues<BinaryOperator>())
+        {
+            var id = ExprCapabilities.ForBinary(op);
+            Assert.Equal("expr.operator.binary." + op.ToString().ToLowerInvariant(), id.Value);
+            Assert.Same(id.Value, ExprCapabilities.ForBinary(op).Value);
+        }
+    }
+
+    [Theory]
+    [InlineData(int.MinValue, "expr.operator.binary.unknown.-2147483648")]
+    [InlineData(int.MaxValue, "expr.operator.binary.unknown.2147483647")]
+    public void Undefined_binary_capabilities_preserve_the_numeric_identifier(int value, string expected)
+    {
+        Assert.Equal(expected, ExprCapabilities.ForBinary((BinaryOperator)value).Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1671,6 +1690,20 @@ public sealed class ExprAnalysisTests
         Assert.False(Analyze(Expr.Join(Expr.Field("item.Qualifier"), Expr.Field("item.Qualifier"),
             Expr.Field(LoadBinding, "References")), scope, "unscoped-left-key").IsValid);
         Assert.False(Analyze(Expr.Call(ExprFunctionNames.Join, Expr.Const("PO")), scope, "arity").IsValid);
+    }
+
+    [Fact]
+    public void IntegerWideningRequiresPresentIntegersAndCarriesInt64()
+    {
+        var integer = new ScalarTypeRef(ScalarTypeKind.Int32);
+        var widen = Expr.Call(ExprFunctionNames.WidenInt64, Expr.CurrentItem());
+        var result = Analyze(widen, Scope(currentItem: new(integer)), "widen");
+        Assert.True(result.IsValid);
+        Assert.Equal(Int64Type, result.KnownResult?.Type);
+        Assert.False(Analyze(widen, Scope(currentItem: new(StringType)), "text").IsValid);
+        Assert.False(Analyze(widen, Scope(currentItem: new(integer, presence: FieldPresence.Optional)), "missing").IsValid);
+        Assert.False(Analyze(widen, Scope(currentItem: new(integer, nullability: FieldNullability.Nullable)), "nullable").IsValid);
+        Assert.False(Analyze(Expr.Call(ExprFunctionNames.WidenInt64), ExprScope.Empty, "arity").IsValid);
     }
 
     [Theory]

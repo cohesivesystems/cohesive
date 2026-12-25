@@ -1,3 +1,4 @@
+using Cohesive.Authoring;
 using System.Collections.Immutable;
 using System.Linq.Expressions;
 using Cohesive.Relations.IR;
@@ -49,7 +50,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// The target is not a property path, or a key binding belongs to another session, has a mismatched
     /// CLR type, or is not visible in the aggregate input.
     /// </exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">
+    /// <exception cref="ExpressionAuthoringException">
     /// The key cannot be lowered exactly or returns a raw CLR temporal carrier instead of an explicitly normalized
     /// canonical scalar grouping key.
     /// </exception>
@@ -67,6 +68,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
                 $"Grouping key type '{key.ReturnType}' does not match target field type '{typeof(TTarget)}'.",
                 nameof(key));
         }
+        return Group(owner.ResolveSelectorPath(target), key, bindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Group(FieldPath target, LambdaExpression key,
+        IReadOnlyList<RelationQueryExpressionValueBinding> bindings, string? assignmentSourceReference = null)
+    {
         var reference = assignmentSourceReference ?? $"{sourceReference}/groupings/{groupings.Count}";
         RelationQueryExpressionAuthoring.RequireCarrierIndependentKey(key, "grouping", reference + "/key");
         var handles = owner.RequireBindings(key, bindings);
@@ -75,7 +82,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
             .LowerValue(key, handles, reference + "/key")
             .RequireValue();
         groupings.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             lowered.Value,
             assignmentSource: RelationQueryExpressionAuthoring.Source(reference, "Expression-authored grouping."),
             keySource: lowered.Source));
@@ -98,7 +105,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// The target is not a property path, or the binding belongs to another session, has a mismatched CLR
     /// type, or is not visible in the aggregate input.
     /// </exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">
+    /// <exception cref="ExpressionAuthoringException">
     /// The key cannot be lowered exactly or returns a raw CLR temporal carrier instead of an explicitly normalized
     /// canonical scalar grouping key.
     /// </exception>
@@ -146,7 +153,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// The target is not a property path, or a filter binding belongs to another session, has a mismatched
     /// CLR type, or is not visible in the aggregate input.
     /// </exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">The filter cannot be lowered exactly.</exception>
+    /// <exception cref="ExpressionAuthoringException">The filter cannot be lowered exactly.</exception>
     public RelationQueryExpressionAggregateBuilder<TResult> Count<TTarget>(
         Expression<Func<TResult, TTarget>> target,
         LambdaExpression filter,
@@ -185,7 +192,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// The target is not an Int64 property, or <paramref name="binding"/> belongs to another session, has a
     /// mismatched CLR type, or is not visible in the aggregate input.
     /// </exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">The value cannot be lowered exactly.</exception>
+    /// <exception cref="ExpressionAuthoringException">The value cannot be lowered exactly.</exception>
     public RelationQueryExpressionAggregateBuilder<TResult> Count<TTarget, TBinding, TValue>(
         Expression<Func<TResult, TTarget>> target,
         Expression<Func<TBinding, TValue>> value,
@@ -235,7 +242,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// is not visible in the aggregate input; or value and target types do not satisfy the exact aggregate contract.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="operation"/> is unsupported.</exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">The value or filter cannot be lowered exactly.</exception>
+    /// <exception cref="ExpressionAuthoringException">The value or filter cannot be lowered exactly.</exception>
     public RelationQueryExpressionAggregateBuilder<TResult> Value<TTarget>(
         Expression<Func<TResult, TTarget>> target,
         AggregateOperator operation,
@@ -246,6 +253,15 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         string? assignmentSourceReference = null)
     {
         ArgumentNullException.ThrowIfNull(target);
+        return Value(owner.ResolveSelectorPath(target), typeof(TTarget), operation, value, valueBindings,
+            filter, filterBindings, assignmentSourceReference);
+    }
+
+    internal RelationQueryExpressionAggregateBuilder<TResult> Value(
+        FieldPath target, Type targetType, AggregateOperator operation, LambdaExpression value,
+        IReadOnlyList<RelationQueryExpressionValueBinding> valueBindings, LambdaExpression? filter = null,
+        IReadOnlyList<RelationQueryExpressionValueBinding>? filterBindings = null, string? assignmentSourceReference = null)
+    {
         if (!Enum.IsDefined(operation))
         {
             throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unsupported aggregate operation.");
@@ -257,7 +273,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         ArgumentNullException.ThrowIfNull(value);
-        ValidateValueAggregateTypes<TTarget>(operation, value.ReturnType, nameof(value));
+        ValidateValueAggregateTypes(operation, targetType, value.ReturnType, nameof(value));
         if ((filter is null) != (filterBindings is null))
         {
             throw new ArgumentException("A filter and its binding list must be supplied together.", nameof(filterBindings));
@@ -273,7 +289,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         RequireBindingsVisible(valueHandles, nameof(valueBindings));
         var lowerer = owner.ExpressionLowerer;
         var loweredValue = lowerer.LowerValue(value, valueHandles, reference + "/value").RequireValue();
-        RelationQueryExpressionLowering? loweredFilter = null;
+        ExpressionLowering? loweredFilter = null;
         if (filter is not null)
         {
             var handles = owner.RequireBindings(filter, filterBindings!);
@@ -282,7 +298,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
 
         aggregates.Add(new(
-            owner.ResolveSelectorPath(target),
+            target,
             operation,
             loweredValue.Value,
             loweredFilter?.Value,
@@ -302,12 +318,12 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
         }
     }
 
-    static void ValidateValueAggregateTypes<TTarget>(
+    static void ValidateValueAggregateTypes(
         AggregateOperator operation,
+        Type targetType,
         Type valueType,
         string parameterName)
     {
-        var targetType = typeof(TTarget);
         var valid = operation switch
         {
             AggregateOperator.Sum =>
@@ -395,7 +411,7 @@ public sealed class RelationQueryExpressionAggregateBuilder<TResult>
     /// types do not satisfy the exact aggregate contract.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="operation"/> is unsupported.</exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">The value or filter cannot be lowered exactly.</exception>
+    /// <exception cref="ExpressionAuthoringException">The value or filter cannot be lowered exactly.</exception>
     public RelationQueryExpressionAggregateBuilder<TResult> Value<TTarget, TBinding, TValue>(
         Expression<Func<TResult, TTarget>> target,
         AggregateOperator operation,
@@ -425,7 +441,7 @@ public sealed partial class RelationQueryExpressionAuthoring
     /// <returns>Typed aggregate-node and result-binding handles.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="configure"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">No aggregate assignment was declared.</exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">
+    /// <exception cref="ExpressionAuthoringException">
     /// A grouping, value, or filter expression cannot be lowered exactly.
     /// </exception>
     /// <exception cref="InvalidOperationException">
@@ -451,7 +467,7 @@ public sealed partial class RelationQueryExpressionAuthoring
     /// <paramref name="resultShape"/> or <paramref name="configure"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">No aggregate assignment was declared.</exception>
-    /// <exception cref="RelationQueryExpressionAuthoringException">
+    /// <exception cref="ExpressionAuthoringException">
     /// A grouping, value, or filter expression cannot be lowered exactly.
     /// </exception>
     /// <exception cref="InvalidOperationException">
@@ -459,7 +475,7 @@ public sealed partial class RelationQueryExpressionAuthoring
     /// </exception>
     public RelationQueryExpressionBoundNode<AggregateQueryNode, TResult> Aggregate<TInput, TResult>(
         RelationQueryNodeHandle<TInput> input,
-        RelationQueryClrShape<TResult> resultShape,
+        ClrAuthoringShape<TResult> resultShape,
         Action<RelationQueryExpressionAggregateBuilder<TResult>> configure,
         string? sourceReference = null)
         where TInput : LogicalQueryNode
@@ -495,6 +511,6 @@ public sealed partial class RelationQueryExpressionAuthoring
                 resultShape.Id,
                 resultShape.ResolveMemberPath,
                 resultShape.ResolveType,
-                resultShape.IdentityOrigin == RelationQueryClrIdentityOrigin.Imported));
+                resultShape.IdentityOrigin == ClrIdentityOrigin.Imported));
     }
 }

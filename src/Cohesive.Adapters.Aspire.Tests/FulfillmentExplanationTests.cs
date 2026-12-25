@@ -41,7 +41,7 @@ public sealed class FulfillmentExplanationTests
         var report = model.Explain(model.Configure(builder));
         var start = report.Endpoints.Single(endpoint => endpoint.Http?.Route == "/fulfillment");
         var poll = report.Endpoints.Single(endpoint => endpoint.ResultOf == start.Id);
-        var service = Assert.Single(report.Services);
+        var service = Assert.Single(report.Services, candidate => candidate.Reference == start.Service!.Definition);
         Assert.Equal(service.Reference, start.Service!.Definition);
         Assert.Equal(service.Reference, poll.Service!.Definition);
         var operation = Assert.IsType<ServiceProcessOperation>(start.Service.Operation);
@@ -57,7 +57,7 @@ public sealed class FulfillmentExplanationTests
         var details = report.Storage.Queries.Single(query => query.Query == report.Endpoints.Single(endpoint => endpoint.Http?.Route == "/orders/{id}/details").Execution);
         Assert.Equal(selected ? RelationQueryConsistency.Eventual : RelationQueryConsistency.SingleSnapshot, details.Read!.Consistency);
         var json = JsonNode.Parse(report.ToJson())!;
-        Assert.True(JsonNode.DeepEquals(json["services"]![0], JsonNode.Parse(ExecutionDefinitionJsonSerializer.Serialize(service))));
+        Assert.Contains(json["services"]!.AsArray(), item => JsonNode.DeepEquals(item, JsonNode.Parse(ExecutionDefinitionJsonSerializer.Serialize(service))));
         Assert.Equal(ApplicationExplanationScope.OfflineAdmission, report.Scope);
     }
 
@@ -123,7 +123,8 @@ public sealed class FulfillmentExplanationTests
             Assert.Equal("orders", Assert.IsType<ServiceQueryReadBinding>(query.Read).Resource);
             Assert.Equal(RelationQueryConsistency.SingleSnapshot, query.Read.Consistency);
         });
-        Assert.Equal("PostgreSQL", Assert.IsType<ServiceQueryReadBinding>(selected.Storage.Queries.Single(query => query.Query != detailId).Read).Backend);
+        Assert.All(selected.Storage.Queries.Where(query => query.Query != detailId),
+            query => Assert.Equal("PostgreSQL", Assert.IsType<ServiceQueryReadBinding>(query.Read).Backend));
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(live.ToJson())!["endpoints"], JsonNode.Parse(selected.ToJson())!["endpoints"]));
         var encoded = JsonNode.Parse(selected.ToJson())!["storage"]!["queries"]!.AsArray();
         Assert.Contains(encoded, entry => entry!["read"]!["backend"]!.GetValue<string>() == "Elasticsearch"
@@ -184,10 +185,13 @@ public sealed class FulfillmentExplanationTests
         var report = Native(EntityStateAuthority.State);
         Assert.Equal(report.ToJson(), Native(EntityStateAuthority.State).ToJson());
         var queries = report.Storage.Queries;
-        Assert.Equal(2, queries.Length);
+        Assert.Equal(3, queries.Length);
         foreach (var query in queries)
         {
-            Assert.Contains(report.Endpoints, endpoint => endpoint.Execution == query.Query);
+            if (query.Query.DefinitionId.Value == "fulfillment/reservations-by-order")
+                Assert.Contains(report.Endpoints, endpoint => endpoint.Execution?.DefinitionId.Value == "fulfillment/cancel");
+            else
+                Assert.Contains(report.Endpoints, endpoint => endpoint.Execution == query.Query);
             Assert.NotEmpty(query.Sources);
             Assert.NotNull(query.Plan);
         }

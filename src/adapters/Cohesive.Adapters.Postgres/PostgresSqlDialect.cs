@@ -12,6 +12,10 @@ public sealed class PostgresSqlDialect : SqlDialect
     public const int StandardMaxUtf8ByteLength = 63;
     /// <summary>Zero-operand intrinsic for PostgreSQL's wall-clock instant at expression evaluation.</summary>
     public const string ClockTimestampIntrinsic = "postgres.clock-timestamp/v1";
+    internal const string InitialObservationVersion = "postgres.initial-observation-version/v1";
+    internal const string Int32Cast = "postgres.int32/v1";
+    internal const string Int64Cast = "postgres.int64/v1";
+    internal const string NumericCast = "postgres.numeric/v1";
     private PostgresSqlDialect() { }
     /// <summary>Creates an identifier validated against PostgreSQL's exact name domain.</summary>
     /// <param name="value">Unquoted physical identifier.</param>
@@ -63,6 +67,27 @@ public sealed class PostgresSqlDialect : SqlDialect
         ImmutableArray<SqlExpression> arguments,
         SqlExpressionWriter writer)
     {
+        if (intrinsic == InitialObservationVersion)
+        {
+            if (arguments.IsDefault || !arguments.IsEmpty)
+                throw new ArgumentException("The initial observation version accepts no operands.", nameof(arguments));
+            writer.WriteSyntax("0::bigint");
+            return;
+        }
+        if (intrinsic is Int32Cast or Int64Cast or NumericCast)
+        {
+            if (arguments.IsDefault || arguments.Length != 1)
+                throw new ArgumentException("A PostgreSQL numeric cast requires one operand.", nameof(arguments));
+            writer.WriteSyntax("CAST(");
+            writer.WriteExpression(arguments[0]);
+            writer.WriteSyntax(intrinsic switch
+            {
+                Int32Cast => " AS integer)",
+                Int64Cast => " AS bigint)",
+                _ => " AS numeric)"
+            });
+            return;
+        }
         if (intrinsic != ClockTimestampIntrinsic)
         {
             base.WriteIntrinsic(intrinsic, arguments, writer);

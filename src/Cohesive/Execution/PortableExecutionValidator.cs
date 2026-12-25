@@ -62,6 +62,8 @@ public static class PortableExecutionDiagnosticCodes
 /// types may be reused by exact declaration identity. Successful structural evidence may be reused for immutable
 /// observation storage; contract modifiers, type compatibility, names, and shapes remain checked for each invocation
 /// and supplied graph. Newly decoded storage requires fresh structural validation.
+/// Synchronous validation exclusively leases its working context. At most one cleared idle context is
+/// retained per thread; graph, diagnostic and traversal references are released after each call.
 /// </remarks>
 public static class PortableExecutionValidator
 {
@@ -83,9 +85,20 @@ public static class PortableExecutionValidator
         out bool requiresJsonRoundTrip)
     {
         ArgumentNullException.ThrowIfNull(value);
-        var context = new ValidationContext(graph, jsonDepthLimit);
-        context.ValidatePortableValue(value, location: context.Root);
+        using var context = ValidationContext.Rent(graph, jsonDepthLimit);
+        context.ValidatePortableValue(value, context.Root);
         requiresJsonRoundTrip = context.RequiresJsonRoundTrip;
+        return context.ToResult();
+    }
+
+    // A synchronous expression check need not retain a PortableValue. Enforce the same
+    // concrete root invariant before entering the ordinary contract and observation walk.
+    internal static DocumentValidationResult ValidateConcrete(ValueContract contract, ObservationValue value, ShapeGraph? graph)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        PortableValue.RequireConcreteRoot(value);
+        using var context = ValidationContext.Rent(graph);
+        context.ValidatePortableValue(contract, PortableValueState.Concrete, value, context.Root);
         return context.ToResult();
     }
 
@@ -97,7 +110,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(ValueContract contract, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(contract);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateContract(contract, location: context.Root);
         return context.ToResult();
     }
@@ -110,7 +123,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(TypeRef type, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(type);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateType(type, location: context.Root);
         return context.ToResult();
     }
@@ -123,7 +136,7 @@ public static class PortableExecutionValidator
     public static DocumentValidationResult Validate(Expr expression, ShapeGraph? graph = null)
     {
         ArgumentNullException.ThrowIfNull(expression);
-        var context = new ValidationContext(graph);
+        using var context = ValidationContext.Rent(graph);
         context.ValidateExpression(expression, location: context.Root);
         return context.ToResult();
     }
@@ -151,13 +164,70 @@ public static class PortableExecutionValidator
         Unresolved
     }
 
-    sealed class ValidationContext(ShapeGraph? graph, int jsonDepthLimit = 0)
+    internal sealed class ValidationContext : IDisposable
     {
+        // Only cleared, idle owners are cached. Removing the owner before use makes nested validation
+        // rent independently; no graph, diagnostic or semantic result is thread-local.
+        [ThreadStatic] static ValidationContext? idle;
+        ShapeGraph? graph;
+        int jsonDepthLimit;
+#if DEBUG
+        long generation;
+        bool leased;
+#endif
+
+        public static ValidationContext Rent(ShapeGraph? graph, int jsonDepthLimit = 0)
+        {
+            var context = idle ?? new ValidationContext();
+            idle = null;
+#if DEBUG
+            context.generation = unchecked(context.generation + 1);
+            context.leased = true;
+#endif
+            context.graph = graph;
+            context.jsonDepthLimit = jsonDepthLimit;
+            return context;
+        }
+
         public bool RequiresJsonRoundTrip { get; private set; }
         const int MaximumValueCompatibilityDepth = 64;
-        // Most validations succeed over small contracts. The location cursor is pre-sized for typical depth;
-        // diagnostics and recursive-type state are allocated only when first needed.
-        public Location Root { get; } = new(new(capacity: 8), 0);
+        // Locations are synchronous traversal cursors and never escape this owner. Rent on first use;
+        // every validation entry point disposes the owner, including exceptions and invalid input.
+        Segment[]? segments;
+        public Location Root => new(this, 0);
+
+        public void Dispose()
+        {
+#if DEBUG
+            leased = false;
+#endif
+            if (segments is { } owned)
+            {
+                segments = null;
+                ArrayPool<Segment>.Shared.Return(owned, clearArray: true);
+            }
+            graph = null;
+            jsonDepthLimit = 0;
+            RequiresJsonRoundTrip = false;
+            diagnostics = null;
+            activeTypeDefinitions = null;
+            namedTypeReferences = 0;
+            // A nested validation may have returned another owner first. Keep at most one per thread.
+            idle ??= this;
+        }
+
+        void SetSegment(int depth, Segment value)
+        {
+            if (segments is null) segments = ArrayPool<Segment>.Shared.Rent(8);
+            if (depth == segments.Length)
+            {
+                var expanded = ArrayPool<Segment>.Shared.Rent(checked(depth * 2));
+                segments.CopyTo(expanded, 0);
+                ArrayPool<Segment>.Shared.Return(segments, clearArray: true);
+                segments = expanded;
+            }
+            segments[depth] = value;
+        }
 
         List<DocumentValidationDiagnostic>? diagnostics;
         HashSet<TypeId>? activeTypeDefinitions;
@@ -168,32 +238,41 @@ public static class PortableExecutionValidator
         public DocumentValidationResult ToResult() =>
             diagnostics is null ? DocumentValidationResult.Valid : DocumentValidationResult.FromDiagnostics(diagnostics);
 
-        public void ValidatePortableValue(PortableValue value, Location location)
+        public void ValidatePortableValue(PortableValue value, Location location) =>
+            ValidatePortableValue(value.Contract, value.State, value.Value, location);
+
+        public void ValidatePortableValue(ValueContract contract, PortableValueState state,
+            ObservationValue? payload, Location location)
         {
-            ValidateContract(value.Contract, Child(location, "contract"));
-            if (!Enum.IsDefined(value.State))
+            ValidateContract(contract, Child(location, "contract"));
+            if (!Enum.IsDefined(state))
             {
                 Error(
                     PortableExecutionDiagnosticCodes.InvalidNode,
-                    $"Portable value state '{(int)value.State}' is not recognized.",
+                    $"Portable value state '{(int)state}' is not recognized.",
                     Child(location, "state"));
                 return;
             }
 
-            switch (value.State)
+            if (contract.Constraints is { } constraints
+                && state is PortableValueState.Concrete or PortableValueState.Null or PortableValueState.Missing or PortableValueState.Absent
+                && !ConstraintSemantics.IsSatisfied(payload ?? (state == PortableValueState.Null ? ObservationValue.Null : default), constraints, objectType: contract.Type as ObjectTypeRef))
+                Error("constraint.violation", "The value violates its portable constraints.", Child(location, "value"));
+
+            switch (state)
             {
                 case PortableValueState.Missing:
                 case PortableValueState.Absent:
-                    if (value.Contract.Presence == FieldPresence.Required)
+                    if (contract.Presence == FieldPresence.Required)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.PresenceMismatch,
-                            $"State '{value.State}' does not satisfy a required-presence contract.",
+                            $"State '{state}' does not satisfy a required-presence contract.",
                             Child(location, "state"));
                     }
                     break;
                 case PortableValueState.Null:
-                    if (value.Contract.Nullability == FieldNullability.NonNullable)
+                    if (contract.Nullability == FieldNullability.NonNullable)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.NullabilityMismatch,
@@ -205,7 +284,7 @@ public static class PortableExecutionValidator
                 case PortableValueState.Failed:
                     break;
                 case PortableValueState.Concrete:
-                    if (value.Value is not { } observation)
+                    if (payload is not { } observation)
                     {
                         Error(
                             PortableExecutionDiagnosticCodes.InvalidNode,
@@ -215,7 +294,7 @@ public static class PortableExecutionValidator
                     }
 
                     ValidateObservation(observation, Child(location, "value"));
-                    ValidateConcreteContract(value.Contract, observation, location);
+                    ValidateConcreteContract(contract, observation, location);
                     break;
             }
         }
@@ -243,6 +322,8 @@ public static class PortableExecutionValidator
                     $"Value nullability '{(int)contract.Nullability}' is not recognized.",
                     Child(location, "nullability"));
             }
+
+            if (contract.Constraints is { } constraints) ValidateConstraints(constraints, Child(location, "constraints"));
 
             if (contract.Type is { } type)
                 ValidateType(type, Child(location, "type"));
@@ -1249,12 +1330,15 @@ public static class PortableExecutionValidator
             if (value.Kind != ObservationValueKind.Object || value.Fields is null)
                 return Compatibility.Incompatible;
 
+            if (!ConstraintSemantics.IsSatisfied(value, structural.Constraints, structural: structural)) return Compatibility.Incompatible;
             var result = Compatibility.Compatible;
             foreach (var field in structural.Fields)
             {
                 if (field is null || field.Type is null)
                     return Compatibility.Unresolved;
-                if (!value.Fields.TryGetValue(field.Name.Value, out var fieldValue))
+                var present = ConstraintSemantics.TryGetField(value.Fields, field.Name.Value, out var fieldValue);
+                if (!ConstraintSemantics.IsSatisfied(fieldValue, field.Constraints, objectType: field.Type as ObjectTypeRef)) return Compatibility.Incompatible;
+                if (!present)
                 {
                     if (field.Presence == FieldPresence.Required)
                         return Compatibility.Incompatible;
@@ -1311,12 +1395,15 @@ public static class PortableExecutionValidator
             if (value.Kind != ObservationValueKind.Object || value.Fields is null)
                 return Compatibility.Incompatible;
 
+            if (!ConstraintSemantics.IsSatisfied(value, shape.Constraints, shape: shape)) return Compatibility.Incompatible;
             var result = Compatibility.Compatible;
             foreach (var field in shape.Fields)
             {
                 if (field is null || field.Type is null)
                     return Compatibility.Unresolved;
-                if (!value.Fields.TryGetValue(field.Name.Value, out var fieldValue))
+                var present = value.Fields.TryGetValue(field.Name.Value, out var fieldValue);
+                if (!ConstraintSemantics.IsSatisfied(fieldValue, field.Constraints, objectType: field.Type as ObjectTypeRef)) return Compatibility.Incompatible;
+                if (!present)
                 {
                     if (field.Presence == FieldPresence.Required)
                         return Compatibility.Incompatible;
@@ -1379,17 +1466,22 @@ public static class PortableExecutionValidator
 
         // Locations are traversal-scoped cursors, never retained. A child overwrites only its depth;
         // ancestors remain intact. Error eagerly snapshots a pointer before traversal continues.
-        public readonly struct Location(List<Segment> segments, int depth)
+        public readonly struct Location(ValidationContext owner, int depth)
         {
 #if DEBUG
-            readonly Segment[] expectedPrefix = segments.Take(depth).ToArray();
+            readonly long generation = owner.generation;
+            internal bool IsCurrentLease => owner.leased && generation == owner.generation;
+            readonly Segment[] expectedPrefix = depth == 0 ? [] : owner.segments!.AsSpan(0, depth).ToArray();
 #endif
             [Conditional("DEBUG")]
             void AssertCurrent()
             {
 #if DEBUG
+                Debug.Assert(IsCurrentLease,
+                    "A validation location was used after its owner's lease ended or the owner was rented again.");
+                if (!IsCurrentLease) return; // Do not inspect a returned or another lease's segment buffer.
                 for (var index = 0; index < depth; index++)
-                    Debug.Assert(segments[index] == expectedPrefix[index],
+                    Debug.Assert(owner.segments![index] == expectedPrefix[index],
                         "A validation location was reused after a sibling overwrote its cursor. Build and consume child locations in traversal order.");
 #endif
             }
@@ -1397,11 +1489,8 @@ public static class PortableExecutionValidator
             public Location Append(Segment segment)
             {
                 AssertCurrent();
-                if (segments.Count == depth)
-                    segments.Add(segment);
-                else
-                    segments[depth] = segment;
-                return new(segments, depth + 1);
+                owner.SetSegment(depth, segment);
+                return new(owner, depth + 1);
             }
 
             public override string ToString()
@@ -1413,7 +1502,7 @@ public static class PortableExecutionValidator
                 for (var index = 0; index < depth; index++)
                 {
                     builder.Append('/');
-                    var segment = segments[index];
+                    var segment = owner.segments![index];
                     if (segment.Name is null)
                         builder.Append(segment.Index.ToString(CultureInfo.InvariantCulture));
                     else

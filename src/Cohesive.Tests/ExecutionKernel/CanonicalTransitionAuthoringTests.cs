@@ -25,7 +25,127 @@ public sealed class CanonicalTransitionAuthoringTests
     [
         new(nameof(ReviewEntity.Status), StringContract.Type!),
         new(nameof(ReviewEntity.Eligible), BooleanContract.Type!)
-    ]));
+    ]), constraints: [new RequiredConstraint(FieldPath.FromField(nameof(ReviewEntity.Status))),
+        new RequiredConstraint(FieldPath.FromField(nameof(ReviewEntity.Eligible)))]);
+
+    sealed record Order(string Id, long Remaining);
+    sealed record Ship(long Quantity);
+    sealed record Shipped(long Quantity, string Unit);
+
+    [Fact]
+    public void Command_conventions_lower_to_the_explicit_transition_and_event()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var prefix = orders.Definition.Shape.Id.Value;
+        var contract = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new($"{prefix}/events/shipped"), new("1"));
+        var compact = orders.Command<Ship, long>(t => t.Emit((_, c) => new Shipped(c.Quantity, "each")).Return(1L));
+        var explicitForm = orders.Transition<Ship, long>(new($"{prefix}/ship"), new("1"),
+            t => t.Emit(contract, (_, c) => new Shipped(c.Quantity, "each")).Return(1L));
+        Assert.True(compact.Transition.IsValid, Format(compact.Transition.Validation));
+        Assert.Equal(explicitForm.Reference, compact.Transition.Reference);
+        Assert.Equal(contract.Document.Reference, Assert.Single(compact.Events).Reference);
+        Assert.Empty(orders.Command<Ship, long>(t => t.Return(0L)).Events);
+    }
+
+    [Fact]
+    public void UnnamedBranchesAndLocals_ShareOneDeterministicSequence()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        Transition<Order, Ship, long> Build() => orders.Transition<Ship, long>(
+            new("orders/check"), new("1"), t =>
+            {
+                t.Invariant(o => o.Remaining >= 0);
+                var quantity = t.Let((_, c) => c.Quantity);
+                t.Choose(choice => choice
+                    .Case((o, c) => c.Quantity > o.Remaining,
+                        b => b.Return(TransitionOutcomeDisposition.NoChange, 0L))
+                    .Fallback(b => b.Match(quantity, match => match
+                        .Case(0L, zero => zero.Return((o, _) => o.Remaining))
+                        .Fallback(other => other.Set(o => o.Remaining, quantity).Return(quantity)))));
+            });
+        var first = Build();
+        Assert.True(first.IsValid, Format(first.Validation));
+        Assert.Equal(first.Document.Reference, Build().Document.Reference);
+        var plan = first.Compile().Plan!;
+        var observation = PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(new Order("a", 3)));
+        TransitionDecision Decide(long amount) => TransitionReferenceInterpreter.DecideFullState(plan, new("check"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Ship(amount))), observation);
+        Assert.Equal(0L, Decide(4).Outcome!.Value!.Value.GetInt64());
+        Assert.Equal(3L, Decide(0).Outcome!.Value!.Value.GetInt64());
+        Assert.Equal(2L, Decide(2).Outcome!.Value!.Value.GetInt64());
+    }
+
+    [Fact]
+    public void ExplicitAndImplicitNodes_CanBeMixedWithoutRenumberingExplicitSteps()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Invariant(o => o.Remaining >= 0)
+            .Set(new("debit"), o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Return("ok"));
+        Assert.True(ship.IsValid, Format(ship.Validation));
+        Assert.Equal("debit", ship.Definition.Body.Steps[0].Id.Value);
+        Assert.Equal("orders/ship/body/auto/return/2", ship.Definition.Body.Steps[1].Id.Value);
+    }
+
+    [Fact]
+    public void ComputedUpdateAndTypedShipment_CompileLikeExplicitNodes()
+    {
+        var orders = new DomainModelBuilder().Version("1").Entity<Order>("orders");
+        var shipped = InteractionContractAuthoring.CreateDomainEvent<Shipped>(new("orders/shipped"), new("1"));
+        var ship = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Requires((o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+            .Set(o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Emit(shipped, (_, c) => new Shipped(c.Quantity, "each"))
+            .Return("ok"));
+        var expanded = orders.Transition<Ship, string>(new("orders/ship"), new("1"), t => t
+            .Requires(new("orders/ship/body/auto/requires/1"), (o, c) => c.Quantity > 0 && c.Quantity <= o.Remaining, (_, _) => "denied")
+            .Set(new("orders/ship/body/auto/set/2"), o => o.Remaining, (o, c) => o.Remaining - c.Quantity)
+            .Emit(new("orders/ship/body/auto/emit/3"), shipped.Document.Reference, (_, c) => new Shipped(c.Quantity, "each"))
+            .Return(new("orders/ship/body/auto/return/4"), TransitionOutcomeDisposition.Applied, "ok"));
+        Assert.True(ship.IsValid, Format(ship.Validation));
+        Assert.Equal(expanded.Document.Reference, ship.Document.Reference);
+
+        var plan = ship.Compile().Plan!;
+        TransitionDecision Decide(long quantity) => TransitionReferenceInterpreter.DecideFullState(
+            plan, new("shipping/attempt"),
+            PortableValue.Concrete(plan.Definition.Input, ObservationValue.FromObject(new Ship(quantity))),
+            PortableValue.Concrete(plan.Definition.Observation, ObservationValue.FromObject(new Order("a", 3))));
+        var accepted = Decide(2);
+        Assert.Equal(TransitionDecisionKind.Applied, accepted.Kind);
+        var emitted = Assert.Single(accepted.Emissions);
+        Assert.Equal(shipped.Document.Reference, emitted.Contract);
+        Assert.Equal(ObservationValue.FromObject(new Shipped(2, "each")), emitted.Payload.Value);
+        var denied = Decide(4);
+        Assert.Equal(TransitionDecisionKind.AdmissionRejected, denied.Kind);
+        Assert.Empty(denied.Emissions);
+    }
+
+    [Fact]
+    public void TypedEventDefaults_PreserveExplicitContractAndEmissionIr()
+    {
+        var recorded = InteractionContractAuthoring.CreateDomainEvent<ReviewInput>(new("review/recorded"), new("2"));
+        var explicitEvent = InteractionContractAuthoring.CreateDomainEvent<ReviewInput>(
+            new("review/recorded"), new("2"), new("2"),
+            new(new("cohesive.interactions.csharp/v1"), new("review/recorded"), DocumentOrigin.Generated));
+        Assert.True(recorded.IsValid, Format(recorded.Validation));
+        Assert.Equal(explicitEvent.Document.Reference, recorded.Document.Reference);
+        Assert.Equal(ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(explicitEvent.Document),
+            ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(recorded.Document));
+
+        var shape = ReviewEntity.Instance.Definition.Shape;
+        var compact = TransitionAuthoring.Create<ReviewEntity, ReviewInput, string>(shape,
+            new("review/record"), new("1"), t => t.Emit(recorded, (_, input) => input).Return("ok"));
+        var expanded = TransitionAuthoring.Create<ReviewEntity, ReviewInput, string>(shape,
+            new("review/record"), new("1"), t => t
+                .Emit(new("review/record/body/auto/emit/1"), explicitEvent.Document.Reference, (_, input) => input)
+                .Return(new("review/record/body/auto/return/2"), TransitionOutcomeDisposition.Applied, "ok"));
+        Assert.True(compact.IsValid, Format(compact.Validation));
+        Assert.NotNull(compact.Compile().Plan);
+        Assert.Equal(expanded.Document.Reference, compact.Document.Reference);
+        Assert.Equal(ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(expanded.Document),
+            ExecutionDefinitionFingerprinter.GetNormalizedSemanticBytes(compact.Document));
+    }
 
     [Fact]
     public void TypedCSharpAuthoring_LowersToEquivalentDirectCanonicalIrDeterministically()

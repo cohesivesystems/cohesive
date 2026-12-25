@@ -11,6 +11,18 @@ namespace Cohesive.Processes.Execution;
 /// <summary>Stable diagnostics emitted by canonical Process reference interpretation.</summary>
 public static class ProcessExecutionDiagnosticCodes
 {
+    /// <summary>An atomic command aborted on an unhandled transition refusal.</summary>
+    public const string AtomicTransitionRejected = "processes.atomic.transitionRejected";
+
+    /// <summary>A required reaction could not be admitted in the originating transaction.</summary>
+    public const string AtomicAdmissionRejected = "processes.atomic.admissionRejected";
+
+    /// <summary>No subject exists in the admitted partition.</summary>
+    public const string AtomicSubjectMissing = "processes.atomic.subjectMissing";
+
+    /// <summary>An atomic read requiring one row observed zero or multiple rows.</summary>
+    public const string AtomicCardinalityMismatch = "processes.atomic.cardinalityMismatch";
+
     /// <summary>Plan, continuation, or activation evidence is incompatible.</summary>
     public const string ActivationInvalid = "processes.execution.activation.invalid";
 
@@ -303,6 +315,20 @@ public static partial class ProcessReferenceInterpreter
         ProcessActivation activation,
         IProcessReferenceHost host)
     {
+        RequireOrdinaryActivation(plan);
+        return Reduce(plan, state, activation, host);
+    }
+
+    static void RequireOrdinaryActivation(CompiledProcessPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
+            throw new ArgumentException("processes.execution.atomicBindingRequired: An atomic Process requires a transaction-bound executor.", nameof(plan));
+    }
+
+    static ProcessActivationDecision Reduce(CompiledProcessPlan plan, ProcessContinuationState state,
+        ProcessActivation activation, IProcessReferenceHost host)
+    {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(activation);
@@ -311,7 +337,11 @@ public static partial class ProcessReferenceInterpreter
             throw new ArgumentException("processes.read.policy.unsupported: Host must enforce read policy or supply materialized evidence.", nameof(host));
         if (plan.RequiresDurableReadProgress && !host.SupportsDurableReadProgress)
             throw new ArgumentException("processes.read.progress.unsupported: Host cannot retain read progress across restarts.", nameof(host));
-        return new Engine(plan, state, activation, host).Run();
+        var decision = new SynchronousEngine(plan, state, activation, host).RunAsync();
+        // The synchronous port can only produce completed operations. Never block on a physical host.
+        if (!decision.IsCompleted)
+            throw new InvalidOperationException("A synchronous Process host suspended execution.");
+        return decision.GetAwaiter().GetResult();
     }
 
     static DocumentValidationDiagnostic ActivationDiagnostic(
@@ -326,15 +356,47 @@ public static partial class ProcessReferenceInterpreter
             stage: "processReferenceInterpretation",
             sourceReferences: [plan.Document.Metadata.Provenance.Source.Reference]));
 
-    sealed class Engine
+    sealed class SynchronousEngine(CompiledProcessPlan plan, ProcessContinuationState state,
+        ProcessActivation activation, IProcessReferenceHost host) : Engine(plan, state, activation)
     {
+        protected override ValueTask Invoke(ProcessTransitionInvocation request, Operation operation)
+        {
+            CompleteOperation(operation, host.InvokeTransition(request));
+            return default;
+        }
+
+        protected override ValueTask EvaluateRead(ProcessRelationEvaluation request, Operation operation)
+        {
+            CompleteOperation(operation, host.EvaluateRelation(request));
+            return default;
+        }
+
+        protected override ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete)
+        {
+            complete(host.ResolveSignalTarget(request));
+            return default;
+        }
+    }
+
+    abstract class Engine
+    {
+        // Capture the source token and the exact continuation across a host await.
+        // A result is always applied to that occurrence, even when the token moves.
+        protected readonly record struct Operation(ProcessTokenState Token, ProcessContinuation Continuation,
+            ValueContract Result, ProcessOutputBinding? Receipt = null);
+
+        protected abstract ValueTask Invoke(ProcessTransitionInvocation request, Operation operation);
+        protected abstract ValueTask EvaluateRead(ProcessRelationEvaluation request, Operation operation);
+        protected abstract ValueTask Resolve(ProcessSignalTargetResolution request, Action<ProcessSignalTargetResult> complete);
+
         static readonly ValueContract UntypedValueContract = new(new JsonTypeRef(JsonTypeKind.Any));
 
         readonly CompiledProcessPlan plan;
         readonly ProcessContinuationState original;
         readonly ProcessActivation activation;
-        readonly IProcessReferenceHost host;
-        readonly PortableExpressionReferenceEvaluator evaluator = new(
+        ProcessExpressionReferenceEvaluation? expressions;
+        PortableValue? lastStringSubject;
+        static readonly PortableExpressionReferenceEvaluator evaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process reference interpreter");
         readonly List<ProcessTokenState> tokens;
@@ -349,26 +411,29 @@ public static partial class ProcessReferenceInterpreter
         readonly List<InteractionEnvelope> emissions = [];
         readonly List<ProcessInputReceipt> activationAdmissions = [];
         readonly List<DocumentValidationDiagnostic> diagnostics = [];
-        readonly List<ProcessTraceEvent> trace = [];
-        readonly Dictionary<string, int> partitionStarts = new(StringComparer.Ordinal);
-        readonly Dictionary<string, int> forkStarts = new(StringComparer.Ordinal);
-        readonly Dictionary<ExecutionNodeId, int> nodeIndexes;
+        readonly List<ProcessTraceEvent>? trace;
+        readonly EphemeralProcessTrace? deferredTrace;
+        Dictionary<string, int>? partitionStarts;
+        Dictionary<string, int>? forkStarts;
         readonly CancellationFinalizerProcessNode? cancellationFinalizer;
         ExecutionTerminalOutcome terminal;
         ProcessCancellationFinalizationState? cancellationFinalization;
         ExecutionNodeId? safePointNode;
         bool stopAtDurableCut;
 
-        public Engine(
+        protected Engine(
             CompiledProcessPlan plan,
             ProcessContinuationState state,
             ProcessActivation activation,
-            IProcessReferenceHost host)
+            bool deferTrace = false)
         {
+            if (deferTrace)
+                deferredTrace = new(state.Continuation, plan);
+            else
+                trace = [];
             this.plan = plan;
             original = state;
             this.activation = activation;
-            this.host = host;
             tokens = [.. state.Tokens];
             forks = [.. state.Forks];
             children = [.. state.Children];
@@ -383,12 +448,9 @@ public static partial class ProcessReferenceInterpreter
             cancellationFinalizer = plan.Definition.Nodes
                 .OfType<CancellationFinalizerProcessNode>()
                 .SingleOrDefault();
-            nodeIndexes = plan.Definition.Nodes
-                .Select(static (node, index) => (node.Id, index))
-                .ToDictionary(static pair => pair.Id, static pair => pair.index);
         }
 
-        public ProcessActivationDecision Run()
+        public async ValueTask<ProcessActivationDecision> RunAsync()
         {
             var invalid = ValidateActivation();
             if (invalid is not null)
@@ -405,9 +467,13 @@ public static partial class ProcessReferenceInterpreter
             }
 
             AdmitInputs();
-            if (cancellationFinalization is not null)
+            if (cancellationFinalization is { } pending)
             {
-                return ContinueCancellationFinalization();
+                if (activation.Cancellation is { } repeated && repeated != pending.Intent)
+                    return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                        "Cancellation conflicts with the retained cancellation command.", cancellationFinalizer?.Id));
+                if (cancellationFinalizer is not null)
+                    return ContinueCancellationFinalization();
             }
             if (!activation.ChildCancellationClosures.IsEmpty)
             {
@@ -416,9 +482,10 @@ public static partial class ProcessReferenceInterpreter
                     "Child cancellation-closure evidence requires an active authored cancellation-finalization occurrence.",
                     node: null));
             }
-            if (activation.Cancellation is not null)
+            if (activation.Cancellation is { } intent && cancellationFinalization is null)
             {
-                return ApplyCancellation();
+                if (!plan.HasReceiptCancellation) return ApplyCancellation();
+                if (BeginReceiptCancellation(intent) is { } decision) return decision;
             }
 
             if (terminal.Kind != ExecutionTerminalOutcomeKind.None)
@@ -430,36 +497,45 @@ public static partial class ProcessReferenceInterpreter
             _ = AdmitForkBranches();
             while (!stopAtDurableCut && terminal.Kind == ExecutionTerminalOutcomeKind.None)
             {
-                var ready = tokens
-                    .Where(static token => token.Disposition == ExecutionTokenDisposition.Ready)
-                    .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
-                    .Select(static token => token.Id)
-                    .ToArray();
-                if (ready.Length == 0)
+                // A single ready token already is the ordered snapshot. Its operation can create
+                // branches, so still run the ordinary post-round coordination below.
+                if (tokens is [{ Disposition: ExecutionTokenDisposition.Ready } only])
                 {
-                    var progressed = ResolveJoins();
-                    progressed |= AdmitForkBranches();
-                    progressed |= ResolvePartitions();
-                    if (!progressed)
-                    {
-                        _ = CutForDeferredForkAdmission();
-                        break;
-                    }
-
-                    continue;
+                    await ExecuteToken(only).ConfigureAwait(false);
                 }
-
-                foreach (var tokenId in ready)
+                else
                 {
-                    if (stopAtDurableCut || terminal.Kind != ExecutionTerminalOutcomeKind.None)
+                    var ready = tokens
+                        .Where(static token => token.Disposition == ExecutionTokenDisposition.Ready)
+                        .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
+                        .Select(static token => token.Id)
+                        .ToArray();
+                    if (ready.Length == 0)
                     {
-                        break;
+                        var progressed = ResolveJoins();
+                        progressed |= AdmitForkBranches();
+                        progressed |= ResolvePartitions();
+                        if (!progressed)
+                        {
+                            _ = CutForDeferredForkAdmission();
+                            break;
+                        }
+
+                        continue;
                     }
 
-                    var token = GetToken(tokenId);
-                    if (token.Disposition == ExecutionTokenDisposition.Ready)
+                    foreach (var tokenId in ready)
                     {
-                        ExecuteToken(token);
+                        if (stopAtDurableCut || terminal.Kind != ExecutionTerminalOutcomeKind.None)
+                        {
+                            break;
+                        }
+
+                        var token = GetToken(tokenId);
+                        if (token.Disposition == ExecutionTokenDisposition.Ready)
+                        {
+                            await ExecuteToken(token).ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -521,6 +597,42 @@ public static partial class ProcessReferenceInterpreter
             return null;
         }
 
+        // A pending receipt resumes through the ordinary Request loop, including a reply
+        // admitted in this activation. Child finalizers have their own execution path.
+        ProcessActivationDecision? BeginReceiptCancellation(ProcessCancellationIntent intent)
+        {
+            if (intent.CommandId is null)
+                return Rejected(Diagnostic(ProcessExecutionDiagnosticCodes.ActivationInvalid,
+                    "Receipt cancellation requires the causal command identity.", node: null));
+            if (requests.Count == 0 || !plan.HasCancellationRoute(requests[0].Node))
+            {
+                // Outside the authored scope, retain normal immediate cancellation semantics.
+                cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Acknowledged,
+                    activation.ObservedAtUtc);
+                return ApplyCancellation();
+            }
+
+            // Keep every emitted obligation, even when cancellation races a terminal
+            // reply. A validated group always converges at a single settlement barrier.
+            cancellationFinalization = new(intent, ProcessCancellationFinalizationPhase.Compensating,
+                activation.ObservedAtUtc);
+            foreach (var request in requests)
+                AddTrace(ProcessTraceEventKind.CancellationApplied, GetToken(request.Token),
+                    request.Node, detail: "settle-scoped-request");
+            return null;
+        }
+
+        void ResolveReceiptCancellation(ProcessCancellationFinalizationState pending,
+            ProcessTokenState token, DocumentValidationDiagnostic? failure)
+        {
+            cancellationFinalization = new(pending.Intent,
+                failure == null ? ProcessCancellationFinalizationPhase.Acknowledged : ProcessCancellationFinalizationPhase.Failed,
+                pending.RequestedAtUtc, failure);
+            safePointNode = token.Node;
+            AddTrace(ProcessTraceEventKind.CancellationFinalizerResolved, token, token.Node,
+                detail: failure == null ? "compensated" : "intervention");
+        }
+
         ProcessActivationDecision ApplyCancellation()
         {
             if (cancellationFinalizer is null)
@@ -567,13 +679,6 @@ public static partial class ProcessReferenceInterpreter
         {
             var finalization = cancellationFinalization
                 ?? throw new InvalidOperationException("Cancellation-finalization state is unavailable.");
-            if (activation.Cancellation is { } repeated && repeated != finalization.Intent)
-            {
-                return Rejected(Diagnostic(
-                    ProcessExecutionDiagnosticCodes.ActivationInvalid,
-                    "Cancellation intent conflicts with the retained authored finalization occurrence.",
-                    cancellationFinalizer?.Id));
-            }
             if (cancellationFinalizer is null)
             {
                 return Rejected(Diagnostic(
@@ -1156,7 +1261,7 @@ public static partial class ProcessReferenceInterpreter
                     }
                     continue;
                 }
-                ExecuteGuarded(token, wait.Node, () => ResumeWait(wait, token));
+                ExecuteGuarded(token.Id, wait.Node, () => ResumeWait(wait, token));
             }
         }
 
@@ -1194,7 +1299,7 @@ public static partial class ProcessReferenceInterpreter
         {
             var node = (DurableCutProcessNode)plan.GetNode(wait.Node);
             DeactivateWait(wait);
-            Resume(token, node.Resume, output: null);
+            Resume(token, node.Resume);
         }
 
         void ResumeTimer(ProcessWaitState wait, ProcessTokenState token)
@@ -1208,7 +1313,7 @@ public static partial class ProcessReferenceInterpreter
             var node = (TimerProcessNode)plan.GetNode(wait.Node);
             DeactivateWait(wait, winnerClause: timer.Clause);
             AddTrace(ProcessTraceEventKind.WaitResolved, token, node.Id, timer.Clause, detail: "timer");
-            Resume(token, node.Next, output: null);
+            Resume(token, node.Next);
         }
 
         void ResumeRequest(ProcessWaitState wait, ProcessTokenState token)
@@ -1283,7 +1388,23 @@ public static partial class ProcessReferenceInterpreter
                     reply.Context.EmissionId,
                     "request-reply",
                     requestOutcome: reply.Outcome.Id);
-                Resume(token, branch.Continuation, reply.Outcome.Value);
+                var continuation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.RecoveryJoin(node.Id) == null
+                    ? branch.OnCancellation ?? throw new InvalidOperationException("Missing cancellation route.")
+                    : branch.Continuation;
+                if (node is RequestProcessNode { SettledResult: { } settled })
+                {
+                    // Only an admitted terminal reply can settle this binding. An ambiguous
+                    // call remains outstanding and cannot reach the join as a refusal.
+                    var value = reply.Outcome switch
+                    {
+                        RequestResultOutcome { Value.Value: { } receipt } => PortableValue.Concrete(settled.Contract, receipt),
+                        RequestFailureOutcome => PortableValue.Null(settled.Contract),
+                        _ => throw new InvalidOperationException("A settled request needs a concrete receipt or definitive refusal.")
+                    };
+                    token = Bind(token, settled, value);
+                }
+                Resume(token, continuation, reply.Outcome.Value);
                 DispositionOtherRequestResults(
                     token.Id,
                     outstanding.Emission,
@@ -1508,7 +1629,7 @@ public static partial class ProcessReferenceInterpreter
             DeactivateWait(wait);
             if (node.StateOutput is null)
             {
-                Resume(token, node.Repeat, output: null);
+                Resume(token, node.Repeat);
                 return;
             }
 
@@ -1516,8 +1637,7 @@ public static partial class ProcessReferenceInterpreter
                 candidate.Active
                 && candidate.Token == token.Id
                 && candidate.Node == node.Id);
-            var resumed = Bind(token, node.StateOutput, recurrence.CurrentState!);
-            Resume(resumed, node.Repeat, output: null);
+            Resume(token, node.Repeat, node.StateOutput, recurrence.CurrentState!);
         }
 
         bool ReplyMatchesRequest(ReplyEnvelope reply, RequestContractReference request)
@@ -1577,24 +1697,30 @@ public static partial class ProcessReferenceInterpreter
             }
         }
 
-        void ExecuteToken(ProcessTokenState token)
+        ValueTask ExecuteToken(ProcessTokenState token)
         {
             var node = plan.GetNode(token.Node);
-            ReplaceToken(token with { Disposition = ExecutionTokenDisposition.Active });
+            // These nodes advance, fail or terminate before the scheduler can
+            // observe the token again. The engine awaits even a suspended host
+            // call before continuing. Coordination nodes still publish Active.
+            if (node is not (InvokeTransitionProcessNode or EvaluateRelationProcessNode
+                or ChoiceProcessNode or MatchProcessNode or ReturnProcessNode or FailProcessNode))
+                ReplaceToken(token with { Disposition = ExecutionTokenDisposition.Active });
             AddTrace(ProcessTraceEventKind.NodeEntered, token, node.Id);
-            ExecuteGuarded(token, node.Id, () => ExecuteNode(token, node));
+            // Guard canonical expression evaluation and result application. A fault from an
+            // asynchronous host escapes through the returned task as a physical interruption.
+            return ExecuteGuarded(token.Id, node.Id, (token, node),
+                static (engine, state) => engine.ExecuteNode(state.token, state.node));
         }
 
-        void ExecuteNode(ProcessTokenState token, CanonicalProcessNode node)
+        ValueTask ExecuteNode(ProcessTokenState token, CanonicalProcessNode node)
         {
             switch (node)
             {
                 case InvokeTransitionProcessNode invocation:
-                    ExecuteTransition(token, invocation);
-                    break;
+                    return ExecuteTransition(token, invocation);
                 case EvaluateRelationProcessNode evaluation:
-                    ExecuteRelation(token, evaluation);
-                    break;
+                    return ExecuteRelation(token, evaluation);
                 case RequestProcessNode request:
                     ExecuteRequest(token, request);
                     break;
@@ -1611,8 +1737,7 @@ public static partial class ProcessReferenceInterpreter
                     ExecuteEvent(token, emit);
                     break;
                 case SendSignalProcessNode signal:
-                    ExecuteSignal(token, signal);
-                    break;
+                    return ExecuteSignal(token, signal);
                 case ChoiceProcessNode choice:
                     ExecuteChoice(token, choice);
                     break;
@@ -1650,17 +1775,28 @@ public static partial class ProcessReferenceInterpreter
                         node.Id));
                     break;
             }
+            return default;
         }
 
-        void ExecuteGuarded(ProcessTokenState token, ExecutionNodeId node, Action action)
+        protected void ExecuteGuarded(TokenId token, ExecutionNodeId node, Action action) =>
+            ExecuteGuarded(token, node, action, static (_, execute) =>
+            {
+                execute();
+                return default;
+            });
+
+        // Only synchronous interpretation is guarded. A pending host task must
+        // escape this try block so physical failures cannot become token failures.
+        protected ValueTask ExecuteGuarded<T>(TokenId token, ExecutionNodeId node, T state,
+            Func<Engine, T, ValueTask> execute)
         {
             try
             {
-                action();
+                return execute(this, state);
             }
             catch (PortableExpressionEvaluationException exception)
             {
-                FailToken(GetToken(token.Id), exception.SourceDiagnostic ?? Diagnostic(
+                FailToken(GetToken(token), exception.SourceDiagnostic ?? Diagnostic(
                     ProcessExecutionDiagnosticCodes.ExpressionFailed,
                     exception.Message,
                     node));
@@ -1669,14 +1805,15 @@ public static partial class ProcessReferenceInterpreter
                                                or OverflowException
                                                or DivideByZeroException)
             {
-                FailToken(GetToken(token.Id), Diagnostic(
+                FailToken(GetToken(token), Diagnostic(
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     exception.Message,
                     node));
             }
+            return default;
         }
 
-        void ExecuteTransition(ProcessTokenState token, InvokeTransitionProcessNode node)
+        ValueTask ExecuteTransition(ProcessTokenState token, InvokeTransitionProcessNode node)
         {
             if (!plan.ValidationContext.TryResolve(node.Transition, out var link))
             {
@@ -1684,11 +1821,11 @@ public static partial class ProcessReferenceInterpreter
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     "Compiled Transition link is unavailable.",
                     node.Id));
-                return;
+                return default;
             }
-            var subject = EvaluateUntyped(node.Subject, token);
+            var subject = EvaluateSubject(node.Subject, token);
             var input = EvaluateTyped(node.Input, link.Input, token);
-            var result = host.InvokeTransition(new(
+            return Invoke(new(
                 plan.DefinitionReference,
                 node.Transition,
                 subject,
@@ -1699,11 +1836,11 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context));
-            CompleteOperation(token, node.Id, node.Continuation, link.Result, result, node.Receipt);
+                activation.Context) { ReturnRejection = node.ReturnRejection },
+                new(token, node.Continuation, link.Result, node.Receipt));
         }
 
-        void ExecuteRelation(ProcessTokenState token, EvaluateRelationProcessNode node)
+        ValueTask ExecuteRelation(ProcessTokenState token, EvaluateRelationProcessNode node)
         {
             if (!plan.ValidationContext.TryResolve(node.Relation, out var link))
             {
@@ -1711,10 +1848,10 @@ public static partial class ProcessReferenceInterpreter
                     ProcessExecutionDiagnosticCodes.ContinuationInvalid,
                     "Compiled Relation or Query link is unavailable.",
                     node.Id));
-                return;
+                return default;
             }
             var input = EvaluateTyped(node.Input, link.Input, token);
-            var result = host.EvaluateRelation(new(
+            return EvaluateRead(new(
                 node.Relation,
                 input,
                 original.Continuation,
@@ -1723,19 +1860,22 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context, Policy: node.Policy));
-            CompleteOperation(token, node.Id, node.Continuation, link.Result, result);
+                activation.Context, Policy: node.Policy, Process: plan.DefinitionReference),
+                new(token, node.Continuation, link.Result));
         }
 
-        void CompleteOperation(
-            ProcessTokenState token,
-            ExecutionNodeId node,
-            ProcessContinuation continuation,
-            ValueContract resultContract,
-            ProcessOperationResult result,
-            ProcessOutputBinding? receipt = null)
+        protected void ResumeOperation(Operation operation, ProcessOperationResult result) =>
+            ExecuteGuarded(operation.Token.Id, operation.Token.Node, (operation, result), static (engine, state) =>
+            {
+                engine.CompleteOperation(state.operation, state.result);
+                return default;
+            });
+
+        protected void CompleteOperation(Operation operation, ProcessOperationResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
+            var (token, continuation, resultContract, receipt) = operation;
+            var node = token.Node;
             if (!result.IsSuccessful)
             {
                 AddTrace(
@@ -1819,6 +1959,17 @@ public static partial class ProcessReferenceInterpreter
 
         void ExecuteRequest(ProcessTokenState token, CanonicalProcessNode node)
         {
+            // An execution cut can leave a sibling ready but not emitted. There is
+            // nothing to reconcile for that forward operation. Corrections still run.
+            if (cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                && node is RequestProcessNode { SettledResult: { } binding } member
+                && plan.RecoveryJoin(node.Id) is { OnCancellation.Role: ProcessGroupRole.Forward })
+            {
+                AddTrace(ProcessTraceEventKind.CancellationApplied, token, node.Id, detail: "skip-unissued-member");
+                Advance(token, member.Outcomes[0].Continuation.Edge, binding, PortableValue.Null(binding.Contract));
+                return;
+            }
+
             if (!ProcessRequestSemantics.TryProject(node, out var semantics))
             {
                 throw new InvalidOperationException(
@@ -2063,6 +2214,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool ResolvePartitions()
         {
+            if (partitions.Count == 0) return false;
             var progressed = false;
             foreach (var registration in partitions
                          .Where(static partition => !partition.Resolved)
@@ -2080,7 +2232,7 @@ public static partial class ProcessReferenceInterpreter
 
                 var partitionProgressed = false;
                 ExecuteGuarded(
-                    owner,
+                    owner.Id,
                     node.Id,
                     () => partitionProgressed = ResolvePartition(partition, node, owner));
                 progressed |= partitionProgressed;
@@ -2151,7 +2303,7 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 detail: successful ? "completed" : "failed",
                 processOccurrence: PartitionOccurrence(resolvedPartition));
-            Resume(owner, successful ? node.Completed : node.Failed, output: null);
+            Resume(owner, successful ? node.Completed : node.Failed);
         }
 
         bool StartPartitionChildren(
@@ -2161,7 +2313,7 @@ public static partial class ProcessReferenceInterpreter
             var active = partition.Work.Count(work =>
                 GetChild(work.ChildRegistrationId).Disposition == ProcessChildDisposition.Active);
             var capacity = node.Limits.MaximumParallelism - active;
-            var alreadyStarted = partitionStarts.GetValueOrDefault(partition.RegistrationId);
+            var alreadyStarted = partitionStarts?.GetValueOrDefault(partition.RegistrationId) ?? 0;
             var activationCapacity = node.Limits.MaximumStartsPerActivation - alreadyStarted;
             var startCount = Math.Min(capacity, activationCapacity);
             if (startCount <= 0)
@@ -2269,7 +2421,7 @@ public static partial class ProcessReferenceInterpreter
 
             if (prepared.Count > 0)
             {
-                partitionStarts[partition.RegistrationId] = alreadyStarted + prepared.Count;
+                (partitionStarts ??= new(StringComparer.Ordinal))[partition.RegistrationId] = alreadyStarted + prepared.Count;
                 AddTrace(
                     ProcessTraceEventKind.PartitionBatchChanged,
                     owner,
@@ -2287,7 +2439,7 @@ public static partial class ProcessReferenceInterpreter
                 && token.Bindings.All(candidate => candidate.Binding != node.StateOutput.Binding))
             {
                 var initialState = EvaluateTyped(node.InitialState!, node.StateContract!, token);
-                Advance(Bind(token, node.StateOutput, initialState), node.Repeat);
+                Advance(token, node.Repeat, node.StateOutput, initialState);
                 return;
             }
 
@@ -2422,11 +2574,11 @@ public static partial class ProcessReferenceInterpreter
             Advance(token, node.Next);
         }
 
-        void ExecuteSignal(ProcessTokenState token, SendSignalProcessNode node)
+        ValueTask ExecuteSignal(ProcessTokenState token, SendSignalProcessNode node)
         {
             var contract = ResolveContract<SignalContractDefinition>(node.Contract, node.Id);
             var targetValue = EvaluateUntyped(node.Target, token);
-            var resolved = host.ResolveSignalTarget(new(
+            return Resolve(new(
                 targetValue,
                 original.Continuation,
                 activation.Id,
@@ -2434,7 +2586,12 @@ public static partial class ProcessReferenceInterpreter
                 node.Id,
                 token.Step,
                 activation.ObservedAtUtc,
-                activation.Context));
+                activation.Context), resolved => CompleteSignal(token, node, contract, resolved));
+        }
+
+        void CompleteSignal(ProcessTokenState token, SendSignalProcessNode node,
+            SignalContractDefinition contract, ProcessSignalTargetResult resolved)
+        {
             if (!resolved.IsSuccessful)
             {
                 FailToken(token, resolved.Failure ?? Diagnostic(
@@ -2574,6 +2731,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool AdmitForkBranches()
         {
+            if (forks.Count == 0) return false;
             var progressed = false;
             foreach (var registrationId in forks
                          .Where(ForkMayAdmit)
@@ -2600,7 +2758,7 @@ public static partial class ProcessReferenceInterpreter
 
                 var active = fork.Branches.Count(static branch => IsAdmittedAndNonterminal(branch.Disposition));
                 var parallelismCapacity = fork.AdmissionOperatingPoint.MaximumParallelism - active;
-                var alreadyStarted = forkStarts.GetValueOrDefault(fork.RegistrationId);
+                var alreadyStarted = forkStarts?.GetValueOrDefault(fork.RegistrationId) ?? 0;
                 var activationCapacity = node.Limits.MaximumStartsPerActivation - alreadyStarted;
                 var startCount = Math.Min(parallelismCapacity, activationCapacity);
                 if (startCount <= 0)
@@ -2658,7 +2816,7 @@ public static partial class ProcessReferenceInterpreter
                 }
                 if (admitted.Count > 0)
                 {
-                    forkStarts[fork.RegistrationId] = alreadyStarted + admitted.Count;
+                    (forkStarts ??= new(StringComparer.Ordinal))[fork.RegistrationId] = alreadyStarted + admitted.Count;
                     progressed = true;
                 }
             }
@@ -2667,6 +2825,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool CutForDeferredForkAdmission()
         {
+            if (forks.Count == 0) return false;
             foreach (var fork in forks
                          .Where(ForkMayAdmit)
                          .Where(static candidate => candidate.Branches.Any(branch =>
@@ -2676,7 +2835,7 @@ public static partial class ProcessReferenceInterpreter
                 if (fork.Branches.Any(static branch => IsAdmittedAndNonterminal(branch.Disposition)))
                     continue;
                 var node = (ForkProcessNode)plan.GetNode(fork.Fork);
-                if (forkStarts.GetValueOrDefault(fork.RegistrationId) < node.Limits.MaximumStartsPerActivation)
+                if ((forkStarts?.GetValueOrDefault(fork.RegistrationId) ?? 0) < node.Limits.MaximumStartsPerActivation)
                     continue;
 
                 AddTrace(
@@ -2843,6 +3002,12 @@ public static partial class ProcessReferenceInterpreter
             });
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } retained)
+            {
+                if (kind == ExecutionTerminalOutcomeKind.Completed)
+                    kind = ExecutionTerminalOutcomeKind.Cancelled;
+                ResolveReceiptCancellation(retained, token, failure);
+            }
             terminal = new(kind, activation.ObservedAtUtc, ExecutionStatusValue.Disclose(value));
             AddTrace(ProcessTraceEventKind.TerminalReached, token, node, detail: kind.ToString());
         }
@@ -2868,7 +3033,11 @@ public static partial class ProcessReferenceInterpreter
                 activation.ObservedAtUtc,
                 timers,
                 active: true,
-                obligationEmission: obligationEmission);
+                obligationEmission: obligationEmission)
+            {
+                IssuedDuringCancellation = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                    && plan.GetNode(node) is RequestProcessNode { Compensation.Corrects: not null }
+            };
             waits.Add(wait);
             ReplaceToken(token with
             {
@@ -3005,6 +3174,7 @@ public static partial class ProcessReferenceInterpreter
 
         bool ResolveJoins()
         {
+            if (forks.Count == 0) return false;
             var progressed = false;
             foreach (var registrationId in forks
                          .Where(static fork => !fork.Resolved)
@@ -3108,7 +3278,8 @@ public static partial class ProcessReferenceInterpreter
                     : fork.ParentRequestObligations;
                 var resolvedOwner = owner with
                 {
-                    Node = join.Next.Target,
+                    Node = cancellationFinalization?.Phase == ProcessCancellationFinalizationPhase.Compensating
+                        && join.OnCancellation is { } recovery ? recovery.Edge.Target : join.Next.Target,
                     Disposition = ExecutionTokenDisposition.Ready,
                     Bindings = bindings,
                     RequestObligations = requestObligations
@@ -3283,57 +3454,79 @@ public static partial class ProcessReferenceInterpreter
                 return;
             }
 
+            if (cancellationFinalization is { Phase: ProcessCancellationFinalizationPhase.Compensating } pending)
+                ResolveReceiptCancellation(pending, token, diagnostic);
             terminal = new(ExecutionTerminalOutcomeKind.Failed, activation.ObservedAtUtc);
             CancelLiveTokens(token.Id);
             CloseAllTokenWork();
         }
 
         void Advance(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output) =>
-            Advance(token, continuation.Edge, continuation.Output is null ? null : output, continuation.Output);
+            Advance(token, continuation.Edge, continuation.Output, output);
 
-        void Advance(ProcessTokenState token, ProcessEdge edge) => Advance(token, edge, output: null, binding: null);
+        void Advance(ProcessTokenState token, ProcessEdge edge,
+            ProcessOutputBinding? binding = null, PortableValue? output = null) =>
+            Move(token, edge, token.Step + 1, binding, output);
 
-        void Advance(
+        void Resume(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output) =>
+            Resume(token, continuation.Edge, continuation.Output, output);
+
+        void Resume(ProcessTokenState token, ProcessEdge edge,
+            ProcessOutputBinding? binding = null, PortableValue? output = null) =>
+            Move(token, edge, token.Step, binding, output);
+
+        // Resuming a wait has already consumed its step. Publish the output and
+        // destination together, after validating against the source node.
+        void Move(
             ProcessTokenState token,
             ProcessEdge edge,
-            PortableValue? output,
-            ProcessOutputBinding? binding)
+            long step,
+            ProcessOutputBinding? binding,
+            PortableValue? output)
         {
-            var updated = binding is null ? token : Bind(token, binding, output!);
-            updated = updated with
-            {
-                Node = edge.Target,
-                Disposition = ExecutionTokenDisposition.Ready,
-                Step = token.Step + 1
-            };
-            ReplaceToken(updated);
-            AddTrace(ProcessTraceEventKind.TokenAdvanced, updated, token.Node, detail: edge.Id.Value);
-        }
-
-        void Resume(ProcessTokenState token, ProcessContinuation continuation, PortableValue? output)
-        {
-            var updated = continuation.Output is null ? token : Bind(token, continuation.Output, output!);
-            Resume(updated, continuation.Edge, output: null);
-        }
-
-        void Resume(ProcessTokenState token, ProcessEdge edge, PortableValue? output)
-        {
+            var bindings = binding is null ? token.Bindings : BindValues(token, binding, output!);
             var updated = token with
             {
+                Bindings = bindings,
                 Node = edge.Target,
-                Disposition = ExecutionTokenDisposition.Ready
+                Disposition = ExecutionTokenDisposition.Ready,
+                Step = step
             };
             ReplaceToken(updated);
             AddTrace(ProcessTraceEventKind.TokenAdvanced, updated, token.Node, detail: edge.Id.Value);
         }
 
-        ProcessTokenState Bind(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value)
+        ProcessTokenState Bind(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value) =>
+            token with { Bindings = BindValues(token, binding, value) };
+
+        ImmutableArray<ProcessBindingValue> BindValues(ProcessTokenState token, ProcessOutputBinding binding, PortableValue value)
         {
             var validated = ValidateValue(value, binding.Contract, token.Node);
-            var values = token.Bindings.Where(candidate => candidate.Binding != binding.Binding).ToList();
-            values.Add(new(binding.Binding, validated));
+            var updated = new ProcessBindingValue(binding.Binding, validated);
+            var current = token.Bindings;
+            // Canonical token bindings are strictly ordered. Copy the two spans
+            // around the insertion or replacement directly into the new snapshot.
+            var index = 0;
+            for (var i = 0; i < current.Length; i++)
+            {
+                if (i > 0 && string.CompareOrdinal(current[i - 1].Binding.Value, current[i].Binding.Value) >= 0)
+                    return NormalizeBindings(current, updated);
+                if (string.CompareOrdinal(current[i].Binding.Value, binding.Binding.Value) < 0)
+                    index++;
+            }
+            if (index < current.Length && current[index].Binding == binding.Binding)
+                return current.SetItem(index, updated);
+            return current.Insert(index, updated);
+        }
+
+        static ImmutableArray<ProcessBindingValue> NormalizeBindings(
+            ImmutableArray<ProcessBindingValue> current, ProcessBindingValue updated)
+        {
+            // Preserve the reference behavior for caller-supplied unordered state.
+            var values = current.Where(candidate => candidate.Binding != updated.Binding).ToList();
+            values.Add(updated);
             values.Sort(static (left, right) => StringComparer.Ordinal.Compare(left.Binding.Value, right.Binding.Value));
-            return token with { Bindings = [.. values] };
+            return [.. values];
         }
 
         static ProcessTokenState Unbind(ProcessTokenState token, ValueBindingId binding) =>
@@ -3353,14 +3546,34 @@ public static partial class ProcessReferenceInterpreter
             return token with { RequestObligations = [.. obligations] };
         }
 
-        PortableValue EvaluateTyped(Expr expression, ValueContract contract, ProcessTokenState token) =>
-            ValidateRuntimeValue(Evaluate(expression, token), contract, token.Node);
+        PortableValue EvaluateTyped(Expr expression, ValueContract contract, ProcessTokenState token)
+        {
+            var result = (expressions ??= new()).Evaluate(evaluator, expression, token.Bindings, out var direct);
+            return ValidateRuntimeValue(result, contract, token.Node, direct);
+        }
+
+        PortableValue EvaluateSubject(Expr expression, ProcessTokenState token)
+        {
+            // Always evaluate against the current token. Only this activation owns the
+            // previous immutable wrapper, and every subject uses the same untyped contract.
+            var value = Evaluate(expression, token);
+            if (value.State != PortableValueState.Concrete || value.Observation.Kind != ObservationValueKind.String)
+            {
+                lastStringSubject = null;
+                return value.ToPortable(UntypedValueContract);
+            }
+
+            if (lastStringSubject is { } previous && ReferenceEquals(previous.Value?.String, value.Observation.String))
+                return previous;
+
+            return lastStringSubject = value.ToPortable(UntypedValueContract);
+        }
 
         PortableValue EvaluateUntyped(Expr expression, ProcessTokenState token) =>
             Evaluate(expression, token).ToPortable(UntypedValueContract);
 
         PortableExpressionValue Evaluate(Expr expression, ProcessTokenState token) =>
-            ProcessExpressionReferenceEvaluation.Evaluate(evaluator, expression, token.Bindings);
+            (expressions ??= new()).Evaluate(evaluator, expression, token.Bindings);
 
         bool EvaluateBoolean(Expr expression, ProcessTokenState token, string operation) =>
             PortableExpressionReferenceEvaluator.RequireBoolean(Evaluate(expression, token), operation);
@@ -3379,14 +3592,18 @@ public static partial class ProcessReferenceInterpreter
         PortableValue ValidateRuntimeValue(
             PortableExpressionValue value,
             ValueContract contract,
-            ExecutionNodeId node)
+            ExecutionNodeId node,
+            PortableValue? direct)
         {
             if (value.State is PortableValueState.Missing or PortableValueState.Unknown or PortableValueState.Failed)
             {
                 throw new InvalidOperationException(
                     $"Node '{node.Value}' produced non-materialized value state '{value.State}'.");
             }
-            return ValidateValue(value.ToPortable(contract), contract, node);
+            // Reuse only an unchanged binding with the exact target contract.
+            // Every boundary still validates against the current shape graph.
+            var typed = direct is not null && direct.Contract == contract ? direct : value.ToPortable(contract);
+            return ValidateValue(typed, contract, node);
         }
 
         PortableValue ValidateValue(PortableValue value, ValueContract contract, ExecutionNodeId node)
@@ -3808,6 +4025,8 @@ public static partial class ProcessReferenceInterpreter
 
         void CancelLiveTokens(TokenId? except)
         {
+            if (tokens is [var only] && only.Id == except)
+                return;
             foreach (var tokenId in tokens
                          .Where(token => token.Id != except
                                          && token.Disposition is ExecutionTokenDisposition.Ready
@@ -3952,6 +4171,10 @@ public static partial class ProcessReferenceInterpreter
 
         void CloseAllTokenWork()
         {
+            // A finite process with no outstanding coordination has nothing to close.
+            if (children.Count == 0 && waits.Count == 0 && requests.Count == 0 &&
+                recurrences.Count == 0 && partitions.Count == 0 && bufferedInputs.Count == 0)
+                return;
             foreach (var token in tokens
                          .Select(static candidate => candidate.Id)
                          .OrderBy(static candidate => candidate.Value, StringComparer.Ordinal))
@@ -3975,8 +4198,10 @@ public static partial class ProcessReferenceInterpreter
 
         void ReplaceToken(ProcessTokenState value)
         {
-            var index = tokens.FindIndex(candidate => candidate.Id == value.Id);
-            if (index < 0)
+            var index = 0;
+            while (index < tokens.Count && tokens[index].Id != value.Id)
+                index++;
+            if (index == tokens.Count)
             {
                 tokens.Add(value);
             }
@@ -4118,9 +4343,18 @@ public static partial class ProcessReferenceInterpreter
             RequestTerminalOutcomeId? requestOutcome = null,
             PortableValue? receiptReference = null)
         {
-            var location = nodeIndexes.TryGetValue(node, out var index) ? $"/nodes/{index}" : null;
-            trace.Add(new(
-                trace.Count,
+            var sources = plan.SourceReferences(node);
+            // Choose by field presence, never event kind. Even malformed combinations must
+            // survive intact for projection and validation.
+            if (deferredTrace is not null && receiptReference is null
+                && !ProcessTraceEvent.HasInteraction(emission, emissionFingerprint, inputDisposition, inputReason,
+                    waitRegistrationId, processOccurrence, requestOutcome))
+            {
+                deferredTrace.Append(new(kind, token.Id, node, branchOrClause, detail, sources, operationOccurrence));
+                return;
+            }
+            var item = new ProcessTraceEvent(
+                deferredTrace?.Count ?? trace!.Count,
                 kind,
                 plan.DefinitionReference,
                 original.Continuation,
@@ -4130,9 +4364,7 @@ public static partial class ProcessReferenceInterpreter
                 branchOrClause,
                 emission,
                 detail,
-                plan.Document.Metadata.SourceMap.ResolveReferences(
-                    location,
-                    plan.Document.Metadata.Provenance.Source.Reference),
+                sources,
                 emissionFingerprint,
                 operationOccurrence,
                 inputDisposition,
@@ -4140,7 +4372,11 @@ public static partial class ProcessReferenceInterpreter
                 waitRegistrationId,
                 processOccurrence,
                 requestOutcome,
-                receiptReference));
+                receiptReference);
+            if (deferredTrace is null)
+                trace!.Add(item);
+            else
+                deferredTrace.Append(new() { Complete = item });
         }
 
         static ProcessTraceOccurrenceEvidence ChildOccurrence(ProcessChildState child) => new(
@@ -4176,17 +4412,11 @@ public static partial class ProcessReferenceInterpreter
             code,
             DiagnosticSeverity.Error,
             message,
-            node is { } nodeId && nodeIndexes.TryGetValue(nodeId, out var index)
-                ? $"/definition/nodes/{index}"
-                : "/activation",
+            plan.DiagnosticLocation(node),
             Evidence: new(
                 stage: "processReferenceInterpretation",
                 subject: node?.Value,
-                sourceReferences: node is { } sourceNode && nodeIndexes.TryGetValue(sourceNode, out var sourceIndex)
-                    ? plan.Document.Metadata.SourceMap.ResolveReferences(
-                        $"/nodes/{sourceIndex}",
-                        plan.Document.Metadata.Provenance.Source.Reference)
-                    : [plan.Document.Metadata.Provenance.Source.Reference]));
+                sourceReferences: plan.SourceReferences(node)));
 
         ProcessActivationDecision Rejected(DocumentValidationDiagnostic diagnostic)
         {
@@ -4205,35 +4435,49 @@ public static partial class ProcessReferenceInterpreter
                     Trace: []));
         }
 
+        // A singleton is already ordered. Larger collections retain stable ordinal sorting.
+        static ImmutableArray<T> OrderedSnapshot<T>(List<T> items, Func<T, string> key) =>
+            items.Count < 2 ? [.. items] : [.. items.OrderBy(key, StringComparer.Ordinal)];
+
+        ExecutionNodeId? FindSafePoint(ImmutableArray<ProcessTokenState> orderedTokens)
+        {
+            // Wait priority uses token then node, independently of registration order.
+            if (waits.Count != 0)
+            {
+                var active = waits.Where(static wait => wait.Active)
+                    .OrderBy(static wait => wait.Token.Value, StringComparer.Ordinal)
+                    .ThenBy(static wait => wait.Node.Value, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (active is not null)
+                    return active.Node;
+            }
+
+            foreach (var token in orderedTokens)
+            {
+                if (token.Disposition is ExecutionTokenDisposition.Completed
+                    or ExecutionTokenDisposition.Failed or ExecutionTokenDisposition.Cancelled)
+                    return token.Node;
+            }
+            return null;
+        }
+
         ProcessActivationDecision CompleteDecision(ProcessActivationDisposition disposition)
         {
-            safePointNode ??= waits
-                .Where(static wait => wait.Active)
-                .OrderBy(static wait => wait.Token.Value, StringComparer.Ordinal)
-                .ThenBy(static wait => wait.Node.Value, StringComparer.Ordinal)
-                .Select(static wait => (ExecutionNodeId?)wait.Node)
-                .FirstOrDefault()
-                ?? tokens
-                    .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
-                    .Where(static token => token.Disposition is ExecutionTokenDisposition.Completed
-                        or ExecutionTokenDisposition.Failed
-                        or ExecutionTokenDisposition.Cancelled)
-                    .Select(static token => (ExecutionNodeId?)token.Node)
-                    .FirstOrDefault();
+            var orderedTokens = OrderedSnapshot(tokens, static token => token.Id.Value);
+            safePointNode ??= FindSafePoint(orderedTokens);
             var state = new ProcessContinuationState(
                 plan.DefinitionReference,
                 original.Continuation,
                 original.CompletedActivationCount + 1,
-                [.. tokens.OrderBy(static token => token.Id.Value, StringComparer.Ordinal)],
-                [.. forks.OrderBy(static fork => fork.RegistrationId, StringComparer.Ordinal)],
-                [.. children.OrderBy(static child => child.RegistrationId, StringComparer.Ordinal)],
-                [.. partitions.OrderBy(static partition => partition.RegistrationId, StringComparer.Ordinal)],
-                [.. recurrences.OrderBy(static recurrence => recurrence.RegistrationId, StringComparer.Ordinal)],
-                [.. waits.OrderBy(static wait => wait.RegistrationId.Value, StringComparer.Ordinal)],
-                [.. bufferedInputs
-                    .OrderBy(static input => input.Input.Envelope.Context.EmissionId.Value, StringComparer.Ordinal)],
-                [.. receipts.OrderBy(static receipt => receipt.Emission.Value, StringComparer.Ordinal)],
-                [.. requests.OrderBy(static request => request.Emission.Value, StringComparer.Ordinal)],
+                orderedTokens,
+                OrderedSnapshot(forks, static fork => fork.RegistrationId),
+                OrderedSnapshot(children, static child => child.RegistrationId),
+                OrderedSnapshot(partitions, static partition => partition.RegistrationId),
+                OrderedSnapshot(recurrences, static recurrence => recurrence.RegistrationId),
+                OrderedSnapshot(waits, static wait => wait.RegistrationId.Value),
+                OrderedSnapshot(bufferedInputs, static input => input.Input.Envelope.Context.EmissionId.Value),
+                OrderedSnapshot(receipts, static receipt => receipt.Emission.Value),
+                OrderedSnapshot(requests, static request => request.Emission.Value),
                 terminal,
                 cancellationFinalization);
             return new(
@@ -4241,13 +4485,15 @@ public static partial class ProcessReferenceInterpreter
                 state,
                 [.. emissions],
                 [.. activationAdmissions],
-                [.. diagnostics.OrderBy(static diagnostic => diagnostic, DocumentValidationDiagnosticComparer.Ordinal)],
+                diagnostics.Count < 2 ? [.. diagnostics]
+                    : [.. diagnostics.OrderBy(static diagnostic => diagnostic, DocumentValidationDiagnosticComparer.Ordinal)],
                 new(
                     plan.DefinitionReference,
                     activation.Id,
                     activation.Cause,
                     safePointNode,
-                    [.. trace]));
+                    trace is null ? [] : [.. trace]),
+                deferredTrace);
         }
 
         ProcessActivationDisposition DispositionFromTerminal() => terminal.Kind switch

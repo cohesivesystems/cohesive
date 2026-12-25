@@ -25,7 +25,10 @@ public static class Service
     /// <returns>The prepared finite binding phase.</returns>
     /// <exception cref="ServiceBindingValidationException">Repository authorities are missing or ambiguous, or service binding fails.</exception>
     public static ServiceProcessHostBuilder<TInput, TResult> Bind<TInput, TResult>(ExecutionDefinitionDocument declaration,
-        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories)
+        Process<TInput, TResult> process, ServiceDependencies dependencies, params IEntityRepository[] repositories) =>
+        Bind(declaration, process, dependencies, ResolveRepositories(repositories));
+
+    internal static Func<ValueContract, IEntityRepository> ResolveRepositories(IEntityRepository[] repositories)
     {
         ArgumentNullException.ThrowIfNull(repositories);
         var selected = new Dictionary<ValueContract, IEntityRepository>();
@@ -35,8 +38,8 @@ public static class Service
             if (!selected.TryAdd(ValueContract.FromShape(repository.EntityDefinition.Shape), repository))
                 throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryAmbiguous, "Multiple repositories claim the same entity observation.", "/bindings/repositories");
         }
-        return Bind(declaration, process, dependencies, observation => selected.TryGetValue(observation, out var repository)
-            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories"));
+        return observation => selected.TryGetValue(observation, out var repository)
+            ? repository : throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.RepositoryMissing, "No repository supplies the required entity observation.", "/bindings/repositories");
     }
 
     /// <summary>Binds a separately declared service through the same exact dependency resolver as inline authoring.</summary>
@@ -45,12 +48,13 @@ public static class Service
     /// <param name="dependencies">Immutable canonical definitions and native query selections.</param>
     /// <param name="repositories">Setup-time resolver of exact observation contracts to entity authorities.</param>
     /// <param name="contracts">Optional interaction catalog; omission selects an empty catalog.</param>
+    /// <param name="persistence">Optional native query resolver, required by ProcessQuery attachments.</param>
     /// <returns>A prepared binding phase; invocation policy remains in the service document.</returns>
     /// <exception cref="ServiceBindingValidationException">Document, execution mode or exact dependencies are invalid.</exception>
     /// <exception cref="ArgumentNullException">A required argument is null.</exception>
     public static ServiceProcessHostBuilder<TInput, TResult> Bind<TInput, TResult>(ExecutionDefinitionDocument declaration,
         Process<TInput, TResult> process, ServiceDependencies dependencies, Func<ValueContract, IEntityRepository> repositories,
-        InteractionContractCatalog? contracts = null)
+        InteractionContractCatalog? contracts = null, IServicePersistence? persistence = null)
     {
         ArgumentNullException.ThrowIfNull(declaration); ArgumentNullException.ThrowIfNull(process);
         ArgumentNullException.ThrowIfNull(dependencies); ArgumentNullException.ThrowIfNull(repositories);
@@ -66,7 +70,7 @@ public static class Service
             throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ProcessSelectionInvalid,
                 "This finite host requires one exact, unclassified ephemeral process operation.", "/bindings/process");
         var host = new ServiceProcessHostBuilder<TInput, TResult>(declaration, operation, process, contracts);
-        host.Use(dependencies, repositories);
+        host.Use(dependencies, repositories, persistence);
         return host;
     }
 
@@ -82,13 +86,16 @@ public sealed class ServiceBuilder
     readonly ImmutableArray<ServiceOperation> operations;
 
     internal ServiceBuilder(ExecutionDefinitionId id, ExecutionRevisionId revision, ExecutionProvenance provenance,
-        ImmutableArray<ApiAuthorizationRequirement> requirements = default, ImmutableArray<ServiceOperation> operations = default, ServiceDependencies? dependencies = null)
+        ImmutableArray<ApiAuthorizationRequirement> requirements = default, ImmutableArray<ServiceOperation> operations = default,
+        ServiceDependencies? dependencies = null, ExecutionRevisionId? queryRevision = null, ServiceQueryLimits? queryLimits = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id.Value);
         ArgumentException.ThrowIfNullOrWhiteSpace(revision.Value);
         Dependencies = dependencies ?? new ServiceDependencies();
         this.id = id;
         this.revision = revision;
+        QueryRevision = queryRevision ?? revision;
+        QueryLimits = queryLimits ?? ServiceQueryLimits.Default;
         this.provenance = provenance ?? throw new ArgumentNullException(nameof(provenance));
         this.requirements = requirements.IsDefault ? [] : requirements;
         this.operations = operations.IsDefault ? [] : operations;
@@ -97,11 +104,30 @@ public sealed class ServiceBuilder
     /// <summary>Host-composition selections shared by runtime and infrastructure preparation.</summary>
     public ServiceDependencies Dependencies { get; }
 
+    internal ExecutionDefinitionId Id => id;
+    internal ExecutionRevisionId QueryRevision { get; }
+    internal ServiceQueryLimits QueryLimits { get; }
+
+    ServiceBuilder With(ImmutableArray<ApiAuthorizationRequirement>? grants = null,
+        ImmutableArray<ServiceOperation>? selected = null, ServiceDependencies? dependencies = null,
+        ExecutionRevisionId? queryRevision = null, ServiceQueryLimits? queryLimits = null) =>
+        new(id, revision, provenance, grants ?? requirements, selected ?? operations, dependencies ?? Dependencies,
+            queryRevision ?? QueryRevision, queryLimits ?? QueryLimits);
+
+    /// <summary>Set defaults for subsequent queries. Omitted values retain the current settings.
+    /// Initially queries inherit the service revision and collections use <see cref="ServiceQueryLimits.Default"/>.</summary>
+    public ServiceBuilder WithQueryDefaults(ExecutionRevisionId? revision = null, ServiceQueryLimits? limits = null)
+    {
+        if (revision is { } selected && string.IsNullOrWhiteSpace(selected.Value))
+            throw new ArgumentException("An exact query revision is required.", nameof(revision));
+        return With(queryRevision: revision, queryLimits: limits);
+    }
+
     /// <summary>Attaches immutable dependency registrations without changing the portable service document.</summary>
     /// <param name="dependencies">Canonical behavior and explicit query roots.</param><returns>A new builder.</returns>
     /// <exception cref="ArgumentNullException">Dependencies are null.</exception>
     public ServiceBuilder Use(ServiceDependencies dependencies) =>
-        new(id, revision, provenance, requirements, operations, dependencies ?? throw new ArgumentNullException(nameof(dependencies)));
+        With(dependencies: dependencies ?? throw new ArgumentNullException(nameof(dependencies)));
 
     /// <summary>Binds the authored document to caller-owned repositories selected by exact observation contract.</summary>
     /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process output.</typeparam>
@@ -120,13 +146,33 @@ public sealed class ServiceBuilder
         Func<ValueContract, IEntityRepository> repositories, InteractionContractCatalog? contracts = null) =>
         Service.Bind(Build(), process, Dependencies, repositories, contracts);
 
+    /// <summary>Binds a process to its repositories and native bounded query readers.</summary>
+    /// <typeparam name="TInput">Input projection.</typeparam><typeparam name="TResult">Result projection.</typeparam>
+    /// <param name="process">Exact process.</param><param name="persistence">Host-owned repositories and query preparation.</param>
+    /// <param name="contracts">Optional interaction contracts.</param><returns>Reusable binding phase.</returns>
+    /// <exception cref="ArgumentNullException">Persistence is null.</exception>
+    /// <exception cref="ServiceBindingValidationException">Dependencies or execution policy are invalid.</exception>
+    public ServiceProcessHostBuilder<TInput, TResult> Bind<TInput, TResult>(Process<TInput, TResult> process,
+        IServicePersistence persistence, InteractionContractCatalog? contracts = null)
+    {
+        ArgumentNullException.ThrowIfNull(persistence);
+        return Service.Bind(Build(), process, Dependencies, persistence.Repository, contracts, persistence);
+    }
+
+    /// <summary>Prepares a declared process with the same exact repository matching as ephemeral binding.</summary>
+    /// <exception cref="ServiceBindingValidationException">A required authority is missing or ambiguous.</exception>
+    public PreparedServiceProcess PrepareProcess<TInput, TResult>(Process<TInput, TResult> process,
+        params IEntityRepository[] repositories) =>
+        PrepareProcess(process, Service.ResolveRepositories(repositories));
+
     /// <summary>Prepares one declared process and its generated dependencies without selecting an execution provider.</summary>
     /// <typeparam name="TInput">Process input.</typeparam><typeparam name="TResult">Process result.</typeparam>
     /// <param name="process">Exact declared process.</param><param name="repositories">Native observation-contract resolver.</param>
     /// <param name="contracts">Optional interaction contracts.</param><returns>Reusable native preparation.</returns>
+    /// <param name="persistence">Optional native query resolver.</param>
     /// <exception cref="ServiceBindingValidationException">The process is undeclared or dependencies are invalid.</exception>
     public PreparedServiceProcess PrepareProcess<TInput, TResult>(Process<TInput, TResult> process,
-        Func<ValueContract, IEntityRepository> repositories, InteractionContractCatalog? contracts = null)
+        Func<ValueContract, IEntityRepository> repositories, InteractionContractCatalog? contracts = null, IServicePersistence? persistence = null)
     {
         ArgumentNullException.ThrowIfNull(process); ArgumentNullException.ThrowIfNull(repositories);
         var declaration = Build();
@@ -134,7 +180,7 @@ public sealed class ServiceBuilder
             throw ServiceBindingValidationException.Error(ServiceBindingDiagnosticCodes.ProcessSelectionInvalid,
                 "Prepare a process declared by this service.", "/bindings/process");
         var preparation = new ServiceProcessHostBuilder<TInput, TResult>(null, "", process, contracts);
-        preparation.Use(Dependencies, repositories);
+        preparation.Use(Dependencies, repositories, persistence);
         return preparation.Prepare();
     }
 
@@ -143,14 +189,17 @@ public sealed class ServiceBuilder
     public ServiceBuilder Require(ApiAuthorizationRequirement requirement)
     {
         ArgumentNullException.ThrowIfNull(requirement);
-        return new(id, revision, provenance, requirements.Contains(requirement) ? requirements : requirements.Add(requirement), operations, Dependencies);
+        return requirements.Contains(requirement) ? this : With(grants: requirements.Add(requirement));
     }
 
     /// <summary>Begins one operation; backing behavior and execution policy must be selected before building.</summary>
     public ServiceOperationBuilder Operation(string operationId) => new(this, operationId, null, requirements);
 
+    internal ServiceBuilder ReadSubject(string name, ExecutionDefinitionReference read, ApiAuthorizationRequirement grant) =>
+        Add(new ServiceEntityReadOperation(name, read, requirements.Contains(grant) ? requirements : requirements.Add(grant)));
+
     internal ServiceBuilder Add(ServiceOperation operation) =>
-        new(id, revision, provenance, requirements, operations.Add(operation), Dependencies);
+        With(selected: operations.Add(operation));
 
     /// <summary>Materializes the existing canonical service IR and fingerprint; duplicate identities are rejected.</summary>
     /// <exception cref="ArgumentException">The service is empty or has duplicate operations or invalid requirements.</exception>
@@ -203,6 +252,10 @@ public sealed class ServiceOperationBuilder
         ArgumentNullException.ThrowIfNull(requirement);
         return new(service, id, process, requirements.Contains(requirement) ? requirements : requirements.Add(requirement), processResult);
     }
+
+    /// <summary>Expose a scoped query at the service's current default query revision.</summary>
+    public ServiceBuilder EvaluateQuery(RelationQueryCompilationRequest query, QueryParameterId scopeParameter) =>
+        EvaluateQuery(query, service.QueryRevision, scopeParameter);
 
     /// <summary>Exposes a scoped canonical query without creating an evaluator or acquiring data.</summary>
     /// <param name="query">Canonical query and its existing compilation inputs; no physical plan is prepared.</param>
@@ -265,6 +318,15 @@ public sealed class ServiceOperationBuilder
     {
         if (process is not null)
             throw new InvalidOperationException("This operation already selects Process execution; complete its execution policy first.");
+    }
+
+    /// <summary>Declare a single finite operation and retain its typed model for HTTP projection.</summary>
+    /// <remarks>The model supplies the exact Process and generated attachments. No host is built here.</remarks>
+    public ServiceProcessEndpointBuilder<TInput, TResult> RunEphemerally<TInput, TResult>(
+        ProcessModel<TInput, TResult> model, TimeSpan timeout)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        return new(null, Run(model.Definition).ExecuteEphemerally(timeout), id, model);
     }
 
     /// <summary>References typed canonical behavior; no compilation or infrastructure resolution occurs here.</summary>

@@ -653,9 +653,11 @@ public static class ExprAnalyzer
                 if (scopedArgument.ArgumentIndex >= arguments.Length)
                     continue;
 
-                var currentItem = scopedArgument.SourceArgumentIndex < argumentResults.Length
-                    ? GetCollectionElement(argumentResults[scopedArgument.SourceArgumentIndex].Value)
-                    : null;
+                var sourceIndex = scopedArgument.SourceArgumentIndex;
+                var source = sourceIndex < argumentResults.Length ? argumentResults[sourceIndex].Value : null;
+                var currentItem = definition.GetArgumentCategory(sourceIndex) == ExprResultCategory.Object
+                    ? source
+                    : GetCollectionElement(source);
                 var scoped = scope.WithCurrentItem(currentItem ?? new ValueContract());
                 argumentResults[scopedArgument.ArgumentIndex] = AnalyzeNode(
                     arguments[scopedArgument.ArgumentIndex],
@@ -673,6 +675,8 @@ public static class ExprAnalyzer
                     NodeResult.FromValue(firstArgument),
                 ExprFunctionResultRule.FirstArgument =>
                     new(definition.ResultCategory, null),
+                ExprFunctionResultRule.ScopedSelector when definition.ScopedArguments[0].ArgumentIndex < argumentResults.Length =>
+                    argumentResults[definition.ScopedArguments[0].ArgumentIndex],
                 ExprFunctionResultRule.CollectionOfSelector =>
                     CollectionResult(argumentResults, definition),
                 ExprFunctionResultRule.CollectionOfScopedSource

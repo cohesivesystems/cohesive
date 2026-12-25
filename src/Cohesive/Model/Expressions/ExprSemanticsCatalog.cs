@@ -132,7 +132,10 @@ public enum ExprFunctionResultRule
     CollectionElement = 6,
 
     /// <summary>Retain the sole argument's type, shape and cardinality with required/non-null outer value guarantees.</summary>
-    PresentArgument = 7
+    PresentArgument = 7,
+
+    /// <summary>Return the contract of the sole scoped selector directly.</summary>
+    ScopedSelector = 8
 }
 
 /// <summary>One function argument evaluated with an explicit current-item scope.</summary>
@@ -140,7 +143,7 @@ public readonly record struct ExprScopedFunctionArgument
 {
     /// <summary>Creates scoped function-argument semantics.</summary>
     /// <param name="argumentIndex">Zero-based argument evaluated in the current-item scope.</param>
-    /// <param name="sourceArgumentIndex">Zero-based collection argument that supplies current items.</param>
+    /// <param name="sourceArgumentIndex">Zero-based argument supplying the collection elements or single object.</param>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="argumentIndex"/> or <paramref name="sourceArgumentIndex"/> is negative.
     /// </exception>
@@ -158,7 +161,7 @@ public readonly record struct ExprScopedFunctionArgument
     /// <summary>Zero-based scoped argument index.</summary>
     public int ArgumentIndex { get; }
 
-    /// <summary>Zero-based collection-source argument index.</summary>
+    /// <summary>Zero-based index of the current-item source.</summary>
     public int SourceArgumentIndex { get; }
 }
 
@@ -181,7 +184,7 @@ public sealed class ExprFunctionDefinition
     /// <exception cref="ArgumentException">
     /// <paramref name="id"/> or an ambient capability is empty, the arity is the default invalid value,
     /// an argument category is unsupported; scoped argument metadata is duplicated, circular, outside a bounded
-    /// arity contract, or sourced from a non-collection argument; fixed-result metadata is missing, ignored, or
+    /// arity contract, or sourced from an incompatible argument; fixed-result metadata is missing, ignored, or
     /// contradicts the declared result category; or result-rule metadata is internally inconsistent.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
@@ -263,6 +266,9 @@ public sealed class ExprFunctionDefinition
         if (ResultRule == ExprFunctionResultRule.CollectionElement
             && (Arity.Minimum != 1 || Arity.Maximum != 1 || FixedResult is not null))
             throw new ArgumentException("A collection-element result requires exactly one argument and no fixed result.", nameof(resultRule));
+        if (ResultRule == ExprFunctionResultRule.ScopedSelector
+            && (ScopedArguments.Length != 1 || FixedResult is not null || ResultCategory != ExprResultCategory.Any))
+            throw new ArgumentException("A scoped-selector result requires exactly one selector and no fixed result or category.", nameof(resultRule));
         if (ResultRule == ExprFunctionResultRule.FirstArgument)
         {
             if (Arity.Minimum < 1)
@@ -323,7 +329,7 @@ public sealed class ExprFunctionDefinition
             || scopedIndexes.Contains(argument.SourceArgumentIndex)))
         {
             throw new ArgumentException(
-                $"Function '{id.Value}' must source each scoped argument from an unscoped collection argument.",
+                $"Function '{id.Value}' must source each scoped argument from an unscoped argument.",
                 nameof(scopedArguments));
         }
         if (ScopedArguments.Any(argument =>
@@ -342,10 +348,12 @@ public sealed class ExprFunctionDefinition
             throw new ArgumentException($"Function '{id.Value}' has scoped argument metadata outside its maximum arity.", nameof(scopedArguments));
         }
         if (ScopedArguments.Any(argument =>
-                GetArgumentCategory(argument.SourceArgumentIndex) != ExprResultCategory.Collection))
+                GetArgumentCategory(argument.SourceArgumentIndex) != ExprResultCategory.Collection
+                && !(ResultRule == ExprFunctionResultRule.ScopedSelector
+                    && GetArgumentCategory(argument.SourceArgumentIndex) == ExprResultCategory.Object)))
         {
             throw new ArgumentException(
-                $"Function '{id.Value}' must declare every scoped argument source as a collection.",
+                $"Function '{id.Value}' requires a collection source or a single object for a scoped selector.",
                 nameof(scopedArguments));
         }
 
@@ -655,10 +663,14 @@ public sealed class ExprSemanticsCatalog
                     resultRule: ExprFunctionResultRule.Fixed,
                     fixedResult: decimalNumber,
                     scoped: [new(1, 0)]),
+                Function(ExprFunctionNames.WidenInt64, 1, 1, [ExprResultCategory.Integer],
+                    resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: int64),
                 // Parsing returns a value or fails; unlike an average over an empty collection it cannot be absent.
                 Function(ExprFunctionNames.ParseDecimal, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Numeric, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Decimal))),
                 Function(ExprFunctionNames.ParseInt32, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Int32))),
                 Function(ExprFunctionNames.ParseInt64, 1, 1, [ExprResultCategory.Text], resultCategory: ExprResultCategory.Integer, resultRule: ExprFunctionResultRule.Fixed, fixedResult: new(new ScalarTypeRef(ScalarTypeKind.Int64))),
+                Function(ExprFunctionNames.SelectMember, 2, 2, [ExprResultCategory.Object, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.ScopedSelector, scoped: [new(1, 0)]),
+                Function(ExprFunctionNames.ElementAt, 3, 3, [ExprResultCategory.Collection, ExprResultCategory.Integer, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.ScopedSelector, scoped: [new(2, 0)]),
                 Function(ExprFunctionNames.Single, 1, 1, [ExprResultCategory.Collection], resultRule: ExprFunctionResultRule.CollectionElement),
                 Function(ExprFunctionNames.Coalesce, 2, 2, [ExprResultCategory.Any, ExprResultCategory.Any], resultRule: ExprFunctionResultRule.FirstNonNullish),
                 Function(ExprFunctionNames.RequireValue, 1, 1, [ExprResultCategory.Any], resultRule: ExprFunctionResultRule.PresentArgument),
@@ -828,8 +840,27 @@ public static class ExprCapabilities
     /// <summary>Creates the operation capability for a binary operator.</summary>
     /// <param name="operator">Binary operator.</param>
     /// <returns>The stable binary-operation capability.</returns>
-    public static ExprCapabilityId ForBinary(BinaryOperator @operator) =>
-        new($"expr.operator.binary.{BinaryName(@operator)}");
+    public static ExprCapabilityId ForBinary(BinaryOperator @operator)
+    {
+        // Keep each known identifier a compile-time constant on the evaluator's hot path.
+        const string prefix = "expr.operator.binary.";
+        return new(@operator switch
+        {
+            BinaryOperator.Eq => prefix + "eq",
+            BinaryOperator.Ne => prefix + "ne",
+            BinaryOperator.Gt => prefix + "gt",
+            BinaryOperator.Ge => prefix + "ge",
+            BinaryOperator.Lt => prefix + "lt",
+            BinaryOperator.Le => prefix + "le",
+            BinaryOperator.And => prefix + "and",
+            BinaryOperator.Or => prefix + "or",
+            BinaryOperator.Add => prefix + "add",
+            BinaryOperator.Sub => prefix + "sub",
+            BinaryOperator.Mul => prefix + "mul",
+            BinaryOperator.Div => prefix + "div",
+            _ => prefix + "unknown." + ((int)@operator).ToString(CultureInfo.InvariantCulture)
+        });
+    }
 
     /// <summary>Creates the operation capability for an aggregate operator.</summary>
     /// <param name="operator">Aggregate operator.</param>
@@ -840,23 +871,6 @@ public static class ExprCapabilities
     static string UnaryName(UnaryOperator @operator) => @operator switch
     {
         UnaryOperator.Not => "not",
-        _ => $"unknown.{((int)@operator).ToString(CultureInfo.InvariantCulture)}"
-    };
-
-    static string BinaryName(BinaryOperator @operator) => @operator switch
-    {
-        BinaryOperator.Eq => "eq",
-        BinaryOperator.Ne => "ne",
-        BinaryOperator.Gt => "gt",
-        BinaryOperator.Ge => "ge",
-        BinaryOperator.Lt => "lt",
-        BinaryOperator.Le => "le",
-        BinaryOperator.And => "and",
-        BinaryOperator.Or => "or",
-        BinaryOperator.Add => "add",
-        BinaryOperator.Sub => "sub",
-        BinaryOperator.Mul => "mul",
-        BinaryOperator.Div => "div",
         _ => $"unknown.{((int)@operator).ToString(CultureInfo.InvariantCulture)}"
     };
 

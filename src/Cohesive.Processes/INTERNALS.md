@@ -213,6 +213,65 @@ return `ProcessCancellationAcknowledgement` for the cancelled attempt. Mutable a
 reacquired inside the child through ordinary canonical operations. Nested declarations and protocols for a
 different root input type are rejected at the source site.
 
+A [parallel compensation group](README.md#reverse-independent-effects-together) lowers to
+an ordinary fork, an all-join and a choice. A `RequestProcessNode` with `settledResult`
+defines one nullable binding on every outgoing edge. A validated committed result
+supplies the concrete value. Definitive refusal supplies null. An unresolved request
+has no edge to the join. Targets must advertise `settledRequestResult`. Existing
+request nodes omit the field and require no new guarantee.
+
+On group refusal, `/partial/` nodes check each receipt before dispatch. On later
+failure, `/compensate/` nodes form a second fork and join. Both paths keep all prior
+dependencies until the relevant acknowledgements arrive. The group participates as
+one registration in the enclosing scope. For graph-size diagnostics its width equals
+the number of branches, including in a child scope transferred to a parent.
+
+Scoped request nodes carry `ProcessCompensationSite`. Forward sites retain root
+and declaring child identities. Each corrective site points to one forward node.
+Validation checks that the corrective payload actually reads that node's result
+binding and that all exits agree on the correction contract. Compilation retains
+the validated successors and correction protocols only for annotated plans.
+Inspection walks successors from live tokens to establish structural eligibility
+across ordinary waits. It never evaluates a guard or dispatches work.
+
+The inspector joins an emitted wait to the consumed reply via the wait registration,
+request emission, winning input and outcome branch. A shared partial sweep may start
+on refusal and continue after cancellation. `IssuedDuringCancellation` records that
+distinction at issuance, including across a restart. It defaults to false and is
+omitted in that case. The optional durable operation ledger adds resolution evidence
+without replacing the winning reply as the authority for commitment.
+
+Compensation metadata participates in the definition fingerprint. Give changed
+definitions a new revision and retain the original plan for existing attempts.
+Unannotated requests omit the optional site. Inspection never guesses associations
+from generated IDs, contract names, payloads or timestamps.
+
+For a scope whose effects have typed corrections, use
+[`CompensateOnCancellation`](README.md#cancel-a-shipment-with-confirmed-receipts).
+Each request outcome declares a normal continuation and an optional `onCancellation`
+continuation. The compiler requires complete coverage and the `receiptCancellation`
+interpreter guarantee. Existing definitions omit this member.
+
+For a cancellable group the all-join owns a single `onCancellation` route and a role.
+Targets must also advertise `parallelReceiptCancellation`. Each member settles one
+request directly at that join. The fork must permit all branches to start within
+one activation so a deferred-admission cut cannot leave an empty set of waits.
+A ready forward member with no emission binds absence
+without fabricating a provider reply. An emitted member must settle against its original
+identity. The join selects recovery only after every member reaches the barrier.
+A correction group runs every member even while cancelling. A partial sweep shares
+its requests with the ordinary refusal path and switches only its remaining suffix.
+
+Acceptance retains the causal command, active requests and attempt in the continuation.
+During `Compensating`, the durable store admits only outstanding emissions.
+For a sequential step a reply selects
+one edge after normal contract validation. A late success binds its own receipt before
+undoing the current request. A refusal skips that correction. Both paths share the
+remaining reversals for earlier confirmed effects. For N consecutive paired effects,
+cancellation adds N late-receipt corrections and N − 1 shared corrections. Returning
+through that path closes control as `Cancelled`. Failure closes it as `CancellationFailed`.
+No additional scheduler or persisted stack is involved.
+
 Typed Request protocols can also project heterogeneous terminal outcomes into an ordinary closed C# family:
 
 ```csharp
@@ -348,10 +407,51 @@ diagnostics.
 
 The synchronous `IProcessReferenceHost` remains the evidence port used by the pure reducer. Infrastructure that
 performs naturally asynchronous work implements `IAsyncProcessReferenceHost` and invokes the same semantic
-authority through `ProcessReferenceInterpreter.ActivateAsync`. That driver suspends on an unmaterialized exact
-host occurrence, awaits physical execution with `OperationContext` cancellation, retains the evidence by
-continuation/attempt/activation/token/node/occurrence, and re-enters the unchanged synchronous reducer. Physical
+authority through `ProcessReferenceInterpreter.ActivateAsync`. One invocation owns one reducer. The driver awaits each
+host occurrence with `OperationContext` cancellation before applying its evidence and advancing that token.
+The scheduler retains its position across the await, so an activation with N host calls executes its prefix
+once instead of rebuilding it N times. Read policies remain scoped to the read occurrence. Neither the
+suspended reducer nor its callbacks enter canonical state. Physical
 cancellation returns no partial Process decision and is distinct from authored semantic cancellation.
+
+Each reducer and each continuation validation pass owns its expression binding index and resolvers.
+Every expression checks the supplied bindings and applies any partition-local override. The index is
+cleared on success and failure before another token or host call can run. Only its capacity is retained
+until the end of the activation or validation pass. Compiled plans never own mutable evaluation state.
+
+For a single ready token the scheduler uses that token directly, then checks for newly created work.
+Multiple tokens still execute from an ordinal snapshot. The compiled plan indexes canonical node positions
+once. It lazily retains immutable source references for reached nodes so trace events and diagnostics
+share the document's attribution. Two documents with the same semantic fingerprint may have different
+source maps, so this data stays with the exact plan. Concurrent first use may resolve a node more than
+once before publishing one result. No activation data or host outcomes are cached.
+
+Ordinary reference interpretation and durable execution construct every trace event eagerly. Local
+events share an empty immutable set of interaction fields. An event carrying any such field owns an
+additional record, including when the combination is invalid and must be diagnosed.
+
+Each ephemeral attempt owns a private immutable dictionary builder for operation outcomes.
+The executor freezes it when publishing a result or interruption. Only a retried failed read
+can replace an entry. A pending unconfirmed write is removed before reporting interruption.
+An activation without optional admission or cancellation observations needs no grouping or
+sorting. Fork and partition counters are created on the first admission. The v1 token derivation
+still hashes the same length-prefixed UTF-8 bytes, using bounded stack storage for short inputs.
+
+The ephemeral executor records each event as it occurs. A compiled plan can share immutable
+metadata for a prefix of up to 32 entries, indexed by position. Each position can hold four immutable
+alternatives, allowing an early exit and the successful path to share storage. A decision records
+the observed selection in two bits per event.
+The decision retains its own token and prefix length. Only node entry, branch selection, operation
+completion, advancement and terminal events qualify, with exact matches on all non-token fields.
+A fifth variant, token change, complete event or size limit sends the rest of that decision to
+private blocks. The shared metadata contains no activation, token, interaction or receipt.
+Sequence follows append order. Definition, continuation and activation come from the decision.
+Events carrying interactions or protected receipts are captured as complete records.
+The first read of `ProcessActivationDecision.Evidence` expands the public trace once and releases
+the blocks. Copies and concurrent readers share that result. Expansion needs no plan, host,
+transaction, clock or reducer. This saves allocations when callers only consume the outcome.
+Callers reading every trace pay for both the compact entries and expansion. The public event
+shape, projection, checkpoint encoding and trace ordering stay the same.
 
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:
 

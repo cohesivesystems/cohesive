@@ -92,6 +92,15 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve durable Request dispatch, recovery, arbitration, reconciliation, and terminal obligations.</summary>
     public static ProcessInterpreterRequirementKey DurableRequestRecovery { get; } = Guarantee("durableRequestRecovery");
 
+    /// <summary>Bind a typed nullable result from a definitively settled request.</summary>
+    public static ProcessInterpreterRequirementKey SettledRequestResult { get; } = Guarantee("settledRequestResult");
+
+    /// <summary>Drain all issued siblings and select the declared cancellation exit at an all-join.</summary>
+    public static ProcessInterpreterRequirementKey ParallelReceiptCancellation { get; } = Guarantee("parallelReceiptCancellation");
+
+    /// <summary>Settle a pending receipt and follow its declared cancellation continuation before closing control.</summary>
+    public static ProcessInterpreterRequirementKey ReceiptCancellation { get; } = Guarantee("receiptCancellation");
+
     /// <summary>Preserve external-effect identity and require idempotency or authored reconciliation when delivery repeats.</summary>
     public static ProcessInterpreterRequirementKey ExternalEffectDelivery { get; } = Guarantee("externalEffectDelivery");
 
@@ -113,8 +122,23 @@ public static class ProcessInterpreterGuarantees
     /// <summary>Preserve an explicitly requested whole-definition atomic scope.</summary>
     public static ProcessInterpreterRequirementKey WholeDefinitionAtomicity { get; } = Guarantee("wholeDefinitionAtomicity");
 
+    /// <summary>Explicitly selected atomic invocations can continue with their declared rejection outcomes.</summary>
+    public static ProcessInterpreterRequirementKey TypedTransitionRejection { get; } = Guarantee("typedTransitionRejection");
+
     /// <summary>Retain observational read attempts, deadlines and final evidence across restart.</summary>
     public static ProcessInterpreterRequirementKey DurableReadProgress { get; } = Guarantee("durableReadProgress");
+
+    /// <summary>Persist a checkpoint before allowing execution past its durable boundary.</summary>
+    public static ProcessInterpreterRequirementKey CheckpointPersistence { get; } = Guarantee("checkpointPersistence");
+
+    /// <summary>Restore the exact retained continuation, values and occurrence identities after worker loss.</summary>
+    public static ProcessInterpreterRequirementKey ContinuationRestoration { get; } = Guarantee("continuationRestoration");
+
+    /// <summary>Resolve an entity mutation committed before checkpointing through its atomic transition receipt.</summary>
+    public static ProcessInterpreterRequirementKey TransitionReceiptReplay { get; } = Guarantee("transitionReceiptReplay");
+
+    /// <summary>Serialize fresh transition effects with ownership takeover so stale workers cannot commit them.</summary>
+    public static ProcessInterpreterRequirementKey TransitionEffectFencing { get; } = Guarantee("transitionEffectFencing");
 
     /// <summary>Every guarantee that a compiled Process inventory can currently demand.</summary>
     public static ImmutableArray<ProcessInterpreterRequirementKey> All { get; } =
@@ -126,13 +150,21 @@ public static class ProcessInterpreterGuarantees
         InputAdmissionAndDisposition,
         LifecycleControl,
         DurableRequestRecovery,
+        ReceiptCancellation,
+        ParallelReceiptCancellation,
+        SettledRequestResult,
         ExternalEffectDelivery,
         ForkJoinChildLineage,
         BoundedWorkAndRecurrence,
         DefinitionAndWorkerEvolution,
         StatusTraceAndExplain,
         SensitiveAndOversizedPayloads,
-        WholeDefinitionAtomicity
+        WholeDefinitionAtomicity,
+        TypedTransitionRejection,
+        CheckpointPersistence,
+        ContinuationRestoration,
+        TransitionReceiptReplay,
+        TransitionEffectFencing
     ];
 
     /// <summary>Whether a key names one guarantee in the current compiler-owned catalog.</summary>
@@ -333,11 +365,18 @@ public static class ProcessInterpreterRequirementCollector
             plan.Definition.Nodes.Where(static node => node is EvaluateRelationProcessNode { Policy.Progress: ProcessReadProgress.Durable }));
 
         var allNodes = plan.Definition.Nodes.Select(static node => node.Id).ToImmutableArray();
+        foreach (var guarantee in plan.Options.RequiredGuarantees) Add(guarantee, allNodes);
+        AddWhen(ProcessInterpreterGuarantees.CheckpointPersistence,
+            plan.Definition.Nodes.Where(static node => node is DurableCutProcessNode or RepeatAcrossActivationProcessNode));
+        AddWhen(ProcessInterpreterGuarantees.ContinuationRestoration,
+            plan.Definition.Nodes.Where(static node => node is DurableCutProcessNode or RepeatAcrossActivationProcessNode));
         Add(ProcessInterpreterGuarantees.ExactDefinitionPinning, allNodes);
         Add(ProcessInterpreterGuarantees.StableExecutionIdentity, allNodes);
         Add(ProcessInterpreterGuarantees.DeterministicReplay, allNodes);
         if (lifetime == ProcessExecutionLifetime.Durable)
         {
+            Add(ProcessInterpreterGuarantees.CheckpointPersistence, allNodes);
+            Add(ProcessInterpreterGuarantees.ContinuationRestoration, allNodes);
             Add(ProcessInterpreterGuarantees.LifecycleControl, allNodes);
             Add(ProcessInterpreterGuarantees.DefinitionAndWorkerEvolution, allNodes);
         }
@@ -357,6 +396,15 @@ public static class ProcessInterpreterRequirementCollector
                 or InvokeProcessProcessNode
                 or ForEachPartitionProcessNode
                 or CancellationFinalizerProcessNode));
+
+        AddWhen(ProcessInterpreterGuarantees.SettledRequestResult,
+            plan.Definition.Nodes.Where(static node => node is RequestProcessNode { SettledResult: not null }));
+
+        AddWhen(ProcessInterpreterGuarantees.ParallelReceiptCancellation,
+            plan.Definition.Nodes.OfType<JoinProcessNode>().Where(join => join.OnCancellation != null));
+
+        AddWhen(ProcessInterpreterGuarantees.ReceiptCancellation,
+            plan.Definition.Nodes.Where(node => plan.HasCancellationRoute(node.Id)));
 
         var externalNodes = plan.EffectSummary.Effects
             .Where(static effect => effect.Kind == ProcessEffectKind.ExternalInteraction)
@@ -380,6 +428,9 @@ public static class ProcessInterpreterRequirementCollector
             plan.Definition.Nodes.Where(static node => node is ForkProcessNode
                 or ForEachPartitionProcessNode
                 or RepeatAcrossActivationProcessNode));
+
+        AddWhen(ProcessInterpreterGuarantees.TypedTransitionRejection,
+            plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>().Where(static n => n.ReturnRejection));
 
         if (plan.Options.AtomicScope == ProcessAtomicScopeDemand.WholeDefinition)
         {

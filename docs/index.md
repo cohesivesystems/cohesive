@@ -17,6 +17,8 @@ their projections to express and calibrate intent, understand change, and judge 
 Compilers, interpreters, and agents project that meaning across execution, validation, verification,
 documentation, migration, and operations.
 
+[Find SDK capabilities offline](../src/Cohesive.Sdk.Cli/README.md) by goal, package or symbol.
+
 The repository root [README](../README.md) is the package and contributor entry point. Package
 READMEs describe implemented APIs close to their source. The documents below explain the system-wide
 vision, semantic contracts, language relationships, representative use cases, and conformance
@@ -37,6 +39,7 @@ expectations.
 | Which Execution Kernel behavior exists today? | [Execution Kernel compatibility](EXECUTION_KERNEL_COMPATIBILITY.md) | Implementation compatibility inventory |
 | How do I adopt, execute, observe, and migrate to the canonical kernel? | [Execution Kernel adoption guide](EXECUTION_KERNEL_GUIDE.md) | Source-backed implementation guide and executable examples |
 | How do I use deterministic data, seeding, scenarios, and replay as one assurance spine? | [Simulation adoption and agentic assurance](../src/Cohesive.Simulation/docs/adoption-and-assurance.md) | Alpha adoption and evidence guide |
+| How can a coding agent inspect and check exported Cohesive semantics? | [Development MCP](../src/adapters/Cohesive.Adapters.Mcp.Development/README.md) | Setup, nine-tool reference, own-project integration and troubleshooting |
 | How is index synchronization operated? | [Index synchronization runbook](INDEX_SYNC_RUNBOOK.md) | Operational procedure |
 
 ## Sources of authority

@@ -75,6 +75,7 @@ public sealed class ProcessesContractProjectionTests
         Assert.Contains("nodes: ProcessNode[];", text, StringComparison.Ordinal);
         Assert.Contains("export type ProcessNode =", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'invokeTransition';", text, StringComparison.Ordinal);
+        Assert.Contains("returnRejection?: boolean;", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'cancellationFinalizer';", text, StringComparison.Ordinal);
         Assert.Contains("readonly $node: 'return';", text, StringComparison.Ordinal);
         Assert.Contains("export type ProcessAwaitClause =", text, StringComparison.Ordinal);
@@ -102,6 +103,7 @@ public sealed class ProcessesContractProjectionTests
         Assert.Contains("export interface NormalizedExecutionTraceEvent", text, StringComparison.Ordinal);
         Assert.Contains("processOccurrence?: ProcessTraceOccurrenceEvidence | null;", text, StringComparison.Ordinal);
         Assert.Contains("requestOutcome?: RequestTerminalOutcomeId | null;", text, StringComparison.Ordinal);
+        Assert.Contains("settledResult?: ProcessOutputBinding | null;", text, StringComparison.Ordinal);
         Assert.Contains("export interface ProcessTraceOccurrenceEvidence", text, StringComparison.Ordinal);
         Assert.Contains("continuation?: ProcessContinuationIdentity | null;", text, StringComparison.Ordinal);
         Assert.Contains(

@@ -10,30 +10,28 @@ namespace Cohesive.Transitions.Model;
 /// </summary>
 internal sealed class EntityStateInterpreter
 {
-    static readonly ConditionalWeakTable<EntityDefinition, CompiledEntityPlan> PlanByEntityDefinition = [];
-
+    // Only immutable definition metadata is shared. Every evaluation owns its input
+    // view and, when needed, its computed values.
+    static readonly ConditionalWeakTable<EntityDefinition, EntityStateInterpreter> ByDefinition = [];
     readonly EntityDefinition entityDefinition;
-    readonly Dictionary<string, FieldDefinition> fieldByIdentity;
-    readonly IReadOnlyList<FieldDefinition> fieldsByOrdinal;
-    readonly IReadOnlyDictionary<string, int> ordinalByFieldName;
-    readonly IReadOnlyList<FieldDefinition> requiredFields;
-    readonly IReadOnlyList<FieldDefinition> computedFields;
+    readonly Dictionary<string, FieldDefinition> fieldByIdentity = new(StringComparer.Ordinal);
+    readonly FieldDefinition[] requiredFields;
+    readonly FieldDefinition[] computedFields;
     readonly PortableExpressionReferenceEvaluator expressionEvaluator = new(
         TransitionExpressionLanguage.Capabilities,
         interpreterName: "entity-state interpreter");
 
-    /// <summary>
-    /// Creates a runtime interpreter for the supplied entity definition.
-    /// </summary>
-    public EntityStateInterpreter(EntityDefinition entityDefinition)
+    public static EntityStateInterpreter For(EntityDefinition definition) =>
+        ByDefinition.GetValue(definition, static entity => new(entity));
+
+    EntityStateInterpreter(EntityDefinition definition)
     {
-        this.entityDefinition = Guard.RequireNotNull(entityDefinition);
-        var compiledPlan = PlanByEntityDefinition.GetValue(this.entityDefinition, static x => CompiledEntityPlan.Build(x));
-        fieldByIdentity = compiledPlan.FieldByIdentity;
-        fieldsByOrdinal = compiledPlan.FieldsByOrdinal;
-        ordinalByFieldName = compiledPlan.OrdinalByFieldName;
-        requiredFields = compiledPlan.RequiredFields;
-        computedFields = compiledPlan.ComputedFields;
+        entityDefinition = definition;
+        foreach (var field in definition.Fields)
+            fieldByIdentity[field.Name.Value] = field;
+        requiredFields = [.. definition.Fields.Where(static field => field.Presence == FieldPresence.Required)];
+        computedFields = [.. definition.Fields.Where(static field =>
+            field.Mutability == FieldMutability.Computed && field.Compute is not null)];
     }
 
     /// <summary>
@@ -46,15 +44,31 @@ internal sealed class EntityStateInterpreter
         ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
         ArgumentNullException.ThrowIfNull(state);
 
-        var mutableState = CreateMutableState(entityId: entityId, state: state);
-        var context = new EvaluationContext(
-            EntityId: entityId,
-            FieldByIdentity: fieldByIdentity,
-            State: mutableState);
-        EnsureComputedFieldsMatch(entityId: entityId, context: context);
-        EnsureRequiredFieldPresence(entityId: entityId, stateByFieldName: mutableState);
+        var context = ReadState(entityId, state.Fields);
+        if (computedFields.Length != 0)
+            context = new(entityId, ComputeFields(context, verify: true));
+        EnsureRequiredFieldPresence(context);
         EnsureFieldConstraints(entityId: entityId, context: context);
         EnsureEntityInvariants(entityId: entityId, context: context);
+        if (entityDefinition.Machine is { } machine)
+        {
+            var observation = PortableExpressionValue.FromObservation(ObservationValue.FromObject(state.Fields));
+            try
+            {
+                _ = machine.Classify(expressionEvaluator, new PortableExpressionEvaluationContext.Callbacks
+                {
+                    Binding = binding => binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
+                        ? observation : throw new InvalidOperationException("Classification cannot read a command binding."),
+                    Field = (binding, path) => binding is null || binding == Cohesive.Transitions.IR.TransitionBindingIds.Observation
+                        ? observation.Project(path) : throw new InvalidOperationException("Classification cannot read a command binding."),
+                    Parameter = _ => throw new InvalidOperationException("Classification cannot read invocation parameters.")
+                });
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new SemanticRuleViolationException(error.Message);
+            }
+        }
     }
 
     internal EntityState NormalizeState(string entityId, EntityState state)
@@ -62,69 +76,38 @@ internal sealed class EntityStateInterpreter
         ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
         ArgumentNullException.ThrowIfNull(state);
 
-        if (computedFields.Count == 0)
+        if (computedFields.Length == 0)
             return state;
 
-        var mutableState = CreateMutableState(entityId: entityId, state: state);
-        var context = new EvaluationContext(
-            EntityId: entityId,
-            FieldByIdentity: fieldByIdentity,
-            State: mutableState);
-        ApplyComputedFields(entityId: entityId, context: context);
-        return mutableState.ToEntityState(state.Version);
+        var values = ComputeFields(ReadState(entityId, state.Fields), verify: false);
+        return entityDefinition.CreateState(entityId, values, state.Version, state.Lineage);
     }
 
-    internal IReadOnlyDictionary<string, ObservationValue> NormalizeStateValues(
-        string entityId,
-        IReadOnlyDictionary<string, ObservationValue> values)
+    internal ObservationValue NormalizeStateValues(string entityId, ObservationValue value)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(entityId);
-        ArgumentNullException.ThrowIfNull(values);
+        if (computedFields.Length == 0)
+            return value;
 
-        if (computedFields.Count == 0)
-            return values;
-
-        var mutableState = CreateMutableState(entityId, values);
-        var context = new EvaluationContext(
-            EntityId: entityId,
-            FieldByIdentity: fieldByIdentity,
-            State: mutableState);
-        ApplyComputedFields(entityId: entityId, context: context);
-        return mutableState.ToValues();
+        return ObservationValue.FromOwnedObject(ComputeFields(ReadState(entityId, value.Fields!), verify: false));
     }
 
-    MutableStateBuffer CreateMutableState(string entityId, EntityState state)
+    EvaluationContext ReadState(string entityId, IReadOnlyDictionary<string, ObservationValue> values)
     {
-        return new(
-            entityId: entityId,
-            entityDefinition: entityDefinition,
-            state: state,
-            fieldsByOrdinal: fieldsByOrdinal,
-            ordinalByFieldName: ordinalByFieldName
-            );
+        foreach (var (name, _) in values)
+        {
+            if (!fieldByIdentity.ContainsKey(name))
+                throw new SemanticRuleViolationException(
+                    $"State for entity '{entityId}' contains unknown field '{name}' for entity type '{entityDefinition.Name.Value}'.");
+        }
+        return new(entityId, values);
     }
 
-    MutableStateBuffer CreateMutableState(
-        string entityId,
-        IReadOnlyDictionary<string, ObservationValue> values)
-    {
-        return new(
-            entityId: entityId,
-            entityDefinition: entityDefinition,
-            values: values,
-            fieldsByOrdinal: fieldsByOrdinal,
-            ordinalByFieldName: ordinalByFieldName);
-    }
-
-    void EnsureRequiredFieldPresence(string entityId, MutableStateBuffer stateByFieldName)
+    void EnsureRequiredFieldPresence(EvaluationContext context)
     {
         foreach (var field in requiredFields)
         {
-            if (!stateByFieldName.TryGetValue(field.Name.Value, out var value)
-                || value.Kind == ObservationValueKind.Undefined)
-            {
-                throw new SemanticRuleViolationException($"Entity '{entityId}' is missing required field '{field.Name.Value}'.");
-            }
+            if (context.Read(field).Kind == ObservationValueKind.Undefined)
+                throw new SemanticRuleViolationException($"Entity '{context.EntityId}' is missing required field '{field.Name.Value}'.");
         }
     }
 
@@ -146,34 +129,26 @@ internal sealed class EntityStateInterpreter
         }
     }
 
-    void ApplyComputedFields(string entityId, EvaluationContext context)
+    Dictionary<string, ObservationValue> ComputeFields(EvaluationContext source, bool verify)
     {
+        // Later computations see earlier results, including their canonical value
+        // representation. Never write through to a caller's snapshot.
+        var values = new Dictionary<string, ObservationValue>(entityDefinition.Fields.Length, StringComparer.Ordinal);
+        foreach (var field in entityDefinition.Fields)
+            values[field.Name.Value] = source.Read(field);
+
+        var context = new EvaluationContext(source.EntityId, values);
         foreach (var field in computedFields)
         {
-            var compute = field.Compute!;
-            var computedValue = Evaluate(expression: compute.Expression, context: context);
-            EnsureFieldValueMatchesType(entityId: entityId, field: field, value: computedValue, context: $"computed field '{field.Name.Value}'");
-            context.State.Set(field.Name.Value, computedValue);
-        }
-    }
-
-    void EnsureComputedFieldsMatch(string entityId, EvaluationContext context)
-    {
-        foreach (var field in computedFields)
-        {
-            var compute = field.Compute!;
-            var expectedValue = Evaluate(expression: compute.Expression, context: context);
-            EnsureFieldValueMatchesType(entityId: entityId, field: field, value: expectedValue, context: $"computed field '{field.Name.Value}'");
-
-            if (!context.State.TryGetValue(field.Name.Value, out var actualValue)
-                || !ObservationValue.DeepEquals(actualValue, expectedValue))
-            {
+            var expected = Evaluate(field.Compute!.Expression, context);
+            EnsureFieldValueMatchesType(source.EntityId, field, expected, $"computed field '{field.Name.Value}'");
+            if (verify && !ObservationValue.DeepEquals(context.Read(field), expected))
                 throw new SemanticRuleViolationException(
-                    $"Computed field '{field.Name.Value}' on entity '{entityId}' does not match its compute expression.");
-            }
+                    $"Computed field '{field.Name.Value}' on entity '{source.EntityId}' does not match its compute expression.");
 
-            context.State.Set(field.Name.Value, expectedValue);
+            values[field.Name.Value] = expected;
         }
+        return values;
     }
 
     void EnsureEntityInvariants(string entityId, EvaluationContext context)
@@ -238,12 +213,12 @@ internal sealed class EntityStateInterpreter
         {
             return expressionEvaluator.Evaluate(
                     expression,
-                    new()
+                    new PortableExpressionEvaluationContext.Callbacks
                     {
-                        ResolveBinding = binding => throw new SemanticRuleViolationException(
+                        Binding = binding => throw new SemanticRuleViolationException(
                             $"Entity-state expression cannot resolve binding '{binding.Value}'."),
-                        ResolveField = (binding, path) => ResolveField(context, binding, path),
-                        ResolveParameter = parameter => throw new SemanticRuleViolationException(
+                        Field = (binding, path) => ResolveField(context, binding, path),
+                        Parameter = parameter => throw new SemanticRuleViolationException(
                             $"Entity-state expression cannot resolve parameter '{parameter}'.")
                     })
                 .RequireObservation("entity-state expression");
@@ -255,7 +230,7 @@ internal sealed class EntityStateInterpreter
         }
     }
 
-    static PortableExpressionValue ResolveField(
+    PortableExpressionValue ResolveField(
         EvaluationContext context,
         ValueBindingId? binding,
         FieldPath path)
@@ -272,14 +247,13 @@ internal sealed class EntityStateInterpreter
             throw new SemanticRuleViolationException(
                 $"Entity-state expression on entity '{context.EntityId}' has invalid field path '{path}'.");
         }
-        if (!context.FieldByIdentity.TryGetValue(fieldIdentity, out var field)
-            || !context.State.TryGetValue(field.Name.Value, out var value))
+        if (!fieldByIdentity.TryGetValue(fieldIdentity, out var field))
         {
             throw new SemanticRuleViolationException(
                 $"Entity-state expression on entity '{context.EntityId}' references unknown field '{fieldIdentity}'.");
         }
 
-        return PortableExpressionValue.FromObservation(value).Project(path, startIndex: 1);
+        return PortableExpressionValue.FromObservation(context.Read(field)).Project(path, startIndex: 1);
     }
 
     static bool AsBoolean(ObservationValue value, string context)
@@ -296,195 +270,11 @@ internal sealed class EntityStateInterpreter
         }
     }
 
-    sealed class CompiledEntityPlan
+    readonly record struct EvaluationContext(string EntityId, IReadOnlyDictionary<string, ObservationValue> Fields)
     {
-        CompiledEntityPlan(
-            Dictionary<string, FieldDefinition> fieldByIdentity,
-            FieldDefinition[] fieldsByOrdinal,
-            Dictionary<string, int> ordinalByFieldName,
-            FieldDefinition[] requiredFields,
-            FieldDefinition[] computedFields)
-        {
-            FieldByIdentity = fieldByIdentity;
-            FieldsByOrdinal = fieldsByOrdinal;
-            OrdinalByFieldName = ordinalByFieldName;
-            RequiredFields = requiredFields;
-            ComputedFields = computedFields;
-        }
-
-        public Dictionary<string, FieldDefinition> FieldByIdentity { get; }
-
-        public FieldDefinition[] FieldsByOrdinal { get; }
-
-        public Dictionary<string, int> OrdinalByFieldName { get; }
-
-        public FieldDefinition[] RequiredFields { get; }
-
-        public FieldDefinition[] ComputedFields { get; }
-
-        public static CompiledEntityPlan Build(EntityDefinition entityDefinition)
-        {
-            Dictionary<string, FieldDefinition> fieldByIdentity = new(StringComparer.Ordinal);
-            foreach (var field in entityDefinition.Fields)
-                fieldByIdentity[field.Name.Value] = field;
-
-            var fieldsByOrdinal = entityDefinition.Fields.ToArray();
-            Dictionary<string, int> ordinalByFieldName = new(StringComparer.Ordinal);
-            for (var index = 0; index < fieldsByOrdinal.Length; index++)
-                ordinalByFieldName[fieldsByOrdinal[index].Name.Value] = index;
-
-            return new(
-                fieldByIdentity,
-                fieldsByOrdinal,
-                ordinalByFieldName,
-                [.. fieldsByOrdinal.Where(static field => field.Presence == FieldPresence.Required)],
-                [.. fieldsByOrdinal.Where(static field =>
-                    field.Mutability == FieldMutability.Computed && field.Compute is not null)]);
-        }
+        // Declared but omitted fields read as null in entity expressions. An explicit
+        // undefined value must remain distinguishable for presence validation.
+        internal ObservationValue Read(FieldDefinition field) =>
+            Fields.TryGetValue(field.Name.Value, out var value) ? value : ObservationValue.Null;
     }
-
-    sealed class MutableStateBuffer
-    {
-        static readonly ObservationValue NullValue = ObservationValue.Null;
-
-        readonly string entityId;
-        readonly EntityDefinition entityDefinition;
-        readonly EntityStateLineage? lineage;
-        readonly IReadOnlyList<FieldDefinition> fieldsByOrdinal;
-        readonly IReadOnlyDictionary<string, int> ordinalByFieldName;
-        readonly ObservationValue[] originalByOrdinal;
-        readonly bool[] hasOriginalByOrdinal;
-        readonly ObservationValue[] dirtyByOrdinal;
-        readonly bool[] hasDirtyByOrdinal;
-
-        public MutableStateBuffer(
-            string entityId,
-            EntityDefinition entityDefinition,
-            EntityState state,
-            IReadOnlyList<FieldDefinition> fieldsByOrdinal,
-            IReadOnlyDictionary<string, int> ordinalByFieldName
-            )
-            : this(
-                entityId,
-                entityDefinition,
-                state.Fields,
-                fieldsByOrdinal,
-                ordinalByFieldName,
-                state.Lineage)
-        {
-        }
-
-        public MutableStateBuffer(
-            string entityId,
-            EntityDefinition entityDefinition,
-            IReadOnlyDictionary<string, ObservationValue> values,
-            IReadOnlyList<FieldDefinition> fieldsByOrdinal,
-            IReadOnlyDictionary<string, int> ordinalByFieldName)
-            : this(
-                entityId,
-                entityDefinition,
-                values,
-                fieldsByOrdinal,
-                ordinalByFieldName,
-                lineage: null)
-        {
-        }
-
-        MutableStateBuffer(
-            string entityId,
-            EntityDefinition entityDefinition,
-            IReadOnlyDictionary<string, ObservationValue> values,
-            IReadOnlyList<FieldDefinition> fieldsByOrdinal,
-            IReadOnlyDictionary<string, int> ordinalByFieldName,
-            EntityStateLineage? lineage)
-        {
-            ArgumentNullException.ThrowIfNull(values);
-            this.entityId = Guard.RequireNotNullOrWhiteSpace(entityId);
-            this.entityDefinition = Guard.RequireNotNull(entityDefinition);
-            this.lineage = lineage;
-            this.fieldsByOrdinal = Guard.RequireNotNull(fieldsByOrdinal);
-            this.ordinalByFieldName = Guard.RequireNotNull(ordinalByFieldName);
-
-            var count = this.fieldsByOrdinal.Count;
-            originalByOrdinal = new ObservationValue[count];
-            hasOriginalByOrdinal = new bool[count];
-            dirtyByOrdinal = new ObservationValue[count];
-            hasDirtyByOrdinal = new bool[count];
-
-            foreach (var (name, value) in values)
-            {
-                if (!this.ordinalByFieldName.TryGetValue(name, out var ordinal))
-                {
-                    throw new SemanticRuleViolationException(
-                        $"State for entity '{entityId}' contains unknown field '{name}' for entity type '{this.entityDefinition.Name.Value}'.");
-                }
-
-                originalByOrdinal[ordinal] = value;
-                hasOriginalByOrdinal[ordinal] = true;
-            }
-        }
-
-        public bool TryGetValue(string fieldName, out ObservationValue value)
-        {
-            if (!ordinalByFieldName.TryGetValue(fieldName, out var ordinal))
-            {
-                value = default;
-                return false;
-            }
-
-            if (hasDirtyByOrdinal[ordinal])
-            {
-                value = dirtyByOrdinal[ordinal];
-                return true;
-            }
-
-            value = hasOriginalByOrdinal[ordinal]
-                ? originalByOrdinal[ordinal]
-                : NullValue;
-            return true;
-        }
-
-        public void Set(string fieldName, ObservationValue value)
-        {
-            if (!ordinalByFieldName.TryGetValue(fieldName, out var ordinal))
-                throw new KeyNotFoundException($"State does not contain field '{fieldName}'.");
-
-            dirtyByOrdinal[ordinal] = value;
-            hasDirtyByOrdinal[ordinal] = true;
-        }
-
-        public EntityState ToEntityState(long version)
-        {
-            var values = ToValues();
-            return lineage is null
-                ? entityDefinition.CreateState(entityId, values, version)
-                : entityDefinition.CreateState(entityId, values, version, lineage);
-        }
-
-        public IReadOnlyDictionary<string, ObservationValue> ToValues()
-        {
-            Dictionary<string, ObservationValue> values = new(StringComparer.Ordinal);
-            for (var i = 0; i < fieldsByOrdinal.Count; i++)
-                values[fieldsByOrdinal[i].Name.Value] = GetObservationValue(i);
-            return values;
-        }
-
-        ObservationValue GetObservationValue(int ordinal)
-        {
-            if (hasDirtyByOrdinal[ordinal])
-                return dirtyByOrdinal[ordinal];
-
-            if (hasOriginalByOrdinal[ordinal])
-                return originalByOrdinal[ordinal];
-
-            return NullValue;
-        }
-    }
-
-    sealed record EvaluationContext(
-        string EntityId,
-        IReadOnlyDictionary<string, FieldDefinition> FieldByIdentity,
-        MutableStateBuffer State
-        );
-
 }

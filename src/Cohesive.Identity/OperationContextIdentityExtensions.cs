@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 
 namespace Cohesive.Identity;
 
@@ -67,10 +68,10 @@ public static class OperationContextIdentityExtensions
         }
 
         /// <summary>
-        /// Attempts to read the normalized identity context.
+        /// Returns true only when the context contains a non-null normalized identity.
         /// </summary>
-        public bool TryGetIdentityContext(out IdentityContext? identity) =>
-            context.TryGetItem(IdentityContextItemKey, out identity);
+        public bool TryGetIdentityContext([NotNullWhen(true)] out IdentityContext? identity) =>
+            context.TryGetItem(IdentityContextItemKey, out identity) && identity is not null;
 
         /// <summary>
         /// Reads the normalized identity context or returns <see langword="null"/>.
@@ -82,7 +83,7 @@ public static class OperationContextIdentityExtensions
         /// Returns effective scopes of the requested kind selected for this operation.
         /// </summary>
         public ImmutableArray<ScopeRef> GetEffectiveScopes(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.GetEffectiveScopes(scopeKind)
                 : [];
 
@@ -90,7 +91,7 @@ public static class OperationContextIdentityExtensions
         /// Returns effective scope ids of the requested kind selected for this operation.
         /// </summary>
         public ImmutableArray<string> GetEffectiveScopeIds(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.GetEffectiveScopeIds(scopeKind)
                 : [];
 
@@ -98,7 +99,7 @@ public static class OperationContextIdentityExtensions
         /// Returns effective scopes of the requested kind with physical placement metadata.
         /// </summary>
         public ImmutableArray<ResolvedScope> GetEffectiveResolvedScopes(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.GetEffectiveResolvedScopes(scopeKind)
                 : [];
 
@@ -106,7 +107,7 @@ public static class OperationContextIdentityExtensions
         /// Returns granted scopes of the requested kind visible to this operation.
         /// </summary>
         public ImmutableArray<ScopeRef> GetGrantedScopes(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.GetGrantedScopes(scopeKind)
                 : [];
 
@@ -114,7 +115,7 @@ public static class OperationContextIdentityExtensions
         /// Returns granted scope ids of the requested kind visible to this operation.
         /// </summary>
         public ImmutableArray<string> GetGrantedScopeIds(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.GetGrantedScopeIds(scopeKind)
                 : [];
 
@@ -122,7 +123,7 @@ public static class OperationContextIdentityExtensions
         /// Returns accessible scopes of the requested kind, preferring grants and falling back to effective scopes when no grants exist.
         /// </summary>
         public ImmutableArray<ScopeRef> ResolveAccessibleScopes(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveAccessibleScopes(scopeKind)
                 : [];
 
@@ -130,7 +131,7 @@ public static class OperationContextIdentityExtensions
         /// Returns accessible scope ids of the requested kind.
         /// </summary>
         public ImmutableArray<string> ResolveAccessibleScopeIds(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveAccessibleScopeIds(scopeKind)
                 : [];
 
@@ -138,7 +139,7 @@ public static class OperationContextIdentityExtensions
         /// Returns accessible scopes of the requested kind with physical placement metadata.
         /// </summary>
         public ImmutableArray<ResolvedScope> ResolveAccessibleResolvedScopes(string scopeKind) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveAccessibleResolvedScopes(scopeKind)
                 : [];
 
@@ -146,7 +147,7 @@ public static class OperationContextIdentityExtensions
         /// Resolves requested scope ids against the current identity's accessible scopes.
         /// </summary>
         public RequestedScopeResolution ResolveRequestedScopes(string scopeKind, IReadOnlyList<string>? requestedScopeIds) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveRequestedScopes(scopeKind, requestedScopeIds)
                 : IdentityScopeResolver.ResolveRequestedScopes([], requestedScopeIds);
 
@@ -154,7 +155,7 @@ public static class OperationContextIdentityExtensions
         /// Resolves requested scope ids against the current identity's accessible scopes and includes physical placement metadata.
         /// </summary>
         public RequestedResolvedScopeResolution ResolveRequestedResolvedScopes(string scopeKind, IReadOnlyList<string>? requestedScopeIds) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveRequestedResolvedScopes(scopeKind, requestedScopeIds)
                 : IdentityScopeResolver.ResolveRequestedResolvedScopes([], requestedScopeIds);
 
@@ -163,7 +164,7 @@ public static class OperationContextIdentityExtensions
         /// </summary>
         /// <exception cref="InvalidOperationException">The scope is not accessible or cannot satisfy the requested kind.</exception>
         public ResolvedScope ResolveScope(string scopeKind, string scopeId) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveScope(scopeKind, scopeId)
                 : IdentityScopeResolver.ResolveScope([], scopeKind, scopeId);
 
@@ -171,7 +172,7 @@ public static class OperationContextIdentityExtensions
         /// Resolves requested scope ids to accessible scope ids.
         /// </summary>
         public ImmutableArray<string> ResolveRequestedScopeIds(string scopeKind, IReadOnlyList<string>? requestedScopeIds) =>
-            context.TryGetIdentityContext(out var identity) && identity is not null
+            context.TryGetIdentityContext(out var identity)
                 ? identity.ResolveRequestedScopeIds(scopeKind, requestedScopeIds)
                 : [];
 
@@ -180,7 +181,7 @@ public static class OperationContextIdentityExtensions
         /// </summary>
         public bool TryGetSingleEffectiveScope(string scopeKind, out ScopeRef? scope)
         {
-            if (context.TryGetIdentityContext(out var identity) && identity is not null)
+            if (context.TryGetIdentityContext(out var identity))
                 return identity.TryGetSingleEffectiveScope(scopeKind, out scope);
 
             scope = null;
@@ -200,7 +201,7 @@ public static class OperationContextIdentityExtensions
         /// </summary>
         public bool TryResolveSingleScope(string scopeKind, out ResolvedScope? scope)
         {
-            if (context.TryGetIdentityContext(out var identity) && identity is not null)
+            if (context.TryGetIdentityContext(out var identity))
                 return identity.TryResolveSingleScope(scopeKind, out scope);
 
             scope = null;
@@ -212,7 +213,7 @@ public static class OperationContextIdentityExtensions
         /// </summary>
         public ResolvedScope RequireSingleScope(string scopeKind)
         {
-            if (context.TryGetIdentityContext(out var identity) && identity is not null)
+            if (context.TryGetIdentityContext(out var identity))
                 return identity.RequireSingleScope(scopeKind);
 
             throw new InvalidOperationException(

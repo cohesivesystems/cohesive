@@ -11,6 +11,29 @@ public sealed class ServiceDefinitionTests
         new("sha256", "test/v1", new string('a', 64)));
 
     [Fact]
+    public void AtomicPostRoundTripsAndFingerprintsItsResponsePolicy()
+    {
+        ServiceAtomicPostOperation Post(string code, params string[] projected) =>
+            new("cancel", Reference("cancel-order"),
+                new(ProcessExecutionLifetime.Ephemeral, ServiceProcessCompletion.Terminal, TimeSpan.FromSeconds(5)),
+                "/orders/{id}", "Missing", "Conflict", code, "balance", [.. projected], [409, 200], [new("write")]);
+        ExecutionDefinitionDocument Document(ServiceOperation post) =>
+            ServiceDefinitionDocuments.Create(new("orders"), new("1"), new([post]),
+                new(new("tests"), new("tests/services"), DocumentOrigin.Generated));
+        var post = Post("Refused", "Replay", "Done");
+        var document = Document(post);
+        Assert.Equal(document.Reference, Document(Post("Refused", "Done", "Replay")).Reference);
+        Assert.NotEqual(document.Reference, Document(Post("Locked", "Done", "Replay")).Reference);
+        Assert.Throws<ArgumentException>(() => Post("Refused", "Missing"));
+        var json = ExecutionDefinitionJsonSerializer.Serialize(document);
+        Assert.True(ExecutionDefinitionJsonSerializer.TryDeserialize(json, out var restored).IsValid);
+        var validation = ServiceDefinitionDocuments.ValidateAndProject(restored!, out var service);
+        Assert.True(validation.IsValid, string.Join(", ", validation.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(post, Assert.Single(service!.Operations));
+        Assert.Equal(post.Process, Assert.Single(service.GetDefinitionDependencies()));
+    }
+
+    [Fact]
     public void OneServiceRoundTripsExactTransitionQueryAndProcessAuthorities()
     {
         var transition = new ServiceTransitionOperation("revise", new(new("notes"), new("note")),
@@ -34,6 +57,34 @@ public sealed class ServiceDefinitionTests
         Assert.Equal(query.Query, Assert.IsType<ServiceQueryOperation>(actual.Operations[2]).Query);
         Assert.Equal(control, Assert.IsType<ServiceProcessControlOperation>(actual.Operations[3]));
         Assert.Equal(document.Metadata.Fingerprint, restored!.Metadata.Fingerprint);
+        Assert.Equal(new[] { transition.Transition, query.Query, process.Process }, actual.GetDefinitionDependencies());
+    }
+
+    [Fact]
+    public void EntityReadWireKindPreservesCanonicalOrderDependenciesAndIdentity()
+    {
+        var status = new ServiceEntityReadOperation("status", Reference("notes/by-id"), [new("read"), new("browse")]);
+        var preview = new ServiceEntityReadOperation("preview", status.Query, [new("preview")]);
+        static ExecutionDefinitionDocument Document(params ServiceOperation[] operations) =>
+            ServiceDefinitionDocuments.Create(new("notes"), new("v1"), new([.. operations]),
+                new(new("tests"), new("tests/services"), DocumentOrigin.Generated));
+
+        var document = Document(status, preview);
+        var wire = ExecutionDefinitionJsonSerializer.Serialize(document);
+        Assert.Contains("\"entityRead\"", wire);
+        Assert.True(ExecutionDefinitionJsonSerializer.TryDeserialize(wire, out var restored).IsValid);
+        Assert.True(ServiceDefinitionDocuments.ValidateAndProject(restored!, out var definition).IsValid);
+        Assert.Equal(new ServiceOperation[] { preview, status }, definition!.Operations);
+        Assert.Equal(status.Query, Assert.Single(definition.GetDefinitionDependencies()));
+        Assert.Equal(document.Metadata.Fingerprint, restored!.Metadata.Fingerprint);
+
+        var reordered = Document(preview, new ServiceEntityReadOperation("status", status.Query, [new("browse"), new("read")]));
+        Assert.Equal(document.Metadata.Fingerprint, reordered.Metadata.Fingerprint);
+        Assert.Equal(wire, ExecutionDefinitionJsonSerializer.Serialize(reordered));
+        var differentRead = new ServiceEntityReadOperation("status", Reference("notes/other"), status.AuthorizationRequirements);
+        var differentGrant = new ServiceEntityReadOperation("status", status.Query, [new("admin")]);
+        Assert.NotEqual(document.Metadata.Fingerprint, Document(preview, differentRead).Metadata.Fingerprint);
+        Assert.NotEqual(document.Metadata.Fingerprint, Document(preview, differentGrant).Metadata.Fingerprint);
     }
 
     [Theory]
@@ -50,6 +101,8 @@ public sealed class ServiceDefinitionTests
             ExecutionDefinitionJsonSerializer.Serialize(document), out var restored).IsValid);
         Assert.True(ServiceDefinitionDocuments.ValidateAndProject(restored!, out var definition).IsValid);
         Assert.Equal(operation, Assert.Single(definition!.Operations));
+        Assert.Equal(classified ? new[] { operation.ResultClassifier!, operation.Process } : new[] { operation.Process },
+            definition.GetDefinitionDependencies());
         Assert.NotEqual(operation, new ServiceProcessEntityResultOperation("result", operation.Process,
             new("other-commit"), operation.Entity, operation.AuthorizationRequirements));
     }
@@ -67,6 +120,8 @@ public sealed class ServiceDefinitionTests
             ExecutionDefinitionJsonSerializer.Serialize(document), out var restored).IsValid);
         Assert.True(ServiceDefinitionDocuments.ValidateAndProject(restored!, out var definition).IsValid);
         Assert.Equal(operation, Assert.Single(definition!.Operations));
+        Assert.Equal(classified ? new[] { operation.ResultClassifier!, operation.Process } : new[] { operation.Process },
+            definition.GetDefinitionDependencies());
         Assert.NotEqual(operation, new ServiceProcessResultOperation("result", Reference("other/process"), operation.AuthorizationRequirements));
     }
 

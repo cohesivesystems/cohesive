@@ -12,6 +12,60 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresProcessDurableStoreTests
 {
     [Fact]
+    public async Task Paging_InterleavedInstancesKeepIndependentBoundedReaders()
+    {
+        var readers = new PostgresProcessReaders();
+        var id = new ProcessInstanceId("instance/first");
+        var first = readers.For(id);
+        var second = readers.For(new("instance/FIRST"));
+        Assert.NotSame(first, second);
+        var hits = await Task.WhenAll(Enumerable.Range(0, 32)
+            .Select(_ => Task.Run(() => readers.For(id))));
+        Assert.All(hits, hit => Assert.Same(first, hit));
+
+        for (int i = 2; i < PostgresProcessReaders.Capacity; i++)
+            readers.For(new($"instance/{i}"));
+        Assert.Same(first, readers.For(id));
+        readers.For(new("instance/overflow"));
+        Assert.Same(second, readers.For(new("instance/FIRST")));
+        Assert.NotSame(first, readers.For(id));
+    }
+
+    [Fact]
+    public void Paging_VerifiesCurrentRootAndBoundsAfterInterleavingAndEviction()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var document = new ProcessDurableAggregateDocument(
+            checkpoint, ProcessStorageRevision.Initial, null, 0, [], [], []);
+        var options = new PostgresProcessDurableStoreOptions("authority/bounded");
+        var root = PostgresProcessDurableStorePaging.Page(document, options);
+        var pages = root.Pages.DistinctBy(page => page.Fingerprint)
+            .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+        var readers = new PostgresProcessReaders();
+        var original = readers.For(document.InstanceId);
+        Assert.Equal(document.InstanceId, Read(original, options).InstanceId);
+        Assert.Throws<InvalidDataException>(() => Read(readers.For(new("different")), options));
+        var limited = new PostgresProcessDurableStoreOptions(
+            "authority/bounded", maximumAggregateBytes: root.AggregateBytes - 1);
+        Assert.Throws<InvalidOperationException>(() => Read(readers.For(document.InstanceId), limited));
+
+        for (int i = 0; i < PostgresProcessReaders.Capacity; i++)
+            readers.For(new($"other/{i}"));
+        var current = readers.For(document.InstanceId);
+        Assert.NotSame(original, current);
+        // A call already holding an evicted reader can finish without replacing the new one.
+        Assert.Equal(document.InstanceId, Read(original, options).InstanceId);
+        Assert.Same(current, readers.For(document.InstanceId));
+        Assert.Equal(document.InstanceId, Read(current, options).InstanceId);
+        pages.Clear();
+        Assert.Throws<InvalidDataException>(() => Read(current, options));
+
+        ProcessDurableAggregateDocument Read(
+            PostgresProcessDurableStorePaging reader, PostgresProcessDurableStoreOptions limits) =>
+            reader.Reconstruct(root.AggregateFingerprint, root.AggregateBytes, root.Manifest, pages, limits);
+    }
+
+    [Fact]
     public async Task Paging_ReconstructsCanonicalAggregateAndReusesUnchangedEvidencePages()
     {
         var fixture = ProcessDurabilityTestFixture.Create(
@@ -46,7 +100,14 @@ public sealed class PostgresProcessDurableStoreTests
                 static group => group.First().Content,
                 StringComparer.Ordinal);
 
-        var reconstructed = PostgresProcessDurableStorePaging.Reconstruct(
+        var paging = new PostgresProcessDurableStorePaging(before.InstanceId);
+        var originalPages = first.Pages.DistinctBy(page => page.Fingerprint)
+            .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+        var original = paging.Reconstruct(
+            first.AggregateFingerprint, first.AggregateBytes, first.Manifest, originalPages, options);
+        Assert.Equal(before.Revision, original.Revision);
+        Assert.NotEqual(before.Revision, after.Revision);
+        var reconstructed = paging.Reconstruct(
             aggregateFingerprint: second.AggregateFingerprint,
             aggregateBytes: second.AggregateBytes,
             manifest: second.Manifest,
@@ -71,12 +132,116 @@ public sealed class PostgresProcessDurableStoreTests
         Assert.True(newlyWrittenBytes < second.AggregateBytes);
 
         Assert.True(pages.Remove(second.Pages[0].Fingerprint));
-        Assert.Throws<InvalidDataException>(() => PostgresProcessDurableStorePaging.Reconstruct(
+        Assert.Throws<InvalidDataException>(() => paging.Reconstruct(
             aggregateFingerprint: second.AggregateFingerprint,
             aggregateBytes: second.AggregateBytes,
             manifest: second.Manifest,
             pages: pages,
             options: options));
+    }
+
+    [Fact]
+    public void Paging_ShiftedReceiptHistoryResynchronizesAndOlderManifestsStillLoad()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var options = new PostgresProcessDurableStoreOptions("authority/receipt-pages");
+        var fingerprint = new ProcessCommitFingerprint("sha256-v1:" + new string('a', 64));
+        ProcessDurableAggregateDocument Document(int first) => new(
+            checkpoint, ProcessStorageRevision.Initial, null, 0, [],
+            [.. Enumerable.Range(first, 5000 - first).Select(index =>
+                new ProcessDurableLocalMutationReceipt($"receipt/{index:D6}", fingerprint))], []);
+
+        var original = PostgresProcessDurableStorePaging.Page(Document(1), options);
+        var extended = PostgresProcessDurableStorePaging.Page(Document(0), options);
+        var retained = original.Pages.Select(page => page.Fingerprint).ToHashSet(StringComparer.Ordinal);
+        var reused = extended.Pages.Where(page => retained.Contains(page.Fingerprint)).Sum(page => page.Content.Length);
+        Assert.True(reused > extended.AggregateBytes / 2);
+        Assert.All(extended.Pages, page => Assert.InRange(page.Content.Length, 1, options.MaximumPageBytes));
+
+        // Existing manifests describe their actual cuts. A reader must never re-split to verify them.
+        var fixedSize = new PostgresProcessDurableStoreOptions("authority/receipt-pages",
+            minimumPageBytes: 65536, targetPageBytes: 65536, maximumPageBytes: 65536);
+        var legacy = PostgresProcessDurableStorePaging.Page(Document(0), fixedSize);
+        Assert.NotEqual(extended.Manifest, legacy.Manifest);
+        Assert.Equal(extended.AggregateFingerprint, legacy.AggregateFingerprint);
+        var pages = legacy.Pages.DistinctBy(page => page.Fingerprint)
+            .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+        var restored = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId).Reconstruct(
+            legacy.AggregateFingerprint, legacy.AggregateBytes, legacy.Manifest, pages, options);
+        Assert.Equal(Document(0).LocalMutationReceipts.ToArray(), restored.LocalMutationReceipts.ToArray());
+    }
+
+    [Fact]
+    public void Paging_ReconstructsExactHistoryAcrossRevisionChangesAndInsertions()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var paging = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId);
+        var options = new PostgresProcessDurableStoreOptions("authority/history");
+        var first = Receipt("commit/b");
+        var last = Receipt("commit/d");
+        var middle = Receipt("commit/c");
+        Check("2", first, last);
+        Check("3", first, last);
+        Check("4", first, middle, last);
+        Check("5", Receipt("commit/a"), first, middle, last);
+        Check("6", Receipt("commit/a"), first, middle, last, Receipt("commit/e"));
+        // Same identity, different snapshot. Reading a different root must never
+        // substitute an old receipt based on its id or the aggregate revision.
+        Check("6", Receipt("commit/a"), Receipt("commit/b", "2"), middle, last, Receipt("commit/e"));
+        Check("2", first, last);
+        Check("7", first, middle, last, Receipt("commit/e"));
+
+        ProcessDurableCommitReceiptDocument Receipt(string id, string revision = "1") =>
+            new(new(id), null, new(checkpoint, new(revision), null, []));
+
+        void Check(string revision, params ProcessDurableCommitReceiptDocument[] history)
+        {
+            var document = new ProcessDurableAggregateDocument(checkpoint, new(revision), null, 0, [], [], [.. history]);
+            var root = PostgresProcessDurableStorePaging.Page(document, options);
+            var pages = root.Pages.DistinctBy(page => page.Fingerprint)
+                .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+            var actual = paging.Reconstruct(root.AggregateFingerprint, root.AggregateBytes, root.Manifest, pages, options);
+            Assert.Equal(Serialize(document), Serialize(actual));
+        }
+
+        static string Serialize(ProcessDurableAggregateDocument document) =>
+            ProcessDurableStoreJsonSerializer.Serialize(new(ProcessDurableStoreDocument.CurrentSchemaVersion, [document]));
+    }
+
+    [Fact]
+    public void Paging_RejectsNoncanonicalOrUnorderedHistoryEvenWithValidPageHashes()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var snapshot = new ProcessDurableStoreSnapshot(checkpoint, ProcessStorageRevision.Initial, null, []);
+        var paging = new PostgresProcessDurableStorePaging(checkpoint.ContinuationIdentity.ProcessInstanceId);
+        var options = new PostgresProcessDurableStoreOptions("authority/verify",
+            minimumPageBytes: 1024, targetPageBytes: 65536, maximumPageBytes: 1024 * 1024);
+        var document = new ProcessDurableAggregateDocument(checkpoint, new("2"), null, 0, [], [],
+            [new(new("commit/b"), null, snapshot), new(new("commit/d"), null, snapshot)]);
+        var root = PostgresProcessDurableStorePaging.Page(document, options);
+        var json = Encoding.UTF8.GetString(root.Pages.SelectMany(page => page.Content).ToArray());
+        var receipt = Encoding.UTF8.GetString(Cohesive.Model.Serialization.StrictDocumentJson.GetCanonicalBytes(
+            document.CommitReceipts[0], ProcessDurableCheckpointJsonSerializer.CreateOptions()));
+        Assert.Contains(receipt + ",", json);
+        Read(json);
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt + ",", receipt + ", ")));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, " " + receipt)));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, receipt + " ")));
+        Assert.Throws<InvalidDataException>(() => Read(json + " "));
+        Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt, receipt + ",{")));
+        Assert.Throws<ArgumentException>(() => Read(json.Replace(receipt, receipt + "," + receipt)));
+        var earlier = receipt.Replace("commit/b", "commit/a");
+        Assert.NotEqual(receipt, earlier);
+        Assert.Throws<ArgumentException>(() => Read(json.Replace(receipt, receipt + "," + earlier)));
+        Assert.Equal(2, Read(json).CommitReceipts.Length);
+
+        ProcessDurableAggregateDocument Read(string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value);
+            var fingerprint = PostgresProcessDurableStorePaging.Fingerprint(bytes);
+            return paging.Reconstruct(fingerprint, bytes.Length, fingerprint,
+                new Dictionary<string, System.Collections.Immutable.ImmutableArray<byte>> { [fingerprint] = [.. bytes] }, options);
+        }
     }
 
     [Fact]
@@ -199,6 +364,50 @@ public sealed class PostgresProcessDurableStoreTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new PostgresProcessDurableStoreOptions(
             authorityId: "authority/process-tests",
             maximumAggregateBytes: 0));
+    }
+
+    [PostgresFact]
+    public async Task LocalPostgres_RepeatedLoadsRepairDiscoveryAndRejectChangedPageBytes()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
+            ?? throw new InvalidOperationException("Missing PostgreSQL connection string.");
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = new PostgresProcessDurableStoreOptions(
+            authorityId: "authority/process-load",
+            schema: $"process_load_{Guid.NewGuid():N}");
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/postgres-durable-store/load",
+            semanticVariant: "postgres-load");
+        var context = OperationContext.Create();
+        var instanceId = fixture.Checkpoint.ContinuationIdentity.ProcessInstanceId;
+        var store = new PostgresProcessDurableStore(dataSource, options);
+        try
+        {
+            await store.EnsureCreatedAsync(context);
+            await store.InitializeAsync(context, new("commit/postgres-load"), fixture.Checkpoint);
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            await using var revision = dataSource.CreateCommand(
+                $"SELECT physical_revision FROM {options.QualifiedInstanceTable} WHERE NOT is_terminal");
+            var initial = Assert.IsType<long>(await revision.ExecuteScalarAsync());
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            Assert.Equal(initial, await revision.ExecuteScalarAsync());
+
+            await using var damage = dataSource.CreateCommand(
+                $"UPDATE {options.QualifiedInstanceTable} SET is_terminal = TRUE");
+            Assert.Equal(1, await damage.ExecuteNonQueryAsync());
+            Assert.NotNull(await store.LoadAsync(context, instanceId));
+            Assert.Equal(initial + 1, await revision.ExecuteScalarAsync());
+
+            await using var corrupt = dataSource.CreateCommand(
+                $"UPDATE {options.QualifiedPageTable} SET content = set_byte(content, 0, get_byte(content, 0) # 1)");
+            Assert.True(await corrupt.ExecuteNonQueryAsync() > 0);
+            await Assert.ThrowsAsync<InvalidDataException>(() => store.LoadAsync(context, instanceId));
+        }
+        finally
+        {
+            await using var cleanup = dataSource.CreateCommand($"DROP SCHEMA IF EXISTS {options.QualifiedSchema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgresFact]
@@ -334,6 +543,112 @@ public sealed class PostgresProcessDurableStoreTests
     }
 
     [PostgresFact]
+    public async Task LocalPostgres_PageCompressionIsScopedToCreationAndPreservesExistingPolicy()
+    {
+        var dsn = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
+            ?? throw new InvalidOperationException("Missing PostgreSQL connection string.");
+        await using var source = NpgsqlDataSource.Create(dsn);
+        var schema = $"compression_{Guid.NewGuid():N}";
+        var fresh = new PostgresProcessDurableStoreOptions("authority/one", schema);
+        var inherited = new PostgresProcessDurableStoreOptions("authority/two", schema, "inherited")
+            { PreferLz4PageCompression = false };
+        var context = OperationContext.Create();
+        try
+        {
+            await new PostgresProcessDurableStore(source, fresh).EnsureCreatedAsync(context);
+            await new PostgresProcessDurableStore(source, inherited).EnsureCreatedAsync(context);
+            var original = await CompressionAsync(inherited);
+            Assert.Equal(string.Empty, original);
+            await new PostgresProcessDurableStore(source, inherited with { PreferLz4PageCompression = true })
+                .EnsureCreatedAsync(context);
+            Assert.Equal(original, await CompressionAsync(inherited));
+
+            await using var support = source.CreateCommand("""
+                SELECT enumvals FROM pg_catalog.pg_settings WHERE name = 'default_toast_compression'
+                """);
+            var methods = await support.ExecuteScalarAsync() as string[];
+            Assert.Equal(methods?.Contains("lz4") == true ? "l" : string.Empty, await CompressionAsync(fresh));
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand($"DROP SCHEMA IF EXISTS {fresh.QualifiedSchema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        async Task<string> CompressionAsync(PostgresProcessDurableStoreOptions options)
+        {
+            await using var command = source.CreateCommand("""
+                SELECT coalesce(to_jsonb(a)->>'attcompression', '')
+                FROM pg_catalog.pg_attribute a WHERE attrelid = $1::regclass AND attname = 'content'
+                """);
+            command.Parameters.AddWithValue(options.QualifiedPageTable);
+            return Assert.IsType<string>(await command.ExecuteScalarAsync());
+        }
+    }
+
+    [PostgresFact]
+    public async Task LocalPostgres_LatePageOrRootFailureRollsBackAllPagesAndAllowsExactReplay()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
+            ?? throw new InvalidOperationException("Missing PostgreSQL connection string.");
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = new PostgresProcessDurableStoreOptions(
+            authorityId: "authority/page-rollback", schema: $"page_rollback_{Guid.NewGuid():N}",
+            minimumPageBytes: 64, targetPageBytes: 64, maximumPageBytes: 64);
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        ProcessCommitId id = new("commit/page-rollback");
+        var context = OperationContext.Create();
+        var store = new PostgresProcessDurableStore(dataSource, options);
+        try
+        {
+            await store.EnsureCreatedAsync(context);
+            // The sequence survives rollback and proves that the failure came after earlier inserts.
+            await using var failPage = dataSource.CreateCommand($$"""
+                CREATE SEQUENCE {{options.QualifiedSchema}}.attempt;
+                ALTER TABLE {{options.QualifiedPageTable}} ADD CONSTRAINT stop_page
+                    CHECK (nextval('{{options.QualifiedSchema}}.attempt') <= 17);
+                """);
+            await failPage.ExecuteNonQueryAsync();
+            await AssertRejectedAsync("stop_page");
+
+            await using var failRoot = dataSource.CreateCommand($$"""
+                ALTER TABLE {{options.QualifiedPageTable}} DROP CONSTRAINT stop_page;
+                ALTER TABLE {{options.QualifiedInstanceTable}} ADD CONSTRAINT stop_root CHECK (false);
+                """);
+            await failRoot.ExecuteNonQueryAsync();
+            await AssertRejectedAsync("stop_root");
+
+            await using var restore = dataSource.CreateCommand(
+                $"ALTER TABLE {options.QualifiedInstanceTable} DROP CONSTRAINT stop_root");
+            await restore.ExecuteNonQueryAsync();
+            var applied = await store.InitializeAsync(context, id, checkpoint);
+            Assert.Equal(ProcessStoreMutationDisposition.Applied, applied.Disposition);
+            var stored = await ReadStorageAsync(dataSource, options);
+            Assert.True(stored.PageCount > 17);
+            var restarted = new PostgresProcessDurableStore(dataSource, options);
+            var replay = await restarted.InitializeAsync(context, id, checkpoint);
+            Assert.Equal(ProcessStoreMutationDisposition.Replayed, replay.Disposition);
+            Assert.Equal(ProcessDurableCheckpointJsonSerializer.Serialize(checkpoint),
+                ProcessDurableCheckpointJsonSerializer.Serialize(replay.Snapshot!.Checkpoint));
+            Assert.Equal(stored, await ReadStorageAsync(dataSource, options));
+        }
+        finally
+        {
+            await using var cleanup = dataSource.CreateCommand($"DROP SCHEMA IF EXISTS {options.QualifiedSchema} CASCADE");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        async Task AssertRejectedAsync(string constraint)
+        {
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => store.InitializeAsync(context, id, checkpoint));
+            Assert.Equal(constraint, failure.ConstraintName);
+            var storage = await ReadStorageAsync(dataSource, options);
+            Assert.Equal(0, storage.PageCount);
+            Assert.Equal(0, storage.InstanceCount);
+        }
+    }
+
+    [PostgresFact]
     public async Task LocalPostgres_RewritesOnlyNewBoundedPagesForLeaseMutation()
     {
         var connectionString = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
@@ -445,7 +760,7 @@ public sealed class PostgresProcessDurableStoreTests
         }
     }
 
-    sealed class PostgresFactAttribute : FactAttribute
+    internal sealed class PostgresFactAttribute : FactAttribute
     {
         public PostgresFactAttribute()
         {

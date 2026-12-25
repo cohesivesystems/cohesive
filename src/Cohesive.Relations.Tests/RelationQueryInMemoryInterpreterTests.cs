@@ -306,8 +306,8 @@ public sealed class RelationQueryInMemoryInterpreterTests
             specs:
             [
                 new("a", "load-a", "customer-1", "Acme", Amount: 10d, Active: true),
-                new("b", "load-b", "customer-1", "Acme", Amount: 5d, Active: false),
-                new("c", "load-c", "customer-2", "Beta", Amount: 7d, Active: true)
+                new("b", "load-b", "customer-2", "Beta", Amount: 7d, Active: true),
+                new("c", "load-c", "customer-1", "Acme", Amount: 5d, Active: false)
             ],
             parameters: new Dictionary<QueryParameterId, ObservationValue>
             {
@@ -330,9 +330,9 @@ public sealed class RelationQueryInMemoryInterpreterTests
         Assert.Equal(
             [
                 scenario.Customers["a"].Id,
-                scenario.Customers["b"].Id,
+                scenario.Customers["c"].Id,
                 scenario.Loads["a"].Id,
-                scenario.Loads["b"].Id
+                scenario.Loads["c"].Id
             ],
             branch.Rows[0].InputOccurrences.Select(static occurrence => occurrence.Id));
         AssertObject(
@@ -610,6 +610,39 @@ public sealed class RelationQueryInMemoryInterpreterTests
     }
 
     [Fact]
+    public void Execute_BatchedSubstitutionsFollowOccurrencesEvenForSharedCustomerIds()
+    {
+        var plan = Compile(LoadCustomerRelationFixture.BaselineRelationDocument);
+        var specs = Enumerable.Range(0, 24).Select(index => new LoadCustomerSpec(
+            $"row-{index}", $"load-{index}", "shared", "Acme",
+            CustomerNameState: index % 3 == 0
+                ? RelationQueryFieldEvidenceState.Value
+                : RelationQueryFieldEvidenceState.NotLoaded)).ToImmutableArray();
+        var scenario = CreateEvidence(plan, specs);
+        var policy = new RelationRequirementGapPolicy(
+            new("tests/per-occurrence-name"),
+            RelationRequirementGapPolicySource.Explicit,
+            (gap, _) => new(
+                RelationRequirementGapDisposition.UseDefault(ObservationValue.FromString(gap.Occurrence!.Id.Value)),
+                RelationRequirementGapReportingKind.Suppress));
+
+        var result = Execute(plan, scenario.Evidence, policy);
+
+        Assert.Equal(RelationQueryExecutionStatus.Succeeded, result.Status);
+        var rows = result.Relation!.Rows.ToDictionary(row => row.Root!.Id);
+        Assert.Equal(specs.Length, rows.Count);
+        foreach (var spec in specs)
+        {
+            var expected = spec.CustomerNameState == RelationQueryFieldEvidenceState.Value
+                ? spec.CustomerName
+                : scenario.Customers[spec.Key].Id.Value;
+            AssertObject(rows[scenario.Loads[spec.Key].Id].Value,
+                (LoadCustomerRelationFixture.SearchIdFieldName, ObservationValue.FromString(spec.LoadId)),
+                (LoadCustomerRelationFixture.SearchCustomerNameFieldName, ObservationValue.FromString(expected)));
+        }
+    }
+
+    [Fact]
     public void Execute_FieldSubstitutionFeedsKeyButDoesNotResolveDistinctIdentityImpact()
     {
         var plan = Compile(CreatePolicySubstitutedKeyRelationDocument());
@@ -862,21 +895,7 @@ public sealed class RelationQueryInMemoryInterpreterTests
         JoinKind joinKind,
         int expectedCount)
     {
-        var plan = Compile(
-            CreateOuterSafeJoinQueryDocument(joinKind),
-            RelationQueryCompilationDemand.ForQueryResults(
-            [
-                QueryResultDemand.SelectedFields(
-                    LoadCustomerRelationFixture.RowsResultId,
-                    [
-                        new(
-                            LoadCustomerRelationFixture.LoadSearchShapeId,
-                            LoadCustomerRelationFixture.SearchCustomerTypePath),
-                        new(
-                            LoadCustomerRelationFixture.LoadSearchShapeId,
-                            LoadCustomerRelationFixture.SearchCustomerNamePath)
-                    ])
-            ]));
+        var plan = CompileOuterSafeJoin(joinKind);
         ExplicitJoinEvidence scenario = CreateExplicitJoinEvidence(plan);
 
         var result = Execute(plan, scenario.Evidence);
@@ -908,6 +927,47 @@ public sealed class RelationQueryInMemoryInterpreterTests
             [scenario.Customer2.Id],
             branch.Rows[2].InputOccurrences.Select(static occurrence => occurrence.Id));
     }
+
+    [Fact]
+    public void Execute_IndexedJoinMatchesPairScanForReversedKeysAndDuplicateMatches()
+    {
+        var indexed = CompileOuterSafeJoin(JoinKind.Full, reverseOperands: true);
+        var scan = CompileOuterSafeJoin(JoinKind.Full, reverseOperands: true, forcePairScan: true);
+        var indexedResult = Execute(indexed, CreateExplicitJoinEvidence(indexed, duplicateCustomerKey: true).Evidence);
+        var scanResult = Execute(scan, CreateExplicitJoinEvidence(scan, duplicateCustomerKey: true).Evidence);
+
+        Assert.Equal(RelationQueryExecutionStatus.Succeeded, indexedResult.Status);
+        Assert.Equal(indexedResult.Status, scanResult.Status);
+        var rows = Assert.Single(indexedResult.QueryResults).Rows;
+        var scanRows = Assert.Single(scanResult.QueryResults).Rows;
+        Assert.Equal(3, rows.Length);
+        Assert.Equal(scanRows.Length, rows.Length);
+        for (var index = 0; index < rows.Length; index++)
+        {
+            Assert.Equal(scanRows[index].Value, rows[index].Value);
+            Assert.Equal(
+                scanRows[index].InputOccurrences.Select(occurrence => occurrence.Id),
+                rows[index].InputOccurrences.Select(occurrence => occurrence.Id));
+        }
+    }
+
+    static CompiledRelationQueryPlan CompileOuterSafeJoin(JoinKind joinKind,
+        bool reverseOperands = false, bool forcePairScan = false) =>
+        Compile(
+            CreateOuterSafeJoinQueryDocument(joinKind, reverseOperands, forcePairScan),
+            RelationQueryCompilationDemand.ForQueryResults(
+            [
+                QueryResultDemand.SelectedFields(
+                    LoadCustomerRelationFixture.RowsResultId,
+                    [
+                        new(
+                            LoadCustomerRelationFixture.LoadSearchShapeId,
+                            LoadCustomerRelationFixture.SearchCustomerTypePath),
+                        new(
+                            LoadCustomerRelationFixture.LoadSearchShapeId,
+                            LoadCustomerRelationFixture.SearchCustomerNamePath)
+                    ])
+            ]));
 
     [Fact]
     public void Execute_RootedJoinOnlyCombinesRowsFromTheSameRoot()
@@ -1769,8 +1829,15 @@ public sealed class RelationQueryInMemoryInterpreterTests
                         LoadCustomerRelationFixture.LoadIdPath))
             ]);
 
-    static RelationQueryDocument CreateOuterSafeJoinQueryDocument(JoinKind joinKind)
+    static RelationQueryDocument CreateOuterSafeJoinQueryDocument(JoinKind joinKind,
+        bool reverseOperands, bool forcePairScan)
     {
+        var loadKey = Expr.Field(LoadCustomerRelationFixture.LoadBinding, LoadCustomerRelationFixture.LoadCustomerIdPath);
+        var customerKey = Expr.Field(LoadCustomerRelationFixture.CustomerBinding, LoadCustomerRelationFixture.CustomerIdPath);
+        Expr predicate = reverseOperands ? Expr.Eq(customerKey, loadKey) : Expr.Eq(loadKey, customerKey);
+        if (forcePairScan)
+            predicate = Expr.And(predicate, Expr.Const(true));
+
         IRQueryDefinition definition = new(
             new("outer-safe-join-query"),
             new("OuterSafeJoinQuery"),
@@ -1789,13 +1856,7 @@ public sealed class RelationQueryInMemoryInterpreterTests
                     LoadCustomerRelationFixture.LoadSourceNodeId,
                     LoadCustomerRelationFixture.CustomerSourceNodeId,
                     joinKind,
-                    Expr.Eq(
-                        Expr.Field(
-                            LoadCustomerRelationFixture.LoadBinding,
-                            LoadCustomerRelationFixture.LoadCustomerIdPath),
-                        Expr.Field(
-                            LoadCustomerRelationFixture.CustomerBinding,
-                            LoadCustomerRelationFixture.CustomerIdPath))),
+                    predicate),
                 new ProjectQueryNode(
                     LoadCustomerRelationFixture.ProjectionNodeId,
                     LoadCustomerRelationFixture.ExplicitJoinNodeId,
@@ -2228,7 +2289,7 @@ public sealed class RelationQueryInMemoryInterpreterTests
         return (evidence, load);
     }
 
-    static ExplicitJoinEvidence CreateExplicitJoinEvidence(CompiledRelationQueryPlan plan)
+    static ExplicitJoinEvidence CreateExplicitJoinEvidence(CompiledRelationQueryPlan plan, bool duplicateCustomerKey = false)
     {
         var load1 = new RelationQueryObservationOccurrence(
             new("load/a"),
@@ -2287,7 +2348,7 @@ public sealed class RelationQueryInMemoryInterpreterTests
                 ? ObservationValue.FromString("customer-1")
                 : ObservationValue.FromString("Acme");
             var secondCustomer = input.Field.Path == LoadCustomerRelationFixture.CustomerIdPath
-                ? ObservationValue.FromString("customer-2")
+                ? ObservationValue.FromString(duplicateCustomerKey ? "customer-1" : "customer-2")
                 : ObservationValue.FromString("Beta");
             fields.Add(new(input.Id, customer1.Id, RelationQueryFieldEvidenceState.Value, firstCustomer));
             fields.Add(new(input.Id, customer2.Id, RelationQueryFieldEvidenceState.Value, secondCustomer));

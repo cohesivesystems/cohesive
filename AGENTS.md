@@ -161,6 +161,12 @@ Use recurrence as a prompt for architectural review:
 
 Before completing a change that adds types or repeats a mechanism, perform a brief abstraction audit: inspect related implementations, identify duplicated models and behavior, consolidate what now has a stable shared meaning, and note any intentionally separate concepts whose invariants justify the distinction. Do not create an abstraction solely to satisfy this audit; the goal is fewer independent concepts, not more indirection.
 
+### Evolving Lean and Rust
+
+Before designing a Lean or Rust capability, inspect the corresponding C# implementation, shared infrastructure, sibling adapters and conformance tests. Identify the semantic rules, failure cases, and evidence accumulated there. Reuse the existing contracts, fixtures and acceptance cases wherever practical. Record substantive differences and remaining gaps in the owning documentation or PR. Keep the implementation idiomatic for its language and improve the design when stronger types or simpler mechanisms preserve those observations.
+
+For backend work, compare more than one target before deciding what belongs in the shared planner. Keep dialects, codecs, provider limits and live qualification in adapters. Derive portable requirements from the semantic model and test each new interpretation independently.
+
 ## Repository Shape
 
 The reusable toolchain is developed primarily through the `Cohesive.*` libraries:
@@ -381,6 +387,20 @@ generated files, mechanical rename consumers, formatting-only edits, and repetit
 independent risk or must be inspected to verify a breaking emitted contract. Summarize such mechanical or broad
 changes elsewhere in the pull request without presenting every affected file as critical review material.
 
+
+## Semantic development MCP workflow
+
+When working on the Aspire Orders example's exported transitions, process, entities, shapes, queries or API contracts, use the `cohesive_orders` MCP
+server when configured. Read `learn`, then `workspace`, retain its snapshot, resolve the relevant identity and
+inspect its structured source mappings and use `references` to discover direct consumers before editing. Setup and the exact export command are documented in
+[Orders development onboarding](eng/examples/aspire-first/Development/README.md).
+
+After source edits, rebuild and re-export before relying on `check`; review `changedInputs`, domain validation
+coverage and diagnostics. Compare with the retained baseline. Use `impact` for bounded transitive consumer paths;
+review truncation, incomplete coverage, and each edge’s fingerprint/revision evidence. Neither reachability nor
+fingerprint equality establishes API compatibility. Use `compatibility` against retained snapshots for directional HTTP/JSON findings under its declared policy. Edit typed authoring source, never derived JSON. If the
+server is unavailable, use the documented setup or report that semantic tool verification was not performed;
+do not claim tool results from source reading alone. Other repository areas are not automatically in this scope.
 
 ## Testing
 
