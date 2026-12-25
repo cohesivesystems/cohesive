@@ -24,6 +24,9 @@ def deploymentProfile := "postgres-serial/15"
 /-- A scaled catalog read needs a host that verifies the second column. -/
 def scaledDeploymentProfile := "postgres-serial/15+scaled-read/1"
 
+/-- Scheduled subscriptions require a reader with the atomic scope journal. -/
+def eventScopeExtension := "+event-scope/1"
+
 /-- Bound the number of ordered inputs expanded for one physical address. -/
 def partitionLimit : Nat := 8
 
@@ -373,6 +376,10 @@ structure Infrastructure (P : Type := Storage.Binding) (I : Type := Storage.Impo
   admission : Admission
   deriving Lean.ToJson
 
+private def hasEventScope (w : Workflow.Packed) : Bool :=
+  match w with
+  | .pack body => body.continuations.any (fun (_, b) => b matches .effect (.join {mode := .eventScope _, ..} _))
+
 /-- Stable deployment diagnostics, distinct from the underlying receipt checks. -/
 inductive Gap where
   /-- Supply a nonblank name and an exact positive revision. -/
@@ -397,6 +404,8 @@ inductive Gap where
   | schedulerUnavailable
   /-- A host-local queue cannot retain the named workflow's accepted requests. -/
   | workflowDurabilityUnavailable : IR.Ref → Gap
+  /-- Host-local queues cannot arm and interrupt sibling subscriptions. -/
+  | scopedHandlersUnavailable : IR.Ref → Gap
   /-- The serial interpreter cannot honor this workflow's attempt policy. -/
   | unsupportedAttemptPolicy : IR.Ref → Gap
   /-- The installed invocation table lacks the required journal columns. -/
@@ -565,6 +574,13 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
     (.schedulerUnavailable, journal.isSome && !recoverable),
     (.invalidCapacity, i.admission.capacity == 0 || i.admission.capacity > admissionLimit),
     (.admissionLossUnaccepted, journal.isNone && !accepted)]
+  -- A scoped workflow can require both durable storage and handler support.
+  -- Reporting either requirement must not mask the other.
+  let scopeGaps := d.application.workflows.filterMap fun
+    | .pack w =>
+      if journal.isNone && hasEventScope (.pack w) then
+        some (Gap.scopedHandlersUnavailable ⟨w.id, w.revision⟩)
+      else none
   let workflows := d.application.workflows.filterMap fun
     | .pack w =>
       let target : IR.Ref := ⟨w.id, w.revision⟩
@@ -572,7 +588,7 @@ def Deployment.diagnostics (d : Deployment) : List Gap :=
       else if w.recovery == .restartAttempt || (w.durability == .optional && w.recovery != .ephemeral)
         then some (Gap.unsupportedAttemptPolicy target)
       else none
-  (checks.filter Prod.snd).map Prod.fst ++ workflows
+  (checks.filter Prod.snd).map Prod.fst ++ (workflows ++ scopeGaps)
 
 /-- Resolve a demand against a single selected resource. The provider cannot
 supply its own construction or change its required premises. -/
@@ -887,6 +903,17 @@ private def Deployment.prepare (d : Deployment)
       if let some (owner, level) := d.fixedSnapshot? then
         throw s!"{summary} {owner} requests {(Lean.toJson level).compress}. A serialized entity needs a fresh read after its subject lock. Use .readCommitted if it meets the transaction requirements, or revise the concurrency strategy."
     throw summary
+  -- Owned child settlement is implemented for serial workflows only.
+  let hasScopes := d.application.workflows.any hasEventScope
+  if hasScopes then
+    for doc in (← program.get).workflows do
+      let blocks := doc.definition.continuations
+      for b in doc.definition.entry :: blocks.map Prod.snd do
+        let .effect (.fork branches _ join) := b | continue
+        let some (.effect (.join {mode := .eventScope handlers, ..} _)) := blocks.lookup join | continue
+        let labels ← IR.Process.EventScope.members join branches handlers blocks
+        if labels.any (fun label => blocks.lookup label matches some (.effect (.invokeOwned ..))) then
+          throw s!"{doc.target.id}: PostgreSQL does not support child invocation inside event scopes"
   let backfill? ← d.infrastructure.backfill?.mapM Backfill.lower
   if let some b := backfill? then
     unless d.infrastructure.coordinator?.any (·.durability == .synchronous) do
@@ -1196,6 +1223,7 @@ private def Deployment.prepare (d : Deployment)
     b.lower d.application primary.connection (infra.processes == .postgres primary)
   let profile := if (infra.readTables?.getD []).any (·.scaled?.isSome)
     then scaledDeploymentProfile else deploymentProfile
+  let profile := if hasScopes then profile ++ eventScopeExtension else profile
   return ⟨profile, infra, ws, publications, gets.toList,
     if streamGets.isEmpty then none else some streamGets.reverse,
     if corrections.isEmpty then none else some corrections.reverse,

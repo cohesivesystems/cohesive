@@ -4626,3 +4626,206 @@ async fn live_nested_compensation() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires DurableEventScope and isolated PostgreSQL"]
+async fn live_scoped_handlers() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    let bytes = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
+    let original = serde_json::from_slice::<Json>(&bytes).unwrap()["model"].take();
+    let mut legacy = original.clone();
+    legacy["profile"] = json!(infra::DEPLOYMENT);
+    assert!(load(&legacy).is_err());
+    for (field, value) in [
+        ("minimumParallelism", json!(1)),
+        ("maximumStartsPerActivation", json!(2)),
+    ] {
+        let mut bad = original.clone();
+        bad["program"]["workflows"][0][1]["entry"]["scheduledFork"]["limits"][field] = value;
+        assert!(load(&bad).is_err());
+    }
+    let open = || {
+        PostgresDeployment::load(&bytes)
+            .unwrap()
+            .connect(&url)
+            .unwrap()
+    };
+    let db = open();
+    db.initialize_json(br#"{"orders":[],"inventory":[],"reservations":[]}"#)
+        .await
+        .unwrap();
+    db.install_effects(br#"{"maxAttempts":1,"initialDelayMs":1,"maxDelayMs":1,"retryable":[]}"#)
+        .await
+        .unwrap();
+    let clock = "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint";
+    let inspect = "SELECT resolution FROM cohesive.effect_outbox WHERE instance=$1 AND ordinal=0";
+    for winner in ["withdraw", "deadline", "review", "cancel"] {
+        let now: i64 = sqlx::query_scalar(clock).fetch_one(&db.pool).await.unwrap();
+        let later = now + 60_000;
+        let due = now + 1500;
+        let args = json!({"first":now-2,"second":now-1,"review":due,
+            "deadline":if winner=="deadline"{due}else{later},
+            "indexAt":if winner=="review"{due+500}else{later},"cleanup":now});
+        let Admission::Accepted(id) = db.admit_workflow("review", winner, args).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(open().dispatch_pending().await.unwrap());
+        let dest = db.workflow_destinations(&id).await.unwrap();
+        assert_eq!(dest.len(), 2);
+        let port = |name: &str| {
+            dest.iter()
+                .find(|p| p.clause == name)
+                .unwrap()
+                .registration
+                .clone()
+        };
+        let update = port("update");
+        let withdraw = port("withdraw");
+        assert_ne!(update, withdraw);
+        // Two separate timer firings must not revoke either signal address.
+        for _ in 0..2 {
+            open().dispatch_pending().await.unwrap();
+        }
+        assert_eq!(dest, open().workflow_destinations(&id).await.unwrap());
+        let journal: Json = sqlx::query_scalar(inspect)
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(journal["rounds"].as_array().unwrap().len(), 2);
+        let notice = json!({"document":"v1","ready":true});
+        let contract = ("review/update", 1);
+        assert!(
+            db.deliver_interaction(
+                &id,
+                &update,
+                contract,
+                "disabled",
+                json!({"document":"v1","ready":false})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            db.deliver_interaction(&id, &withdraw, contract, "bad", notice.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.deliver_interaction(&id, &update, contract, "doc", notice.clone())
+                .await
+                .unwrap(),
+            "buffered"
+        );
+        assert!(
+            db.deliver_interaction(
+                &id,
+                &update,
+                contract,
+                "doc",
+                json!({"document":"other","ready":true})
+            )
+            .await
+            .is_err()
+        );
+        open().dispatch_pending().await.unwrap();
+        assert_eq!(
+            open()
+                .deliver_interaction(&id, &update, contract, "doc", notice.clone())
+                .await
+                .unwrap(),
+            "consumed"
+        );
+        assert!(
+            db.deliver_interaction(&id, &update, contract, "late", notice.clone())
+                .await
+                .is_err()
+        );
+        if winner == "cancel" {
+            db.cancel_workflow(&id, "stop", "operator").await.unwrap();
+            open().dispatch_pending().await.unwrap();
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Cancelled)
+            ));
+            continue;
+        }
+        if winner == "withdraw" || winner == "deadline" {
+            db.deliver_interaction(
+                &id,
+                &withdraw,
+                ("review/withdraw", 1),
+                "stop",
+                notice.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        if winner != "withdraw" {
+            while sqlx::query_scalar::<_, i64>(clock)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+                < due
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        open().dispatch_pending().await.unwrap();
+        assert!(db.workflow_destinations(&id).await.unwrap().is_empty());
+        assert!(
+            db.deliver_interaction(
+                &id,
+                &withdraw,
+                ("review/withdraw", 1),
+                "late",
+                notice.clone()
+            )
+            .await
+            .is_err()
+        );
+        let history: Json = sqlx::query_scalar(inspect)
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(history["winner"], winner);
+        if winner == "deadline" {
+            // Both interrupts and body completion were eligible in this snapshot.
+            assert_eq!(
+                open()
+                    .deliver_interaction(
+                        &id,
+                        &withdraw,
+                        ("review/withdraw", 1),
+                        "stop",
+                        notice.clone()
+                    )
+                    .await
+                    .unwrap(),
+                "superseded"
+            );
+        }
+        if winner != "deadline" {
+            assert!(matches!(
+                db.workflow_status(&id).await.unwrap(),
+                Some(WorkflowStatus::Pending)
+            ));
+            if winner == "review" {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            }
+            assert!(open().dispatch_pending().await.unwrap());
+        }
+        assert!(
+            matches!(db.workflow_status(&id).await.unwrap(),Some(WorkflowStatus::Completed(v)) if v=="Closed")
+        );
+        assert_eq!(
+            open()
+                .deliver_interaction(&id, &update, contract, "doc", notice)
+                .await
+                .unwrap(),
+            "consumed"
+        );
+    }
+}

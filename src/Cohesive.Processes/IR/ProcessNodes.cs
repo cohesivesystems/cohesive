@@ -561,20 +561,36 @@ public sealed record MatchProcessNode : ProcessNode
 /// <summary>One stable token branch created by a Process Fork.</summary>
 public sealed record ProcessForkBranch
 {
+    /// <summary>Creates an ordinary branch using the original three-argument constructor.</summary>
+    /// <param name="id">Stable branch identity.</param>
+    /// <param name="start">Branch entry edge.</param>
+    /// <param name="capacityDomain">Optional declared capacity domain.</param>
+    public ProcessForkBranch(ExecutionNodeId id, ProcessEdge start, string? capacityDomain)
+        : this(id, start, capacityDomain, ProcessHandlerMode.None)
+    {
+    }
+
     /// <summary>Creates a Fork branch.</summary>
     /// <param name="id">Stable branch identity retained through its owning Join.</param>
     /// <param name="start">Stable edge that starts the branch token.</param>
     /// <param name="capacityDomain">Optional declared capacity domain consumed while the branch is active.</param>
+    /// <param name="handler">Subscription behavior for an event scope, otherwise None.</param>
     [JsonConstructor]
     public ProcessForkBranch(
         ExecutionNodeId id,
         ProcessEdge start,
-        string? capacityDomain = null)
+        string? capacityDomain = null,
+        ProcessHandlerMode handler = ProcessHandlerMode.None)
     {
+        Handler = handler;
         Id = id;
         Start = start;
         CapacityDomain = capacityDomain;
     }
+
+    /// <summary>Subscription behavior, omitted from ordinary Fork documents.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ProcessHandlerMode Handler { get; }
 
     /// <summary>Stable branch identity retained through its owning Join.</summary>
     public ExecutionNodeId Id { get; }
@@ -606,7 +622,9 @@ public sealed record ForkProcessNode : ProcessNode
             id,
             branches,
             join,
-            ProcessWorkLimits.EagerFiniteSet(branches.IsDefault ? 0 : branches.Length),
+            !branches.IsDefaultOrEmpty && branches.Any(b => b is { Handler: not ProcessHandlerMode.None })
+                ? new ProcessWorkLimits(branches.Length, branches.Length, branches.Length, minimumParallelism: branches.Length)
+                : ProcessWorkLimits.EagerFiniteSet(branches.IsDefault ? 0 : branches.Length),
             capacityDomains: [])
     {
     }
@@ -634,6 +652,12 @@ public sealed record ForkProcessNode : ProcessNode
 
     /// <summary>Branch declarations in deterministic stable-identity order.</summary>
     public ImmutableArray<ProcessForkBranch> Branches { get; }
+
+    internal ProcessHandlerMode HandlerOf(ExecutionNodeId branch) =>
+        Branches.Single(item => item.Id == branch).Handler;
+
+    internal bool CanWinScope(ExecutionNodeId branch) =>
+        Branches.Any(item => item.Id == branch && item.Handler != ProcessHandlerMode.NonInterrupting);
 
     /// <summary>Stable identity of the Join that owns convergence of these branches.</summary>
     public ExecutionNodeId Join { get; }

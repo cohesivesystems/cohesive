@@ -17,6 +17,7 @@ public sealed class CompiledProcessPlan
     readonly Dictionary<ExecutionNodeId, int> nodeIndexes;
     readonly ImmutableArray<string>[] nodeSources;
     readonly ImmutableArray<string> fallbackSources;
+    internal bool HasEventScopes { get; }
     internal bool HasReceiptCancellation { get; }
     internal ProcessCompensationIndex? Compensation { get; }
 
@@ -47,6 +48,7 @@ public sealed class CompiledProcessPlan
         Compensation = compensation;
         Document = document;
         Definition = definition;
+        HasEventScopes = definition.Nodes.Any(node => node is JoinProcessNode { Policy.Mode: ProcessJoinMode.EventScope });
         HasReceiptCancellation = definition.Nodes.Any(node => node is JoinProcessNode { OnCancellation: not null }
             || node is RequestProcessNode request && request.Outcomes.Any(outcome => outcome.OnCancellation != null));
         CancellationPolicy = HasReceiptCancellation || definition.Nodes.Any(node => node is CancellationFinalizerProcessNode)

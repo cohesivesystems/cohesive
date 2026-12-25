@@ -86,7 +86,23 @@ impl<T, G> Selection<T, G> {
 
 impl Plan {
     pub(super) fn prepare(input: &Shape, clauses: Vec<Clause>, policy: AwaitPolicy) -> Check<Self> {
-        if clauses.len() > MAX_AWAIT_CLAUSES
+        if !clauses
+            .iter()
+            .any(|c| matches!(c.source, AwaitSource::Timer { .. }))
+        {
+            return Err("await requires a deadline".into());
+        }
+        Self::alternatives(input, clauses, policy)
+    }
+
+    // Within a scope, body completion can close an undated subscription.
+    pub(super) fn alternatives(
+        input: &Shape,
+        clauses: Vec<Clause>,
+        policy: AwaitPolicy,
+    ) -> Check<Self> {
+        if clauses.is_empty()
+            || clauses.len() > MAX_AWAIT_CLAUSES
             || !(1..=86_400_000).contains(&policy.retention_ms)
             || policy.late != Disposition::Reject
             || policy.stale != Disposition::Reject
@@ -97,7 +113,6 @@ impl Plan {
         }
         let mut ids = BTreeSet::new();
         let mut branches = Vec::new();
-        let mut timer = false;
         for c in clauses {
             if c.id.trim().is_empty() || !ids.insert(c.id.clone()) || c.next.output.is_some() {
                 return Err("invalid await clause identity or continuation".into());
@@ -124,7 +139,6 @@ impl Plan {
             };
             let source = match raw {
                 AwaitSource::Timer { due_at } => {
-                    timer = true;
                     let formula = Formula::new(expression(due_at)?);
                     // Keep a successful input-only link for admission. Otherwise
                     // link against the actual incoming path before admitting it.
@@ -176,9 +190,6 @@ impl Plan {
                 family,
                 source,
             });
-        }
-        if !timer {
-            return Err("await requires a deadline".into());
         }
         Ok(Self {
             retention: policy.retention_ms,
@@ -338,6 +349,10 @@ mod runtime {
     }
 
     impl Snapshot {
+        pub(in super::super) fn contains(&self, id: &str) -> bool {
+            self.deliveries.iter().any(|d| d.id == id)
+        }
+
         pub(crate) fn settled(&self) -> bool {
             self.winner.is_some()
         }
@@ -385,7 +400,7 @@ mod runtime {
             })
         }
 
-        pub(crate) fn due(&self) -> i64 {
+        pub(crate) fn due(&self) -> Option<i64> {
             self.branches
                 .iter()
                 .filter_map(|b| match b.source {
@@ -393,9 +408,8 @@ mod runtime {
                     _ => None,
                 })
                 .min()
-                .expect("mandatory timer")
         }
-        pub(crate) fn latest_due(&self) -> i64 {
+        pub(crate) fn latest_due(&self) -> Option<i64> {
             self.branches
                 .iter()
                 .filter_map(|b| match b.source {
@@ -403,7 +417,6 @@ mod runtime {
                     _ => None,
                 })
                 .max()
-                .expect("mandatory timer")
         }
 
         pub(crate) fn deliver(
@@ -507,6 +520,20 @@ mod runtime {
                 emission: id.map(String::from),
                 ticket: branch.family.as_ref().map(|f| f.ticket.clone()),
             })
+        }
+
+        pub(in super::super) fn check_superseded(
+            &self,
+            s: &Snapshot,
+            previous: Option<i64>,
+            at: i64,
+        ) -> Check<()> {
+            if s.deliveries.is_empty()
+                || previous.is_some_and(|t| s.deliveries.iter().any(|d| d.at < t))
+            {
+                return Err("invalid superseded delivery".into());
+            }
+            self.choose(s, at).map(|_| ())
         }
 
         pub(crate) fn settle(&self, s: &mut Snapshot, at: i64) -> Check<()> {

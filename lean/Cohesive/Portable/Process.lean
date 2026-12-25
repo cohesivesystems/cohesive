@@ -52,6 +52,14 @@ structure WorkLimits where
   capacityDomains : List (String × Nat) := []
   deriving Lean.ToJson, BEq
 
+/-- A subscription either takes ownership of the exit or runs alongside the body. -/
+inductive HandlerMode where
+  /-- A winning subscription closes sibling work before its continuation runs. -/
+  | interrupting
+  /-- Additional work runs alongside the body and cannot win the scope. -/
+  | nonInterrupting
+  deriving Lean.ToJson, BEq
+
 /-- A threshold of eligible branch completions. -/
 inductive JoinMode where
   /-- All branches. -/
@@ -60,6 +68,8 @@ inductive JoinMode where
   | any
   /-- An explicit positive quorum. -/
   | requiredCount (count : Nat)
+  /-- Only the body or a winning interrupt may resolve this scheduled join. -/
+  | eventScope (handlers : List (String × HandlerMode))
   deriving Lean.ToJson, BEq
 
 /-- How failures affect the decision. -/
@@ -119,7 +129,7 @@ structure JoinPolicy where
 /-- Interpret the completion threshold independently of physical scheduling. -/
 def JoinMode.threshold (total : Nat) : JoinMode → Nat
   | .all => total
-  | .any => 1
+  | .any | .eventScope _ => 1
   | .requiredCount n => n
 
 /-- Read attempts cover the entire cooperative deadline. Only explicitly
@@ -418,8 +428,8 @@ structure AwaitCandidate where
   /-- Stable delivery identity, absent for a timer. -/
   emission : Option String
 
--- The C# reference uses ordinal UTF-16 ordering even for non-BMP identifiers.
-private def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
+/-- Return UTF-16 code units for the same ordinal tie-breaks as the C# reference, including non-BMP identifiers. -/
+def ordinalUnits (s : String) : List Nat := s.toList.flatMap fun c =>
   let n := c.toNat
   if n < 65536 then [n] else
     let offset := n - 65536
@@ -636,6 +646,7 @@ def ReadPolicy.check (p : ReadPolicy) : Except String Unit := do
 def JoinPolicy.check (p : JoinPolicy) (ids : List String) (limits : WorkLimits) :
     Except String Unit := do
   limits.check
+  if p.mode matches .eventScope _ then throw "event scope requires scheduled branches"
   let n := ids.length
   let need := p.mode.threshold n
   if n < 2 || n > limits.maximumItems || ids.eraseDups.length != n || need == 0 || need > n then
@@ -719,9 +730,8 @@ private def transfers : Effect → Except String (List Continuation)
     if legacy && clauses.any (fun c => (c.source matches .signal ..) || (c.source matches .inbound ..)) then
       throw "cannot mix typed signals and legacy interactions"
     unless legacy do
-      unless clauses.length ≤ maxAwaitClauses && policy.retentionMs ≤ 86400000 &&
-          clauses.any (fun c => c.source matches .timer ..) do
-        throw "expected bounded alternatives with a mandatory timer"
+      unless clauses.length ≤ maxAwaitClauses && policy.retentionMs ≤ 86400000 do
+        throw "expected bounded alternatives"
     for clause in clauses do
       if clause.id.trimAscii.isEmpty then throw "blank clause id"
       if let .timer due := clause.source then
@@ -811,6 +821,7 @@ private def transfers : Effect → Except String (List Continuation)
     unless names.all (fun id => !id.trimAscii.isEmpty) && bad.output.isNone && ok.onCancellation.isNone do
       throw "expected named branches and plain failure edge"
     match mode with
+    | .eventScope _ => throw "event scope requires scheduled branches"
     | .any | .requiredCount _ =>
       unless ms > 0 && ms ≤ 86400000 && ok.reply?.isSome &&
           ok.next.output.isSome && ok.caseId == "completed" do
@@ -855,6 +866,12 @@ private def transfers : Effect → Except String (List Continuation)
     unless policy.maxUnchanged < policy.maxOccurrences do throw "invalid recurrence bounds"
     return [again, ok, exhausted, stalled]
   | .cancellationFinalizer child => do child.check; return []
+
+/-- The linker must prove ownership by a finite scope before admitting a
+typed wait without a fallback deadline. -/
+def Effect.requiresScope : Effect → Bool
+  | .awaitMatch clauses _ => !clauses.any (fun c => c.source matches .timer .. | .interaction ..)
+  | _ => false
 
 /-- Structural validation and complete enumeration of control transfers.
 Contract resolution and durable lifecycle analysis belong to target admission. -/
@@ -949,6 +966,11 @@ def Effect.inputs : Effect → List ValuePath
 the field order of record paths are preserved. -/
 def Effect.canonical : Effect → Effect
   | .fork branches limits label => .fork (branches.mergeSort (fun a b => a.id ≤ b.id)) limits label
+  | .join policy next =>
+    match policy.mode with
+    | .eventScope handlers =>
+      .join {policy with mode := .eventScope (handlers.mergeSort fun a b => ordinalUnits a.1 ≤ ordinalUnits b.1)} next
+    | _ => .join policy next
   | other => other
 
 /-- Minimum lifetime of an accepted workflow invocation, independent of its executor. -/

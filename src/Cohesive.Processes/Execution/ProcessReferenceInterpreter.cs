@@ -505,10 +505,12 @@ public static partial class ProcessReferenceInterpreter
                 }
                 else
                 {
-                    var ready = tokens
-                        .Where(static token => token.Disposition == ExecutionTokenDisposition.Ready)
-                        .OrderBy(static token => token.Id.Value, StringComparer.Ordinal)
-                        .Select(static token => token.Id)
+                    var runnable = tokens.Where(static token => token.Disposition == ExecutionTokenDisposition.Ready);
+                    var ordered = plan.HasEventScopes
+                        ? runnable.OrderBy(SubscriptionOrder, StringComparer.Ordinal)
+                            .ThenBy(static token => token.Id.Value, StringComparer.Ordinal)
+                        : runnable.OrderBy(static token => token.Id.Value, StringComparer.Ordinal);
+                    var ready = ordered.Select(static token => token.Id)
                         .ToArray();
                     if (ready.Length == 0)
                     {
@@ -1087,6 +1089,16 @@ public static partial class ProcessReferenceInterpreter
                     continue;
                 }
 
+                if (input.Target.WaitRegistrationId is null && Handler(target) != ProcessHandlerMode.None)
+                {
+                    var missing = Receipt(input, ProcessInputAdmissionDisposition.MissingTarget,
+                        ProcessInputAdmissionReason.MissingTarget);
+                    UpsertActivationAdmission(missing);
+                    receipts.Add(missing);
+                    AddInputTrace(input, missing, "handler-requires-wait-occurrence");
+                    continue;
+                }
+
                 ProcessWaitState? activeWait;
                 if (input.Target.WaitRegistrationId is { } exactRegistration)
                 {
@@ -1234,13 +1246,36 @@ public static partial class ProcessReferenceInterpreter
                     plan.ValidationContext.ShapeGraph);
         }
 
+        ProcessHandlerMode Handler(ProcessTokenState token)
+        {
+            if (!plan.HasEventScopes || token.ForkMembership is not { } member)
+                return ProcessHandlerMode.None;
+            var fork = GetFork(member.RegistrationId);
+            return ((ForkProcessNode)plan.GetNode(fork.Fork)).HandlerOf(member.Branch);
+        }
+
+        // Arm before body work. At resume an eligible interrupt preempts other waits,
+        // then additional handlers run before the body can reach its join.
+        string SubscriptionOrder(ProcessTokenState token)
+        {
+            if (!plan.HasEventScopes || plan.GetNode(token.Node) is not AwaitMatchProcessNode)
+                return "2";
+            return Handler(token) switch
+            {
+                ProcessHandlerMode.Interrupting => "0" + token.ForkMembership!.Branch.Value,
+                ProcessHandlerMode.NonInterrupting => "1" + token.ForkMembership!.Branch.Value,
+                _ => "2"
+            };
+        }
+
         void ResumeExistingWaits()
         {
-            foreach (var waitId in waits
-                         .Where(static wait => wait.Active)
-                         .OrderBy(static wait => wait.RegistrationId.Value, StringComparer.Ordinal)
-                         .Select(static wait => wait.RegistrationId)
-                         .ToArray())
+            var active = waits.Where(static wait => wait.Active);
+            var ordered = plan.HasEventScopes
+                ? active.OrderBy(wait => SubscriptionOrder(GetToken(wait.Token)), StringComparer.Ordinal)
+                    .ThenBy(static wait => wait.RegistrationId.Value, StringComparer.Ordinal)
+                : active.OrderBy(static wait => wait.RegistrationId.Value, StringComparer.Ordinal);
+            foreach (var waitId in ordered.Select(static wait => wait.RegistrationId).ToArray())
             {
                 if (terminal.Kind != ExecutionTerminalOutcomeKind.None)
                 {
@@ -1248,6 +1283,7 @@ public static partial class ProcessReferenceInterpreter
                 }
 
                 var wait = GetWait(waitId);
+                if (!wait.Active) continue; // An earlier interrupt closed this occurrence.
                 var token = GetToken(wait.Token);
                 if (token.Disposition != ExecutionTokenDisposition.Waiting)
                 {
@@ -2874,10 +2910,38 @@ public static partial class ProcessReferenceInterpreter
                 Step = token.Step + 1
             });
             AddTrace(ProcessTraceEventKind.JoinArrived, token, node.Id, token.ForkMembership.Branch);
+            if (node.Policy.Mode != ProcessJoinMode.EventScope) return;
+            var mode = Handler(token);
+            if (mode == ProcessHandlerMode.NonInterrupting) return;
+            // Another draining branch may cut this round before ResolveJoins runs.
+            var scope = GetFork(token.ForkMembership.RegistrationId);
+            ReplaceFork(scope with { SelectedBranches = [token.ForkMembership.Branch] });
+            if (mode == ProcessHandlerMode.None) CloseSubscriptions(token, interrupt: false);
+        }
+
+        void CloseSubscriptions(ProcessTokenState winner, bool interrupt)
+        {
+            var member = winner.ForkMembership!;
+            var fork = GetFork(member.RegistrationId);
+            foreach (var sibling in fork.Branches)
+            {
+                if (sibling.Token == winner.Id) continue;
+                var token = GetToken(sibling.Token);
+                if (interrupt || plan.GetNode(token.Node) is AwaitMatchProcessNode)
+                    CancelToken(token);
+            }
+            AddTrace(ProcessTraceEventKind.BranchSelected, winner, fork.Join, member.Branch,
+                detail: interrupt ? "scope-interrupted" : "scope-draining");
         }
 
         void ExecuteAwait(ProcessTokenState token, AwaitMatchProcessNode node)
         {
+            if (Handler(token) == ProcessHandlerMode.NonInterrupting
+                && !GetFork(token.ForkMembership!.RegistrationId).SelectedBranches.IsEmpty)
+            {
+                CancelToken(GetToken(token.Id));
+                return;
+            }
             var timers = node.Clauses
                 .OfType<ProcessAwaitTimerClause>()
                 .Select(clause => new ProcessTimerState(
@@ -3137,6 +3201,8 @@ public static partial class ProcessReferenceInterpreter
                 winner.Clause.Id,
                 winnerEmission,
                 winner.Input is null ? "timer" : "interaction");
+            if (Handler(token) == ProcessHandlerMode.Interrupting)
+                CloseSubscriptions(token, interrupt: true);
             Resume(updated, winner.Clause.Continuation, winner.Value);
             DispositionAwaitLosers(node, wait, token.Id, winner);
             return true;
@@ -3185,8 +3251,11 @@ public static partial class ProcessReferenceInterpreter
             {
                 var fork = GetFork(registrationId);
                 var join = (JoinProcessNode)plan.GetNode(fork.Join);
+                var source = (ForkProcessNode)plan.GetNode(fork.Fork);
                 var completed = fork.Branches
-                    .Where(static branch => branch.Disposition == ExecutionTokenDisposition.Completed)
+                    .Where(branch => branch.Disposition == ExecutionTokenDisposition.Completed
+                        && (join.Policy.Mode != ProcessJoinMode.EventScope
+                            || source.CanWinScope(branch.Branch)))
                     .ToArray();
                 var failed = fork.Branches
                     .Where(static branch => branch.Disposition == ExecutionTokenDisposition.Failed)
@@ -3210,7 +3279,7 @@ public static partial class ProcessReferenceInterpreter
                 var threshold = join.Policy.Mode switch
                 {
                     ProcessJoinMode.All => fork.Branches.Length,
-                    ProcessJoinMode.Any => 1,
+                    ProcessJoinMode.Any or ProcessJoinMode.EventScope => 1,
                     ProcessJoinMode.RequiredCount => join.Policy.RequiredCount,
                     _ => throw new InvalidOperationException("Compiled Join has an unsupported completion mode.")
                 };
@@ -3344,7 +3413,7 @@ public static partial class ProcessReferenceInterpreter
 
             var observed = join.Policy.Mode switch
             {
-                ProcessJoinMode.Any when winners.Count == 1 => winners[0],
+                ProcessJoinMode.Any or ProcessJoinMode.EventScope when winners.Count == 1 => winners[0],
                 ProcessJoinMode.RequiredCount => ObservationValue.FromImmutableArray(winners.MoveToImmutable()),
                 _ => throw new InvalidOperationException(
                     $"Join '{join.Id.Value}' has a result projection incompatible with mode '{join.Policy.Mode}'.")

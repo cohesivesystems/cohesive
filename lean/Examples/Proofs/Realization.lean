@@ -19,6 +19,7 @@ private def expected : List Witness := [
 -- the workflow's transaction requirements.
 attribute [local cbv_opaque] fulfill
 @[local cbv_eval] private theorem noScopes : fulfill.isolationSites = [] := by rfl
+@[local cbv_eval] private theorem noContinuations : fulfill.continuations = [] := by rfl
 @[local cbv_eval] private theorem lifetime : fulfill.durability = .optional := by rfl
 @[local cbv_eval] private theorem attempts : fulfill.recovery = .ephemeral := by rfl
 

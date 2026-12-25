@@ -1229,8 +1229,36 @@ public static class ProcessContinuationValidator
                     observed: activeInDomain.ToString(CultureInfo.InvariantCulture));
             }
 
+            if (joinNode.Policy.Mode == ProcessJoinMode.EventScope && !attemptAllowsAbortedFork)
+            {
+                ProcessForkBranchState? interrupt = null;
+                foreach (var entry in forkNode.Branches)
+                {
+                    if (!branchesById.TryGetValue(entry.Id, out var branch)) continue;
+                    var fired = entry.Handler == ProcessHandlerMode.Interrupting &&
+                        waits.Values.Any(w => w.Wait.Token == branch.Token && w.Wait.WinnerClause != null);
+                    if (fired) interrupt = branch;
+                    if (branch.Disposition == ExecutionTokenDisposition.Pending
+                        || entry.Handler == ProcessHandlerMode.Interrupting && !fired
+                            && tokens.TryGetValue(branch.Token, out var token) && token.Token.Node != entry.Start.Target
+                        || !fork.SelectedBranches.IsEmpty && waits.Values.Any(w => w.Wait.Token == branch.Token
+                            && w.Wait.Active && w.Wait.Kind == ProcessWaitKind.AwaitMatch))
+                        Error(ProcessContinuationDiagnosticCodes.ForkStateMismatch,
+                            "Scoped work must retain eager admission, interrupt evidence and subscription closure.",
+                            location, subject: entry.Id.Value);
+                }
+                if (interrupt is not null && branchesById.Values.Any(b => b != interrupt
+                    && (!IsTerminal(b.Disposition) || sourceWins(b))))
+                    Error(ProcessContinuationDiagnosticCodes.ForkStateMismatch,
+                        "An interrupt must close all siblings before handler work begins.", location, subject: fork.RegistrationId);
+
+                bool sourceWins(ProcessForkBranchState b) =>
+                    b.Disposition == ExecutionTokenDisposition.Completed && forkNode.CanWinScope(b.Branch);
+            }
+
             ValidateForkSelection(
                 fork,
+                forkNode,
                 joinNode.Policy,
                 branchesById,
                 terminalBranchCount,
@@ -1240,6 +1268,7 @@ public static class ProcessContinuationValidator
 
         void ValidateForkSelection(
             ProcessForkState fork,
+            ForkProcessNode source,
             ProcessJoinPolicy policy,
             IReadOnlyDictionary<ExecutionNodeId, ProcessForkBranchState> branchesById,
             int terminalBranchCount,
@@ -1249,13 +1278,15 @@ public static class ProcessContinuationValidator
             var threshold = policy.Mode switch
             {
                 ProcessJoinMode.All => fork.Branches.Length,
-                ProcessJoinMode.Any => 1,
+                ProcessJoinMode.Any or ProcessJoinMode.EventScope => 1,
                 ProcessJoinMode.RequiredCount => policy.RequiredCount,
                 _ => 0
             };
             var completed = fork.Branches
-                .Where(static branch => branch is not null
-                    && branch.Disposition == ExecutionTokenDisposition.Completed)
+                .Where(branch => branch is not null
+                    && branch.Disposition == ExecutionTokenDisposition.Completed
+                    && (policy.Mode != ProcessJoinMode.EventScope
+                        || source.CanWinScope(branch.Branch)))
                 .ToArray();
             HashSet<ExecutionNodeId> selectedIds = [];
             List<ProcessForkBranchState> selected = new(fork.SelectedBranches.Length);

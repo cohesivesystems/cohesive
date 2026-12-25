@@ -297,6 +297,25 @@ public sealed class CanonicalProcessIrTests
         Assert.Equal(first, restored);
         Assert.Contains("\"maximumStartsPerActivation\":1", firstJson, StringComparison.Ordinal);
         Assert.Contains("\"capacityDomain\":\"resource/a\"", firstJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"handler\"", firstJson, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(ProcessHandlerMode.Interrupting)]
+    [InlineData(ProcessHandlerMode.NonInterrupting)]
+    public void EventScope_BranchRoleRoundTripsAndOrdinaryBranchesOmitIt(ProcessHandlerMode mode)
+    {
+        var options = ExecutionDefinitionJsonSerializer.CreateOptions();
+        var edge = Edge("edge/update", "wait");
+        var branch = new ProcessForkBranch(new("update"), edge, handler: mode);
+        var json = JsonSerializer.Serialize(branch, options);
+
+        Assert.Equal(branch, JsonSerializer.Deserialize<ProcessForkBranch>(json, options));
+        var legacy = new ProcessForkBranch(branch.Id, edge, capacityDomain: null);
+        var ordinary = JsonSerializer.Serialize(legacy, options);
+        Assert.DoesNotContain("\"handler\"", ordinary, StringComparison.Ordinal);
+        Assert.Equal(ProcessHandlerMode.None, JsonSerializer.Deserialize<ProcessForkBranch>(ordinary, options)!.Handler);
+        Assert.Equal(ordinary, JsonSerializer.Serialize(new ProcessForkBranch(branch.Id, edge), options));
     }
 
     [Fact]

@@ -124,6 +124,9 @@ public static class ProcessDefinitionDiagnosticCodes
     /// <summary>A required-count Join threshold is incompatible with its reciprocal Fork.</summary>
     public const string JoinRequiredCountInvalid = "processes.ir.joinRequiredCountInvalid";
 
+    /// <summary>A subscription or its owning join cannot preserve the declared scope lifetime.</summary>
+    public const string EventScopeInvalid = "processes.ir.eventScopeInvalid";
+
     /// <summary>A Join makes completion order semantic while declaring it unobservable.</summary>
     public const string JoinCompletionPolicyInvalid = "processes.ir.joinCompletionPolicyInvalid";
 
@@ -1631,11 +1634,11 @@ public static class ProcessDefinitionValidator
             }
 
             var resultLocation = Child(location, "result");
-            if (join.Policy is null || join.Policy.Mode is not (ProcessJoinMode.Any or ProcessJoinMode.RequiredCount))
+            if (join.Policy is null || join.Policy.Mode is not (ProcessJoinMode.Any or ProcessJoinMode.EventScope or ProcessJoinMode.RequiredCount))
             {
                 Error(
                     ProcessDefinitionDiagnosticCodes.JoinResultProjectionInvalid,
-                    "Only Any and RequiredCount Joins may project selected branch results.",
+                    "Only Any, EventScope and RequiredCount Joins may project selected branch results.",
                     resultLocation,
                     subject: join.Id.Value);
             }
@@ -1728,7 +1731,7 @@ public static class ProcessDefinitionValidator
             ]);
             return mode switch
             {
-                ProcessJoinMode.Any => new(winner),
+                ProcessJoinMode.Any or ProcessJoinMode.EventScope => new(winner),
                 ProcessJoinMode.RequiredCount => new(new ArrayTypeRef(winner)),
                 _ => null
             };
@@ -2650,6 +2653,17 @@ public static class ProcessDefinitionValidator
                         }
                     }
                     ValidateJoinThreshold(join, joinInfo.Location, fork.Branches.Length);
+                    var scoped = join.Policy?.Mode == ProcessJoinMode.EventScope;
+                    if (scoped && (join.Policy != ProcessJoinPolicy.EventScope
+                        || fork.Branches.Length < 2
+                        || fork.Branches.Count(b => b?.Handler == ProcessHandlerMode.None) != 1
+                        || fork.Limits?.MaximumStartsPerActivation < fork.Branches.Length
+                        || fork.Limits?.MinimumParallelism != fork.Branches.Length
+                        || definition.RecoveryPolicy != ProcessRecoveryPolicy.ContinueAttempt
+                        || !fork.CapacityDomains.IsDefaultOrEmpty))
+                        Error(ProcessDefinitionDiagnosticCodes.EventScopeInvalid,
+                            "An event scope needs one body, at least one handler, eager admission, ContinueAttempt recovery and the EventScope join policy.",
+                            pair.Value.Location, subject: fork.Id.Value);
                     var branchAnalyses = ImmutableArray.CreateBuilder<BranchLineageInfo>(fork.Branches.Length);
                     var ownedIngress = new HashSet<EdgeInfo>();
                     for (var index = 0; index < fork.Branches.Length; index++)
@@ -2667,6 +2681,35 @@ public static class ProcessDefinitionValidator
 
                         var analysis = AnalyzeForkBranch(branch, startEdge, join.Id, outgoing);
                         branchAnalyses.Add(analysis);
+                        if (branch.Handler != ProcessHandlerMode.None &&
+                            (!scoped || !Enum.IsDefined(branch.Handler)
+                                || nodes[branch.Start.Target].Node is not AwaitMatchProcessNode))
+                            Error(ProcessDefinitionDiagnosticCodes.EventScopeInvalid,
+                                "A handler must start at AwaitMatch and belong to an EventScope join.",
+                                pair.Value.Location, subject: branch.Id.Value);
+                        if (scoped)
+                        {
+                            if (branch.Handler == ProcessHandlerMode.Interrupting &&
+                                analysis.Nodes.Any(id => outgoing.TryGetValue(id, out var exits)
+                                    && exits.Any(e => e.Edge.Target == branch.Start.Target)))
+                                Error(ProcessDefinitionDiagnosticCodes.EventScopeInvalid,
+                                    "An interrupting subscription cannot return to its entry.",
+                                    pair.Value.Location, subject: branch.Id.Value);
+                            foreach (var id in analysis.Nodes)
+                            {
+                                if (!nodes.TryGetValue(id, out var member)) continue;
+                                if (member.Node is InvokeProcessProcessNode { Cancellation: ProcessChildCancellationPolicy.Detach }
+                                    or ForEachPartitionProcessNode or ForkProcessNode
+                                    || member.Node is AwaitMatchProcessNode wait &&
+                                        (wait.Clauses.Any(c => c is ProcessAwaitInteractionClause { RequestObligation: not null }
+                                            || branch.Handler != ProcessHandlerMode.None
+                                                && c is ProcessAwaitInteractionClause { Contract: not SignalContractReference })
+                                         || branch.Handler == ProcessHandlerMode.Interrupting && id != branch.Start.Target))
+                                    Error(ProcessDefinitionDiagnosticCodes.EventScopeInvalid,
+                                        "Use propagated children and directed signal or timer subscriptions. Interrupts are one-shot. Place nested fan-out in a child.",
+                                        member.Location, subject: id.Value);
+                            }
+                        }
                         ownedIngress.UnionWith(analysis.JoinIngress);
                         if (analysis.Converges)
                             continue;

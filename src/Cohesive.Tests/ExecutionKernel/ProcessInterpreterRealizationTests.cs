@@ -163,6 +163,7 @@ public sealed class ProcessInterpreterRealizationTests
             ParallelCompensationTests.Shipping().Plan,
             ParallelCompensationTests.Shipping(cancellable: true).Plan,
             ForkPlan(),
+            ProcessDurableRuntimeTests.ReviewScope(ProcessControlTestFixture.Create()).Plan,
             DurableReadPlan(),
             Compile(
                 new CanonicalProcessDefinition(

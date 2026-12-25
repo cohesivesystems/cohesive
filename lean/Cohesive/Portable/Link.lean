@@ -1,3 +1,4 @@
+import Cohesive.Portable.EventScope
 import Cohesive.Portable.ApplicationIR
 import Cohesive.Portable.Lower
 import Cohesive.Portable.QueryLower
@@ -90,8 +91,9 @@ private structure ContractUse where
   outcomes : List String := []
   completions : List (Option (IR.Ref × Wire.Layout)) := []
   targets : List String := []
-  forks : List (String × List String × IR.Process.WorkLimits) := []
+  forks : List (String × List IR.Process.ScheduledBranch × IR.Process.WorkLimits) := []
   joins : Nat := 0
+  undated : Nat := 0
   tickets : List String := []
   sends : List String := []
   awaitsTurn : Bool := false
@@ -300,6 +302,7 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
     FlowM (IR.Process.Flow result) := do
   if scope.context != .request then throw "row actions cannot suspend"
   if let .reply .. := spec then modify fun s => {s with replies := true}
+  if spec.requiresScope then modify fun s => {s with undated := s.undated + 1}
   if let .awaitMatch clauses _ := spec then
     for clause in clauses do
       let checkOperand (p : IR.Process.PolicyValue) (expected : Scalar) : FlowM Unit := do
@@ -363,7 +366,7 @@ private def linkEffect (input : Shape) (scope : Scope) (spec : IR.Process.Effect
   modify fun s => {s with targets := edges.map (·.target) ++ s.targets}
   match spec with
   | .fork branches limits label =>
-    modify fun s => {s with forks := (label, branches.map (·.id), limits) :: s.forks}
+    modify fun s => {s with forks := (label, branches, limits) :: s.forks}
   | .join .. => modify fun s => {s with joins := s.joins + 1}
   | _ => pure ()
   return .effect spec.canonical
@@ -657,6 +660,21 @@ private def checkCoverage (w : Workflow input result) (kind : String)
       (if extra.isEmpty then [] else [s!"undeclared {extra}"])
   throw s!"{w.source} {w.id}@{w.revision} [workflow.{kind}] {kind} mismatch, {reason}"
 
+private def checkEventScope (label : String) (branches : List IR.Process.ScheduledBranch)
+    (limits : IR.Process.WorkLimits) (p : IR.Process.JoinPolicy)
+    (handlers : List (String × IR.Process.HandlerMode)) (blocks : List (String × IR.Process.Flow r)) :
+    Except String (List String) := do
+  let ids := branches.map (·.id)
+  let names := handlers.map Prod.fst
+  unless names.eraseDups.length == names.length && names.length + 1 == ids.length &&
+      names.all ids.contains && p.failure == .failFast && p.cancellation == .awaitRemaining &&
+      p.order == .branchIdentity && p.onCancellation.isNone && p.winners.isNone &&
+      limits.minimumParallelism == ids.length && limits.maximumStartsPerActivation == ids.length &&
+      limits.maximumParallelism == ids.length && limits.maximumItems == ids.length &&
+      branches.all (fun b => b.entry.output.isNone && b.capacity.isNone) &&
+      limits.capacityDomains.isEmpty do throw "invalid durable event scope"
+  IR.Process.EventScope.members label branches handlers blocks
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -693,11 +711,35 @@ private def lowerWorkflow (symbols : Symbols) :
       unless reached.contains label do throw s!"{w.id}: unreachable continuation '{label}'"
     -- A scheduled join has a single owner and a distinct resumption label.
     if use.joins != joins.size then throw s!"{w.id}: join requires its own continuation"
-    for (label, ids, limits) in use.forks do
+    let mut privateLabels := []
+    for (label, branches, limits) in use.forks do
       let some p := joins[label]? | throw s!"{w.id}: missing or shared join '{label}'"
-      p.check ids limits
+      let ids := branches.map (·.id)
+      if let .eventScope handlers := p.mode then
+        ({p with mode := .any} : IR.Process.JoinPolicy).check ids limits
+        unless w.durability == .required && w.recovery != .restartAttempt && w.atomicIsolation?.isNone do
+          throw "event scope requires durable continue-attempt recovery"
+        let owns := fun (b : IR.Process.Flow result) => match b with
+          | .effect (.fork _ _ join) => join == label
+          | _ => false
+        unless owns entry || blocks.any (fun (_, b) => owns b) do
+          throw "event scope requires its own block"
+        let members ← checkEventScope label branches limits p handlers blocks.toList
+        -- The only incoming edges are branch starts and internal transfers.
+        let incoming := use.targets.filter fun t => t == label || members.contains t
+        let internal := members.flatMap fun name => graph.getD name []
+        if incoming.length != internal.length + branches.length then
+          throw "external transfer into an event scope"
+        if members.any privateLabels.contains then throw "shared event scope continuation"
+        privateLabels := members ++ privateLabels
+      else p.check ids limits
       joins := joins.erase label
     unless joins.isEmpty do throw s!"{w.id}: join without fork"
+    let scopedWaits := blocks.filter fun (label, b) =>
+      privateLabels.contains label && match b with
+        | .effect op => op.requiresScope
+        | _ => false
+    if use.undated != scopedWaits.size then throw "typed waits outside an event scope require a timer"
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
     let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []

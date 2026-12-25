@@ -576,6 +576,11 @@ impl PostgresApplication {
                         Saved::Send(serde_json::from_value(action).map_err(|e| e.to_string())?)
                     }
                     None if work == "inboundReply" => Saved::Reply(action),
+                    None if work.get("eventScope").is_some() => Saved::Scope(
+                        serde_json::from_value(work["eventScope"].take())
+                            .map_err(|e| e.to_string())?,
+                        serde_json::from_value(action).map_err(|e| e.to_string())?,
+                    ),
                     None if work.get("awaitMatch").is_some() => Saved::Match(
                         serde_json::from_value(work["awaitMatch"].take())
                             .map_err(|e| e.to_string())?,
@@ -659,7 +664,13 @@ impl PostgresApplication {
                     .await?;
                 Ok(None)
             }
-            Ok(Activation::Match(plan)) => {
+            Ok(cut @ (Activation::Match(_) | Activation::Scope(_))) => {
+                use super::selection::Registration;
+                let plan = match cut {
+                    Activation::Match(plan) => Registration::AwaitMatch(plan),
+                    Activation::Scope(scope) => Registration::EventScope(scope),
+                    _ => unreachable!(),
+                };
                 if position() < replay.saved.len() {
                     return Err(TaskError::Deferred(
                         "workflow observation past match".into(),

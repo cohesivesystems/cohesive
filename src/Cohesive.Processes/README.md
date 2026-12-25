@@ -312,7 +312,7 @@ root, no commit receipt on that invocation and a target supporting `typedTransit
 - Typed Relation reads and queries, Transition invocations, and request/effect protocols.
 - `if`, exact `switch`, Choice and Match, typed returns, and authored failures.
 - Durable events, signals, timers, waits, and deterministic arbitration.
-- Fork/Join, child Processes, bounded partitions, and bounded recurrence.
+- Fork/Join, [scoped event handlers](../../docs/decisions/scoped-event-handlers.md), child Processes, bounded partitions, and bounded recurrence.
 - Cancellation finalization, compensation requirements, retries, and recovery policy.
 - Static validation, capability realization, simulation, reference execution, and durable-runtime interpretation.
 
