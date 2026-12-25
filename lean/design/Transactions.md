@@ -398,11 +398,20 @@ def refused : Workflow Benchmark.Key Remainder.Lookup :=
 #eval refused.checkScopes
 ```
 
-The diagnostic contains the workflow declaration site, `test/refusal@1`,
-the path `/body/declined/checkpoint`, and
-`processes.compilation.atomicScope.crossesDurableBoundary`. The source is
-the workflow's start position. The path follows the typed body to the
-failing step. It is not a source range or a persisted continuation ID.
+The error points at `checkpoint` inside the refusal arm. For example, if
+the statement starts on line 129 at column 9, the diagnostic begins with
+
+```text
+WorkflowDiagnostics.lean:129:9-129:19 test/refusal@1 /body/declined/checkpoint [processes.compilation.atomicScope.crossesDurableBoundary]
+```
+
+Tools can read `ScopeDiagnostic.span?` for the file name and one-based
+start and end positions. Columns count Unicode characters. The end is
+exclusive. The separate `source` field keeps the workflow declaration
+site, which is also the fallback for workflow-wide rules and unlocated
+bodies. The branch path identifies the typed operation even when two
+branches share the same helper or a retry introduces a synthetic timer.
+
 Use a separate workflow for the wait. Returning normally commits a
 successful attempt, so keep an explicit abort wherever rollback is required.
 
@@ -415,8 +424,22 @@ transaction structure. The linker also checks declared inputs, result cases
 and operation references. Deployment checks may report a storage mismatch
 first. For example, a fixed snapshot taken before waiting for an advisory
 lock cannot guarantee a fresh read of a serialized entity. The compiler
-preserves the requested isolation level and identifies the first workflow
-or import with that demand.
+preserves the requested isolation level and identifies the first conflicting
+transaction, workflow or import. A paired saga step covers both its forward
+and compensation blocks. A violation inside either block points to the
+specific command.
+
+As in the C# [process compiler](../../src/Cohesive.Processes/Compilation/ProcessCompilation.cs),
+provenance is separate from executable nodes. Lean builds a source tree
+beside each inline body and indexes resumption trees by continuation label.
+Generated steps inherit the closest enclosing statement. The linker
+uses these locations for task, fetch and guard checks, even when a guard
+requiring overflow evidence follows a checkpoint. Whole-graph errors such
+as unreachable labels retain their existing workflow-level diagnostics.
+Raw Lean body replacements should replace or clear the corresponding `sites`
+or `continuationSites` too. Neither map is exported. Moving statements
+within a declaration preserves wire bytes. The pre-existing declaration
+location still participates in the packaged artifact.
 
 The C# [Process effect analysis](../../src/Cohesive.Processes/Compilation/ProcessEffectAnalysis.cs)
 collects diagnostics by execution node. Lean reuses the durable-boundary and

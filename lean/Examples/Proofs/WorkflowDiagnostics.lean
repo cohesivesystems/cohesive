@@ -154,4 +154,133 @@ private def importSnapshot : Cohesive.Infra.Deployment :=
   msg.contains "import 'orders'" && msg.contains "serializable"
 #guard Remainder.deployment.checkLinks.isOk
 
+-- Read the reported range back from this fixture. This checks the exact
+-- text (including Unicode and indentation) without pinning test line numbers.
+private def excerpt (file : Lean.FileMap) (s : Workflow.Span) : String :=
+  let a := file.ofPosition ⟨s.startLine, s.startColumn - 1⟩
+  let b := file.ofPosition ⟨s.endLine, s.endColumn - 1⟩
+  String.Pos.Raw.extract file.source a b
+
+private def statement (file : Lean.FileMap) (w : Workflow i r) : Option String := do
+  let .error d := w.validateScopes | none
+  let s ← d.span?
+  guard (s.file == "WorkflowDiagnostics.lean" && (toString d).startsWith (toString s ++ " "))
+  return excerpt file s
+
+private def graph : Workflow Benchmark.Key Remainder.Lookup :=
+  Workflow.atomic .readCommitted <|
+    workflow "test/graph" 1 fun _ => {
+      effect (.durableCut { target := "done" })
+      resume done { return .found }
+    }
+
+private def wrongArm : Workflow Benchmark.Key Remainder.Outcome :=
+  Workflow.atomic .readCommitted <|
+    workflow "test/cardinality" 1 fun order => do
+      let rows ← fetch Remainder.reservations {orderId := order.orderId}
+      let line ← require one rows else
+        | .many => do
+          checkpoint
+          return .conflict
+        | .empty => return .missing
+      return .ok
+
+private def rollback : Workflow Benchmark.Key Remainder.Lookup :=
+  workflow "test/handler" 1 fun order => do
+    atomic .readCommitted do
+      require exists Remainder.summary(order.orderId) else abort .missing
+    else reason => do
+      atomic .readCommitted do
+        checkpoint
+      return reason
+    return .found
+
+private def loop : Workflow Benchmark.Key Remainder.Outcome :=
+  Workflow.atomic .readCommitted <|
+    workflow "test/loop" 1 fun order => do
+      let rows ← fetch Remainder.reservations {orderId := order.orderId}
+      for line in rows do
+        require line.remaining == 0 else .conflict
+      return .ok
+
+private def lexical : Workflow Benchmark.Key Remainder.Lookup :=
+  workflow "test/lexical" 1 fun order => do
+    atomic .readCommitted do
+      require exists Remainder.summary(order.orderId) else abort .missing
+    atomic .snapshot do
+      require exists Remainder.summary(order.orderId) else abort .missing
+    return .found
+
+private def queued : Workflow Remainder.Amount Remainder.Result :=
+  workflow "test/queued" 1 fun input => do
+    checkpoint
+    require 1 <= input.quantity - 1 else .conflict
+    return .applied
+
+run_cmd do
+  let file ← Lean.getFileMap
+  unless statement file interrupted == some "checkpoint" &&
+      statement file refused == some "checkpoint" &&
+      statement file wrongArm == some "checkpoint" &&
+      statement file rollback == some "checkpoint" &&
+      statement file afterOne == some "let more ← fetch Remainder.reservations {orderId := order.orderId}" &&
+      statement file nested == some "atomic .snapshot do\n        require exists Remainder.summary(order.orderId) else abort .missing" &&
+      statement file decline == some "require call Benchmark.putBack(input.sku) {quantity := input.quantity} else .failed" &&
+      statement file graph == some "effect (.durableCut { target := \"done\" })" do
+    throwError "expected the failing statement in each scope diagnostic"
+  unless statement file loop == some "for line in rows do\n        require line.remaining == 0 else .conflict" do
+    throwError "expected the loop, including its body"
+  let [(_, _), (.snapshot, some block)] := lexical.isolationSites
+    | throwError "expected a location for the second transaction"
+  let deploy := {fixed with application := {Remainder.service with workflows := [lexical]}}
+  unless excerpt file block == "atomic .snapshot do\n      require exists Remainder.summary(order.orderId) else abort .missing" &&
+      (failure deploy.checkLinks).any (·.contains (toString block)) do
+    throwError "expected the transaction responsible for the deployment mismatch"
+  let [(label, _)] := queued.continuations | throwError "expected one resumption"
+  let some missing := interrupted.sites.span? | throwError "missing read span"
+  -- Standalone linking has no catalog. The unresolved read should name its
+  -- own statement even though its normal continuation has a checkpoint.
+  let free := {interrupted with atomicIsolation? := none}
+  unless (failure free.checkStandalone).any fun msg =>
+      msg.startsWith (toString missing) && msg.contains "unresolved target" do
+    throwError "expected the read responsible for the missing dependency"
+  let some span := (queued.continuationSites.get? label).bind (·.span?)
+    | throwError "missing checkpoint resumption"
+  unless excerpt file span == "require 1 <= input.quantity - 1 else .conflict" &&
+      (failure queued.checkStandalone).any (·.startsWith (toString span)) do
+    throwError "the arithmetic diagnostic must use the resumed guard"
+
+#guard issue wrongArm "crossesDurableBoundary" ["body", "next", "many", "checkpoint"]
+#guard issue rollback "crossesDurableBoundary" ["body", "atomic", "declined", "rollback", "atomic", "checkpoint"]
+
+-- Unlocated bodies and policy errors keep declaration-level diagnostics.
+private def unlocated : Workflow Benchmark.Key Remainder.Lookup :=
+  {interrupted with sites := .empty}
+
+#guard match unlocated.validateScopes with
+  | .error d => d.span?.isNone && (toString d).startsWith unlocated.source
+  | _ => false
+#guard match ({Benchmark.sagaFulfill with durability := .optional}).validateScopes with
+  | .error d => d.span?.isNone
+  | _ => false
+
+-- Hold the existing declaration provenance fixed while moving every
+-- statement. Check the exact portable representation, including labels.
+private def shifted : Workflow Shipping.ShippingRequest Shipping.Result :=
+  workflow "shipping/ship" 1 fun request => do
+
+    let tracking ← request Shipping.shipment else fail .refused
+    parallel all {
+      notify := emit Shipping.started tracking,
+      confirm := await Shipping.delivered until request.dueAt retainMs 86400000 else fail .expired
+    }
+    return .confirmed
+
+private def wire (w : Workflow i r) :=
+  (w.lowerStandalone.bind (·.toJsonPair)).toOption.map Lean.Json.compress
+
+#guard shifted.sites.span? != Shipping.ship.sites.span?
+#guard (wire Shipping.ship).isSome &&
+  wire {shifted with source := Shipping.ship.source} == wire Shipping.ship
+
 end WorkflowDiagnostics
