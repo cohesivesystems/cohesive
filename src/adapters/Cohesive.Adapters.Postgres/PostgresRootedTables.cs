@@ -28,6 +28,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     readonly string table;
     readonly string schema;
     readonly string key;
+    readonly Expression<Func<TRoot, string>> rootIdentity;
     readonly RootedPageLimits limits;
     readonly RootedPageSources sources = new();
     delegate Task<Action<RelationQueryInMemorySources>> ReadResult(NpgsqlDataReader? rows, int limit, CancellationToken ct);
@@ -72,6 +73,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         this.schema = schema;
         this.table = table;
         this.key = Column(key);
+        rootIdentity = key;
         this.limits = limits;
     }
 
@@ -160,12 +162,14 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         string? storageSchema = null) where TDocument : class
     {
         if (built) throw new InvalidOperationException("The view is already bound.");
+        composition?.Validate();
         var reader = RecordReader<TRoot>.Create();
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
             reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
         {
             ChangeSource = changeSource ?? RootedChangeSource.Invalidations,
             GroupDependenciesByRoot = grouped,
+            Composition = composition,
             SourceStorage = (CompileSourceQueries(relation, reader.Fields), separateDocuments)
         };
         built = true;

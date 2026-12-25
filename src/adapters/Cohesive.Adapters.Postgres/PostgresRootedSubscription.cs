@@ -37,6 +37,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
         IReadOnlyDictionary<MaterializationChangeFeedId, IRootedChangeFeed> sources)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        if (composition is not null)
+            throw new NotSupportedException("Composed inputs require explicit change delivery for each physical source.");
         if (plan.Id.Value != view || plan.Revision.Value != relationRevision)
             throw new ArgumentException("Subscription must match the view name and compiled revision.", nameof(plan));
         if (relation.ChangeRoute<TRoot>().Direction is not null)
