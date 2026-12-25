@@ -130,10 +130,47 @@ structure ViewPolicy where
   take? : Option Nat := none
   deriving BEq, Lean.ToJson
 
+/-- Linked selectors for two presentations of a single relational result. -/
+structure GroupPolicy where
+  /-- Public name. -/
+  name : String
+  /-- List path containing one invocation argument. -/
+  path : String
+  /-- Group identifier. -/
+  key : List String
+  /-- Leading descending order. -/
+  descending : List String
+  /-- List inclusion. -/
+  visible : List String
+  /-- Invariant group fields. -/
+  header : List (String × Selector)
+  /-- Child array name. -/
+  collection : String
+  /-- Child identifier. -/
+  orderBy : List String
+  /-- Child fields. -/
+  columns : List (String × Selector)
+  /-- Visible group limit. -/
+  take : Nat
+  /-- Acquisition budget. -/
+  maxRows : Nat
+  /-- Response budget. -/
+  maxBytes : Nat
+  deriving BEq, Lean.ToJson
+
+instance : BEq Query.Document where
+  beq x y := x.target == y.target && x.source == y.source && x.definition == y.definition
+
 /-- The protocol boundary. Private operations have no entry here. -/
 inductive Endpoint where
+  /-- Independent read with two result presentations. -/
+  | grouped (policy : GroupPolicy) (query : Query.Document)
+  /-- Paired read and replacement on an external row. -/
+  | correction (binding : Correction)
   /-- A point GET with an exact stored-result requirement. -/
   | materialized (name path : String) (view : Materialization)
+  /-- An ordered occurrence collection linked at deployment. -/
+  | streamGet (name path : String) (view : Storage.StreamView)
   /-- Named route, including command response policy when applicable. -/
   | http (route : Http)
   /-- A read-only projection of an exact catalog query. -/
@@ -149,11 +186,54 @@ inductive Endpoint where
 
 /-- Exact operation exposed by this endpoint. -/
 def Endpoint.target : Endpoint → Ref
+  | .grouped _ q => q.target
+  | .correction c => c.subject
+  | .streamGet _ _ m => m.target
   | .materialized _ _ m => m.projection.target
   | .http route => route.operation.target
   | .transaction _ _ _ target _ _ => target
   | .view _ _ target _ | .admission _ _ target _ => target
   | .jsonLines _ op => op.target
+
+/-- One service invocation. The application catalog owns the target's
+kind, input and native result. Extra result authorities are explicit. -/
+inductive ServiceCall where
+  /-- Return the target's native contract. -/
+  | invoke : Ref → ServiceCall
+  /-- Disclose a transition decision. -/
+  | decision : Ref → ServiceCall
+  /-- Observe an exact projection of the transition commit. -/
+  | action : Ref → Ref → ServiceCall
+  /-- Run the result query inside the workflow attempt. -/
+  | transaction : Ref → Ref → ServiceCall
+  /-- Project a relational result through a presentation. -/
+  | view : Ref → ServiceCall
+  /-- Start a workflow with independent observation of its status. -/
+  | admit : Ref → ServiceCall
+  deriving BEq, Ord, Lean.ToJson
+
+/-- Canonically ordered, exact operation dependencies, independent of routes. -/
+structure ServiceDefinition where
+  /-- Stable service identity and revision. -/
+  target : Ref
+  /-- Unique local names and unambiguous invocation contracts. -/
+  operations : List (String × ServiceCall)
+  deriving BEq, Lean.ToJson
+
+/-- Recover the service contract from a checked binding. Paths, response
+codes, input encodings and client method names do not contribute. -/
+def Endpoint.serviceCall : Endpoint → Option ServiceCall
+  | .jsonLines _ op => some (.invoke op.target)
+  | .http h => some <| match h.operation with
+    | .command t opts => match opts.reply with
+      | .standard => .invoke t
+      | .decision => .decision t
+      | .projected q | .action q .. => .action t q
+    | op => .invoke op.target
+  | .transaction _ _ _ t _ q => some (.transaction t q)
+  | .view _ _ t _ => some (.view t)
+  | .admission _ _ t _ => some (.admit t)
+  | .materialized .. | .streamGet .. | .grouped .. | .correction .. => none
 
 /-- A receipt-backed operation must fence publication against this condition.
 An absent subject is evaluated from the exact linked initializer. -/
@@ -202,5 +282,37 @@ structure Definition where
   workflows : Array Process.Document
   /-- Public protocol bindings in authoring order. -/
   endpoints : Array Endpoint
+  /-- Optional explicit interface for application operations. -/
+  service? : Option ServiceDefinition := none
+
+private def validStreamRef (ref : Ref) : Bool :=
+  !ref.id.isEmpty && !ref.id.contains '\x00' && 0 < ref.revision && ref.revision < 2^53
+
+/-- Check a stream against the exact published contract, including its
+payload schema and optional producer. An update can come from an external
+table, so only deployment can establish availability of that source. -/
+def Definition.checkStream (app : Definition) (source : Storage.Stream) : Except String Unit := do
+  unless validStreamRef source.target do throw s!"invalid stream '{source.target.id}'"
+  match source with
+  | .changes c => throw s!"{c.target.id}: complete changes require a maintenance subscription"
+  | .published event producer =>
+    unless app.entities.any (fun group => group.transitions.any fun t =>
+        let doc := t.document
+        producer.all (· == doc.target) && match doc.definition.outputs with
+          | .closed (.named specs) _ => specs.contains event
+          | _ => false) do
+      throw s!"{event.id}: no matching named event contract and producer"
+  | .updates stream =>
+    let labels := "id" :: stream.columns.map (·.label)
+    unless validStreamRef stream.subject && !stream.columns.isEmpty && labels.all Get.validPartition &&
+        labels.eraseDups == labels do
+      throw s!"{stream.target.id}: expected a versioned source and distinct projection labels excluding id"
+
+/-- Check the independent consumer identity in addition to its source. -/
+def Definition.checkSubscription (app : Definition) (view : Storage.StreamView) : Except String Unit := do
+  let ref := view.target
+  unless validStreamRef ref do
+    throw s!"invalid subscription '{ref.id}'"
+  app.checkStream view.stream
 
 end Cohesive.Portable.IR.Application

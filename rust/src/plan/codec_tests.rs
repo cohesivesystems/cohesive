@@ -125,6 +125,21 @@ fn generated_programs_match_lean_decisions() {
                 .command_row(expected.remove("command").unwrap())
                 .map_err(|e| e.first())
                 .unwrap();
+            let mut resident = before.clone();
+            let delta = {
+                let sparse = plan.sparse(&mut resident, &cmd).unwrap();
+                serde_json::to_value(sparse.delta(&plan)).unwrap()
+            };
+            assert_eq!(resident, before);
+            let mut expected_delta = expected.clone();
+            let mut after = expected_delta.remove("after").unwrap();
+            after
+                .as_object_mut()
+                .unwrap()
+                .retain(|name, value| case["before"][name] != *value);
+            expected_delta.insert("changes".into(), after);
+            assert_eq!(delta, Value::Object(expected_delta));
+
             let decision = plan.decide(&before, &cmd).unwrap();
             assert_eq!(
                 serde_json::to_value(decision.response(&plan)).unwrap(),
@@ -186,4 +201,108 @@ fn admission_checks_even_unselected_branches_and_boundaries() {
         .unwrap()
         .swap(0, 1);
     rejects(&inventory, "event: expected field");
+}
+
+#[test]
+fn empty_event_records_occupy_one_byte_each() {
+    let mut data = transitions();
+    data["inventory"][1]["outputs"]["event"] = json!([]);
+    data["inventory"][1]["body"] = json!({"emit":[[],{"emit":[[],{"ret":"reserved"}]}]});
+    let (state, command): (SharedState, OperationSpec) = round_trip(&data["inventory"]);
+    let plan = command.prepare(state, Repository::AtomicEntity).unwrap();
+    let mut row = plan
+        .snapshot(
+            serde_json::from_value(json!({
+                "sku":"one","available":5,"partition":"west"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let mut command = vec![0, 0];
+    command.extend(1_f64.to_le_bytes());
+    let layout = plan.preview_layout().unwrap();
+    assert_eq!(layout.event, Some(vec![]));
+    assert_eq!(
+        plan.binary_delta(&layout, &mut row, &command).unwrap(),
+        vec![1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn binary_rules_preserve_pointer_escaping_order_and_truncation() {
+    use super::runtime::ISSUE_LIMIT;
+    let mut data = transitions();
+    let command = &mut data["inventory"][1];
+    command["command"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["a/b~c", "flag"]));
+    command["validation"]["rules"] = Value::Array(
+        (0..=ISSUE_LIMIT)
+            .map(|i| {
+                json!({
+                    "field":"a/b~c", "code":format!("rule.{i}"), "message":"Check the flag.",
+                    "test":{"predicate":{"command":"a/b~c"}}
+                })
+            })
+            .collect(),
+    );
+    let (state, command): (SharedState, OperationSpec) = round_trip(&data["inventory"]);
+    let plan = command.prepare(state, Repository::AtomicEntity).unwrap();
+    let layout = plan.preview_layout().unwrap();
+    let mut row = plan
+        .snapshot(
+            serde_json::from_value(json!({
+                "sku":"one","available":5,"partition":"west"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let before = row.clone();
+    let issues = plan
+        .command_row(json!({"change":"Reserve","quantity":1,"a/b~c":false}))
+        .unwrap_err();
+    assert_eq!(issues.errors.len(), ISSUE_LIMIT);
+    assert_eq!(issues.errors[0].path, "/a~1b~0c");
+    assert!(issues.truncated);
+    let mut bytes = vec![0, 0];
+    bytes.extend(1_f64.to_le_bytes());
+    bytes.push(0);
+    let frame = plan.binary_delta(&layout, &mut row, &bytes).unwrap();
+    assert_eq!(frame[0], 2);
+    assert_eq!(frame[1..], serde_json::to_vec(&issues).unwrap());
+    bytes[0] = 255;
+    assert!(plan.binary_delta(&layout, &mut row, &bytes).is_err());
+    assert_eq!(row, before);
+}
+
+#[test]
+fn overflow_after_a_staged_write_never_changes_the_snapshot() {
+    let mut data = transitions();
+    data["inventory"][1]["body"] = json!({"set":["available",{"lit":2},
+        {"set":["available",{"add":[{"lit":i64::MAX},{"entity":"available"}]},{"ret":"reserved"}]}]});
+    let (state, command): (SharedState, OperationSpec) = round_trip(&data["inventory"]);
+    let plan = command.prepare(state, Repository::AtomicEntity).unwrap();
+    let mut row = plan
+        .snapshot(
+            serde_json::from_value(json!({
+                "sku":"one","available":5,"partition":"west"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let before = row.clone();
+    let cmd = plan
+        .command_row(json!({"change":"Reserve","quantity":1}))
+        .unwrap();
+    let expected = plan.decide(&row, &cmd).err().unwrap();
+    assert!(expected.contains("overflow"));
+    let layout = plan.preview_layout().unwrap();
+    let mut bytes = vec![0, 0];
+    bytes.extend(1_f64.to_le_bytes());
+    assert_eq!(
+        plan.binary_delta(&layout, &mut row, &bytes).unwrap_err(),
+        expected
+    );
+    assert_eq!(row, before);
 }

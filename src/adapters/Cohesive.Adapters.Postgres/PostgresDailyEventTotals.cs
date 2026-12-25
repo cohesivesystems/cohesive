@@ -17,7 +17,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(sum);
         var target = new PostgresDailyEventTotals(runtime.DataSource, StreamFor(sum.Source),
-            sum.Source.Definition, sum.Field, sum.Query.CompilationRequest.DefinitionDocument.DefinitionFingerprint.Value,
+            sum.Source.Revisions, sum.Field, sum.Query.CompilationRequest.DefinitionDocument.DefinitionFingerprint.Value,
             name, undatedDay);
         await target.InstallAsync(cancellationToken).ConfigureAwait(false);
         return target;
@@ -32,7 +32,7 @@ public sealed class PostgresDailyEventTotals
     readonly string measureBody, triggerBody, owner;
 
     internal PostgresDailyEventTotals(NpgsqlDataSource database, PostgresEntityEvents events,
-        EventSourceDefinition source, string field, string aggregateFingerprint, string name, DateOnly? undatedDay)
+        IReadOnlyList<EventRevisionProjection> revisions, string field, string aggregateFingerprint, string name, DateOnly? undatedDay)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (Encoding.UTF8.GetByteCount(name + "__applied") > 63)
@@ -49,10 +49,35 @@ public sealed class PostgresDailyEventTotals
         trigger = PostgresSqlDialect.Identifier(name + "__append").ToSql(PostgresSqlDialect.Instance);
         var day = undatedDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var fallback = day is null ? "NULL::date" : $"DATE '{day}'";
+        var source = revisions[0].Source;
         var evolution = JsonSerializer.Serialize(source.Evolution, EntityStorageJson.Options);
         var contract = JsonSerializer.Serialize(source.Payload, EntityStorageJson.Options);
         // The event codec is private to this adapter. Compare the complete reference, including
         // the fingerprint. No host delegate, command input or guessed change predicate is needed.
+        var selection = $"""
+            IF action->'reducer' IS DISTINCT FROM {Literal(evolution)}::jsonb THEN RETURN; END IF;
+                item := action->'fact'->'value'->'$value'->{Literal(field)};
+                IF action->'fact'->'contract' IS DISTINCT FROM {Literal(contract)}::jsonb
+                   OR
+            """;
+        if (revisions.Count > 1)
+        {
+            // Match each exact contract before using its historical constant. Keep
+            // the single-revision function text stable for installed targets.
+            var branches = new StringBuilder();
+            foreach (var revision in revisions.OrderBy(r => r.Source.Evolution.RevisionId.Value, StringComparer.Ordinal))
+            {
+                var key = Literal(JsonSerializer.Serialize(revision.Source.Evolution, EntityStorageJson.Options));
+                var schema = Literal(JsonSerializer.Serialize(revision.Source.Payload, EntityStorageJson.Options));
+                var item = revision.Defaults.TryGetValue(field, out var value)
+                    ? Literal(JsonSerializer.Serialize(value, EntityStorageJson.Options)) + "::jsonb"
+                    : $"action->'fact'->'value'->'$value'->{Literal(field)}";
+                branches.AppendLine($"WHEN action->'reducer' = {key}::jsonb THEN")
+                    .AppendLine($"IF action->'fact'->'contract' IS DISTINCT FROM {schema}::jsonb THEN RAISE EXCEPTION 'Invalid event contract'; END IF;")
+                    .AppendLine($"item := {item};");
+            }
+            selection = $"CASE\n{branches}ELSE RETURN; END CASE;\n    IF";
+        }
         measureBody = $"""
             DECLARE doc jsonb; action jsonb; item jsonb;
             BEGIN
@@ -66,10 +91,7 @@ public sealed class PostgresDailyEventTotals
                    OR (action->>'position')::bigint IS DISTINCT FROM e.position THEN
                     RAISE EXCEPTION 'Invalid event identity';
                 END IF;
-                IF action->'reducer' IS DISTINCT FROM {Literal(evolution)}::jsonb THEN RETURN; END IF;
-                item := action->'fact'->'value'->'$value'->{Literal(field)};
-                IF action->'fact'->'contract' IS DISTINCT FROM {Literal(contract)}::jsonb
-                   OR action->'fact'->>'state' IS DISTINCT FROM 'concrete'
+                {selection} action->'fact'->>'state' IS DISTINCT FROM 'concrete'
                    OR item->>'$kind' IS DISTINCT FROM 'int64' OR item->>'$value' IS NULL THEN
                     RAISE EXCEPTION 'Invalid event measure';
                 END IF;

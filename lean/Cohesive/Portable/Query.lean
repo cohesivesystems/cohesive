@@ -47,6 +47,9 @@ private def observation : Catalog.Observe s k → Wire.Relational.Mode
 
 private def tree : Node a r → Lower (Wire.Relational.Node (List String) Ref)
   | .scan source => pure (.scan source)
+  | .sumOver name input value byKey order => return .sumOver name (← tree input) value byKey order
+  | .join left right test matched fallback => do
+    return .join (← tree left) (← tree right) (term test) (projection column matched) (fallback.map (projection column))
   | .page input p => return .page (← tree input) p
   | .filter input pred => return .filter (← tree input) (term pred)
   | .project input cols => return .project (← tree input) (projection column cols)

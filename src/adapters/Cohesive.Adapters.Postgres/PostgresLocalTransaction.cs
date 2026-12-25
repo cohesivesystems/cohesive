@@ -18,7 +18,8 @@ public sealed partial class PostgresPersistenceRegistration
     /// <typeparam name="TInput">Command input.</typeparam>
     /// <typeparam name="TOutcome">Business outcome.</typeparam>
     /// <param name="entity">Existing entity on this registration.</param>
-    /// <param name="transition">State-only change with no emitted interactions.</param>
+    /// <param name="transition">State-only change or one derived fact registered with Record.
+    /// The latter is retained in the private stream only. External publication requires an outbox.</param>
     /// <returns>A prepared change scoped to this registration.</returns>
     /// <exception cref="ArgumentNullException">Either argument is null.</exception>
     /// <exception cref="ArgumentException">Invalid transition, entity or creation operation.</exception>
@@ -52,14 +53,19 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
-        var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration);
+        if (PublicationFor(transition) is not null)
+            throw new NotSupportedException("Execute this publishing transition through its atomic Process.");
+        var history = HistoryFor(entity.Definition.StateShape.QualifiedId);
+        var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration,
+            recorded: allowReceiptRegistration ? null : history as PostgresEntityEvents);
         if (plan.Definition.SubjectCreation is not null)
             throw new ArgumentException("PrepareTransition requires an existing entity. Bind creation through an atomic Process.", nameof(transition));
-        return new(this, new(entity.Definition, runtime, attachment.Mapping, stateHistory: HistoryFor(entity.Definition.StateShape.QualifiedId)), plan);
+        return new(this, new(entity.Definition, runtime, attachment.Mapping, stateHistory: history), plan);
     }
 
     CompiledTransitionPlan PrepareLocalPlan<TEntity, TInput, TOutcome>(
-        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration = false)
+        Cohesive.Transitions.Model.EntityDefinition entity, Transition<TEntity, TInput, TOutcome> transition, bool allowReceiptRegistration = false,
+        PostgresEntityEvents? recorded = null)
         where TEntity : notnull
     {
         if (bindings.HistoryConfiguration is not null)
@@ -75,7 +81,9 @@ public sealed partial class PostgresPersistenceRegistration
         var plan = compiled.Plan!;
         if (plan.Definition.Observation != ValueContract.FromShape(entity.Shape))
             throw new ArgumentException("Expected a transition on this mapped entity.", nameof(transition));
-        if (plan.Analysis.Requirements.OfType<TransitionEmissionRequirement>().Any())
+        // A private stream can consume exactly one registered fact. Never drop another interaction.
+        if (plan.Analysis.Requirements.OfType<TransitionEmissionRequirement>().Any(e =>
+            e.Occurrences.Length != 1 || recorded?.Records(transition.Reference, e.Contract) != true))
             throw new NotSupportedException("Use an outbox-enabled execution binding for transitions that emit interactions.");
         EntityMachineBinding.RequireSame(entity, plan.Definition.MachineBinding);
         return plan;
@@ -153,8 +161,8 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         if (applied is not { } result) return null;
         if (result.Write is { } write)
             await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
-        var state = result.State.Deserialize<TEntity>()!;
-        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
+        var state = result.State.Deserialize<TEntity>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
+        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
         return new(state, outcome, result.Decision.Kind);
     }
 }
@@ -178,7 +186,10 @@ public sealed partial class PostgresEntityRepository
             throw new UnauthorizedAccessException("Access to the locked entity was denied.");
         var decision = TransitionReferenceInterpreter.DecideFullState(plan, invocation, input,
             PortableValue.Concrete(plan.Definition.Observation, before.Entity.Observation.Value));
-        if (!decision.Emissions.IsEmpty) throw new NotSupportedException("Local state transitions cannot dispatch emitted interactions.");
+        if (!decision.Emissions.IsEmpty &&
+            (decision.Emissions.Length != 1 || history is not PostgresEntityEvents stream ||
+             !stream.Records(decision.Evidence.Definition, decision.Emissions[0].Contract)))
+            throw new NotSupportedException("Local state transitions cannot dispatch emitted interactions.");
         var projected = TransitionStateProjector.ApplyToEntity(EntityDefinition, id, decision, before.Entity);
         EntityWriteRequest? write = null;
         if (decision.GuaranteeDemands.CommitRequired)
@@ -377,6 +388,11 @@ public sealed partial class PostgresEntityRepository
     internal ValueTask<EntitySnapshot> WriteLocalRow(OperationContext context, NpgsqlTransaction transaction, EntityWriteRequest write) =>
         UpsertCore(context, transaction.Connection!, transaction, write);
 
+    internal string LocalLockSql => lockByPartition.Template.Text;
+
+    internal void BindLocalLock(NpgsqlParameterCollection parameters, string id, string partition) =>
+        BindReadParameters(parameters, lockByPartition.Template, id, partition);
+
     internal PostgresEntityRepositoryMapping LocalMapping => mapping;
     internal Cohesive.Adapters.Sql.SqlCommandTemplate LocalReplace => replace.Template;
     internal void BindLocalReplace(NpgsqlParameterCollection parameters, EntityWriteRequest write) =>
@@ -388,4 +404,10 @@ public sealed partial class PostgresEntityRepository
         if (!StringComparer.Ordinal.Equals(GetPartitionKey(write.Entity), partition))
             throw new InvalidOperationException("A local transition must preserve the locked partition.");
     }
+}
+
+internal sealed partial class PostgresEntityEvents
+{
+    internal bool Records(ExecutionDefinitionReference command, ExecutionDefinitionReference contract) =>
+        policy.RecordsEmission(command, contract);
 }

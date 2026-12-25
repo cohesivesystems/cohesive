@@ -393,6 +393,7 @@ impl StepExecutor<TaskError> for Session<'_> {
                 .take()
                 .ok_or("missing journal block")?;
             let record = SerialObservation {
+                value: None,
                 slot: block.slot,
                 passed: matches!(end, TransactionEnd::Commit),
                 scope: Some(block.decisions),

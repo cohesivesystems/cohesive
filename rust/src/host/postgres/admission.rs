@@ -176,6 +176,12 @@ impl Dispatcher {
         Ok(match status {
             None => http::not_found(rev),
             Some(WorkflowStatus::Pending) => http::empty(Code::ACCEPTED, rev),
+            Some(WorkflowStatus::Cancelling) => {
+                http::reply(Code::ACCEPTED, json!({"status":"Cancelling"}), rev)
+            }
+            Some(WorkflowStatus::Cancelled) => {
+                http::reply(Code::OK, json!({"status":"Cancelled"}), rev)
+            }
             Some(WorkflowStatus::Failed) => fault(),
             Some(WorkflowStatus::Completed(outcome)) => {
                 match policy.results.iter().find(|(token, _)| token == &outcome) {

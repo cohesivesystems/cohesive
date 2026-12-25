@@ -181,7 +181,13 @@ public sealed class TransitionExpressionSiteAnalysis
         Node = node;
         Kind = kind;
         Analysis = Guard.RequireNotNull(analysis);
+        RequiresFinalState = kind == TransitionExpressionSiteKind.EmissionPayload &&
+            (analysis.FieldUses.Any(u => u.Requirement.Binding == TransitionBindingIds.After) ||
+             analysis.BindingUses.Any(u => u.Binding == TransitionBindingIds.After));
     }
+
+    /// <summary>Whether this emission must wait for the final validated candidate.</summary>
+    public bool RequiresFinalState { get; }
 
     /// <summary>Stable identity of the owning Transition construct.</summary>
     public ExecutionNodeId Node { get; }

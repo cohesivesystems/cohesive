@@ -191,6 +191,18 @@ public sealed class PostgresEntityDeliveryTests
             storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
                 routes.Bind(PublishWithSource(), model.Publish.BindIdempotentJson(client, "publish", "publications")));
 
+        internal RequestProviders<Input,Receipt> Providers(HttpClient original, HttpClient other, bool reverse = false)
+        {
+            var a = ("A", "v1", model.Render.BindIdempotentJson(original, "render", "renders"));
+            var b = ("B", "v1", model.Render.BindIdempotentJson(other, "render", "renders"));
+            return reverse ? new(b, a) : new(a, b);
+        }
+
+        internal PostgresDeliveryWorker Routed(RequestProviders<Input,Receipt> providers) =>
+            storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+                routes.Bind(jobs.RequestEffect(model.Render, key: j => j.RenderKey, input: j => new(j.Id),
+                    record: render, receipt: j => j.Rendered, reference: r => r.Reference), providers));
+
         internal PostgresDeliveryWorker Worker(HttpClient client, PostgresDeliveryOptions? options = null,
             bool wrongTransition = false, bool wrongContract = false, bool changedKey = false, ILogger? log = null) =>
             storage.DeliverFrom(jobs, "one", log ?? NullLogger.Instance, routes =>
@@ -215,6 +227,170 @@ public sealed class PostgresEntityDeliveryTests
 
     static HttpClient Client(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) =>
         new(new Handler(send)) { BaseAddress = new("https://example.test/") };
+
+    public sealed record BinaryJob(string Id, string Tenant, byte[] Content, string Key, string Artifact);
+    public sealed record RenderInput(byte[] Content);
+
+    sealed class BinaryExports : IntegrationModel<RenderInput>
+    {
+        internal RequestHandle<RenderInput,Receipt> Render { get; }
+
+        internal BinaryExports() : base("binary-export", "1")
+        {
+            Render = Request<RenderInput>("render").Result<Receipt>("rendered")
+                .Recovery(Recovery("render-key").StableRequestIdentity().ReconcileAmbiguousOutcomes()
+                    .ReusePriorDisposition().RetainEvidenceFor(TimeSpan.FromDays(1)));
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task BinaryInputSurvivesEntityCreationDispatchCompletionAndReadback()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "binary_jobs_" + Guid.NewGuid().ToString("N");
+        var jobs = new DomainModelBuilder().Entity<BinaryJob>("studio/binary");
+        var mapping = PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
+            .Identity(j => j.Id, "id").Partition(j => j.Tenant, "tenant").Column(j => j.Content, "content")
+            .Column(j => j.Key, "job_key").Column(j => j.Artifact, "artifact").Build();
+        var storage = PostgresPersistenceBindings.Define(new("binary"), p => p.Entity(jobs, mapping)).Bind(db, authority: "studio");
+        var repository = storage.Repository(jobs);
+        var render = new BinaryExports().Render;
+        var record = jobs.Transition<Receipt, bool>(new("studio/confirm"), new("1"), t => t
+            .Requires((j, _) => j.Artifact == "", (_, _) => false)
+            .Set(new("store"), j => j.Artifact, (_, r) => r.Reference).Return(true));
+        var effect = jobs.RequestEffect(render, key: j => j.Key, input: j => new(j.Content), record: record,
+            receipt: j => j.Artifact, reference: r => r.Reference);
+        byte[] bytes = [0, 255, 42, 0];
+        byte[]? received = null;
+        using var client = Client(async (request, ct) =>
+        {
+            if (request.Method == HttpMethod.Get) return new(HttpStatusCode.NotFound);
+            received = (await request.Content!.ReadFromJsonAsync<RenderInput>(ct))!.Content;
+            return Accepted("done");
+        });
+        var providers = new RequestProviders<RenderInput,Receipt>(("A", "v1", render.BindIdempotentJson(client, "render", "renders")));
+        var job = new BinaryJob("a", "one", bytes, providers.Select("A").Pin("work"), "");
+        Assert.Equal(bytes, effect.Prepare(ObservationValue.FromObject(job)).Input.Content);
+        await using var create = db.CreateCommand($"""
+            CREATE TABLE {table}(id text NOT NULL, tenant text NOT NULL, content bytea NOT NULL, job_key text NOT NULL,
+                artifact text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id))
+            """);
+        await create.ExecuteNonQueryAsync();
+        try
+        {
+            var context = OperationContext.Create();
+            await repository.Create(context, jobs.Definition.CreateSnapshot(job.Id, job), Cohesive.Storage.EntityCreationPolicy.IfAbsent);
+            using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes => routes.Bind(effect, providers));
+            await worker.RunOnceAsync();
+            Assert.Equal(bytes, received);
+            var stored = await repository.TryGetEntity(context, "a", new(partitionKey: "one"));
+            Assert.Equal("done", stored!.Artifact);
+            Assert.Equal(bytes, stored.Content);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public void ProviderCatalogValidatesBindingsAndRequiresUnambiguousAdmission()
+    {
+        using var client = Client((_, _) => throw new InvalidOperationException("Unexpected request."));
+        var model = new Exports();
+        var render = model.Render.BindIdempotentJson(client, "render", "renders");
+        var publish = model.Publish.BindIdempotentJson(client, "publish", "publications");
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>());
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(("A:B", "v1", render)));
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(
+            ("A", "v1", render), ("A", "v1", render)));
+        Assert.Throws<ArgumentException>(() => new RequestProviders<Input,Receipt>(
+            ("A", "v1", render), ("B", "v1", publish)));
+        var providers = new RequestProviders<Input,Receipt>(("A", "v1", render), ("A", "v2", render));
+        Assert.Throws<ArgumentException>(() => providers.Select("A"));
+        Assert.Throws<ArgumentException>(() => providers.Select("a", "v1"));
+        Assert.Throws<ArgumentException>(() => providers.Select("B"));
+        Assert.Throws<ArgumentException>(() => providers.Select("A", "v1").Pin(".."));
+        Assert.Equal("route1:A:v1:work:42", providers.Select("A", "v1").Pin("work:42"));
+    }
+
+    [Fact]
+    public async Task MissingOrMalformedDestinationCannotReachAnotherAccount()
+    {
+        var calls = 0;
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Accepted("wrong"));
+        });
+        var render = new Exports().Render.BindIdempotentJson(client, "render", "renders");
+        var providers = new RequestProviders<Input,Receipt>(("A", "v2", render), ("B", "v1", render));
+        foreach (var invalid in new[] { "plain-key", "route2:A:v2:key", "route1:A:v2:." })
+            await Assert.ThrowsAsync<ArgumentException>(() => providers.ExecuteAsync(invalid, new("a")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            providers.ExecuteAsync("route1:A:v1:work:42", new("a")));
+        Assert.Equal(0, calls);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ChangedDefaultAfterLostReplyRecoversOnlyThePinnedAccount()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var log = new List<string>();
+        var committed = false;
+        using var original = Client((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                log.Add(Uri.UnescapeDataString(request.RequestUri!.AbsolutePath));
+                return Task.FromResult(committed ? Accepted("original") : new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+            log.Add(request.Headers.GetValues("Idempotency-Key").Single());
+            committed = true;
+            throw new HttpRequestException("Lost after commit");
+        });
+        using var other = Client((_, _) =>
+        {
+            log.Add("wrong destination");
+            return Task.FromResult(Accepted("other"));
+        });
+        var providers = fixture.Providers(original, other);
+        var pin = providers.Select("A").Pin("work:42");
+        await fixture.Sql($"UPDATE #table SET source_key='{pin}' WHERE tenant='one'");
+        using (var first = fixture.Routed(providers))
+            Assert.Equal(1, await first.RunOnceAsync());
+        Assert.Equal(pin, (await fixture.Claim()).Key);
+        await fixture.Due();
+        var restarted = fixture.Providers(original, other, reverse: true);
+        Assert.NotEqual(pin, restarted.Select("B").Pin("work:42"));
+        using var replacement = fixture.Routed(restarted);
+        Assert.Equal(1, await replacement.RunOnceAsync());
+        Assert.Equal(["/renders/work:42", "work:42", "/renders/work:42"], log);
+        Assert.Equal("original//8,//8", await fixture.Status());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ChangingDestinationAfterClaimParksBeforeDispatch()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Seed();
+        var calls = 0;
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Accepted("unexpected"));
+        });
+        using var worker = fixture.Routed(fixture.Providers(client, client));
+        await fixture.Sql("UPDATE #table SET source_key='route1:A:v1:work' WHERE tenant='one'");
+        Assert.Equal((0L, 1L), await fixture.Backfill(worker.KeyBackfillSql));
+        await fixture.Sql("UPDATE #table SET source_key='route1:B:v1:work' WHERE tenant='one'");
+        Assert.Equal(1, await worker.RunOnceAsync());
+        Assert.True((await fixture.Claim()).Parked);
+        Assert.Equal(0, calls);
+    }
 
     [Fact]
     public void OmittedLeaseTracksTimeoutAcrossRecordCopies()
@@ -1236,11 +1412,10 @@ public sealed class PostgresEntityDeliveryTests
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public Task WrongRetainedDecisionRollsBackAndParks() => CheckDecision(refuse: true, corrupt: true);
 
-    static async Task CheckDecision(bool refuse, bool corrupt)
+    static (DomainEntity<Review> Jobs, PostgresPersistenceRegistration Storage, RequestHandle<Input,Receipt> Request,
+        EntityDecisionEffect<Review,Input,Receipt,Disposition,bool> Effect) ReviewMapping(
+        NpgsqlDataSource database, string table, bool corrupt = false)
     {
-        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
-        await using var database = NpgsqlDataSource.Create(connection);
-        var table = $"review_{Guid.NewGuid():N}";
         var jobs = new DomainModelBuilder().Entity<Review>("studio/review");
         var mappings = PostgresPersistenceBindings.Define(new("studio"), b =>
             b.Entity(jobs, PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
@@ -1254,6 +1429,87 @@ public sealed class PostgresEntityDeliveryTests
         var request = new Exports().Render.Failure<Refusal>("refused");
         var effect = jobs.DecisionEffect(request, key: j => j.Key, input: j => new Input(j.Id),
             record: complete, retained: j => new Disposition(j.State, corrupt ? "wrong" : j.Reference));
+        return (jobs, storage, request, effect);
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task FallbackCommitsUnderTheClaimFenceAndResumesAfterReplacement()
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var table = $"review_{Guid.NewGuid():N}";
+        var (jobs, storage, request, effect) = ReviewMapping(database, table);
+        async Task Sql(string text)
+        {
+            await using var command = database.CreateCommand(text);
+            await command.ExecuteNonQueryAsync();
+        }
+        var calls = new List<string>();
+        using var first = Client(async (_, _) =>
+        {
+            calls.Add("first");
+            if (calls.Count == 1)
+                await Sql($"UPDATE {table} SET next_attempt = now() WHERE tenant = 'one'");
+            return new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                { Content = JsonContent.Create(new Refusal("declined")) };
+        });
+        using var second = Client((message, _) =>
+        {
+            calls.Add("second/" + message.Method);
+            return Task.FromResult(calls.Count == 3 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : Accepted("winner"));
+        });
+        IdempotentJsonRequest<Input,ProviderDecision<Receipt,Refusal>> Bind(HttpClient client) =>
+            request.BindIdempotentJson<Refusal>(client, "review", "lookup", "refused", HttpStatusCode.UnprocessableEntity);
+        PostgresDeliveryWorker Worker() => storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
+            routes.Bind(effect, new RequestProviderFallback<Input,Receipt,Refusal>(
+                new(("first","v1",Bind(first)),("second","v1",Bind(second))), (_, reason) => reason.Code == "declined"),
+                win => new Disposition(DecisionState.Accepted, win.Receipt.Reference),
+                _ => new Disposition(DecisionState.Refused, "")));
+        try
+        {
+            await Sql($"""
+                CREATE TABLE {table}(id text, tenant text, key text NOT NULL, state text NOT NULL,
+                    reference text NOT NULL, observation_version bigint NOT NULL, next_attempt timestamptz NOT NULL DEFAULT now(),
+                    delivery_key text, delivery_attempts integer NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('a','one','route2:first/v1,second/v1:k','Pending','',7);
+                """);
+            using (var worker = Worker())
+            {
+                await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => worker.ValidateSchemaAsync());
+                await Sql($"ALTER TABLE {table} ADD COLUMN delivery_fallback text");
+                Assert.Equal(1, (await worker.RunBatchAsync()).Superseded);
+                Assert.False((await worker.InspectAsync("a"))!.HasFallbackCheckpoint);
+                var progress = await worker.RunBatchAsync();
+                Assert.Equal(1, progress.Advanced);
+                Assert.Equal(1, progress.Claimed);
+                Assert.Equal(0, progress.Recorded);
+                Assert.Equal(["first", "first"], calls);
+                Assert.Equal(1, (await worker.RunBatchAsync()).Deferred);
+            }
+            using var replacement = Worker();
+            Assert.True((await replacement.InspectAsync("a"))!.HasFallbackCheckpoint);
+            await Sql($"UPDATE {table} SET next_attempt = now()");
+            Assert.Equal(1, (await replacement.RunBatchAsync()).Recorded);
+            Assert.Equal(["first", "first", "second/GET", "second/GET"], calls);
+            Assert.Equal(new PostgresDeliveryState(0, false, false, false, null), await replacement.InspectAsync("a"));
+            await using var query = database.CreateCommand($"SELECT state || '/' || reference || '/' || observation_version FROM {table}");
+            Assert.Equal("Accepted/winner/8", await query.ExecuteScalarAsync());
+            await Sql($"INSERT INTO {table} (id, tenant, key, state, reference, observation_version, delivery_fallback) VALUES ('b','one','route2:first/v1,second/v1:x','Pending','',1,'broken')");
+            Assert.Equal(1, (await replacement.RunBatchAsync()).Parked);
+            Assert.Equal(4, calls.Count);
+        }
+        finally
+        {
+            await Sql($"DROP TABLE IF EXISTS {table}");
+        }
+    }
+
+    static async Task CheckDecision(bool refuse, bool corrupt)
+    {
+        var connection = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!;
+        await using var database = NpgsqlDataSource.Create(connection);
+        var table = $"review_{Guid.NewGuid():N}";
+        var (jobs, storage, request, effect) = ReviewMapping(database, table, corrupt);
         var pending = new Review("a", "one", "k", DecisionState.Pending, "");
         Assert.True(effect.IsPending(ObservationValue.FromObject(pending)));
         Assert.False(effect.Retains(pending, "k", new(DecisionState.Pending, "")));

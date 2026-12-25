@@ -34,6 +34,8 @@ public static class TransitionExecutionDiagnosticCodes
 
     /// <summary>The entity matches zero or multiple machine states.</summary>
     public const string MachineClassificationInvalid = "transitions.execution.machine.classificationInvalid";
+    /// <summary>The initialized subject classified outside the machine's declared initial state.</summary>
+    public const string MachineInitialStateRequired = "transitions.execution.machine.initialStateRequired";
     /// <summary>An operation declared preservation but changed its machine state.</summary>
     public const string MachinePreservationViolated = "transitions.execution.machine.preservationViolated";
 
@@ -183,6 +185,8 @@ public static class TransitionReferenceInterpreter
         OrderedDictionary<TransitionObservationAccess, PortableValue>? observedReads;
         List<TransitionExecutedPatch>? changedPatches;
         List<TransitionEmissionIntent>? emissions;
+        List<(EmitTransitionNode Emit, Dictionary<ValueBindingId, PortableExpressionValue> Scope,
+            ValueContract Contract, int Position)>? deferredEmissions;
         List<TransitionMachineMovement>? movements;
         List<(ExecutionNodeId Node, TransitionMachineEdgeLink Link, Dictionary<ValueBindingId, PortableExpressionValue> Scope)>? machineTargets;
         Dictionary<FieldPath, ValueContract>? additionalObservationContracts;
@@ -216,6 +220,10 @@ public static class TransitionReferenceInterpreter
                     InitializeSubject();
 
                 var initialMachineState = ClassifyMachine(candidateState: false);
+                if (subjectAbsent && plan.Definition.MachineBinding is { } machine && initialMachineState != machine.Initial)
+                    throw Invalid(TransitionExecutionDiagnosticCodes.MachineInitialStateRequired,
+                        $"Creation must start in '{machine.Initial}', but the initializer produced '{initialMachineState}'.",
+                        plan.Definition.SubjectCreation!.Id);
 
                 foreach (var precondition in plan.Definition.Preconditions)
                 {
@@ -306,6 +314,15 @@ public static class TransitionReferenceInterpreter
                         outcomeIndex--;
                     trace[outcomeIndex] = new(trace[outcomeIndex].Sequence, TransitionTraceEventKind.OutcomeReturned,
                         terminal.Node, detail: kind.ToString());
+                }
+
+                if (deferredEmissions is not null)
+                {
+                    foreach (var pending in deferredEmissions)
+                    {
+                        var intent = Materialize(pending.Emit, pending.Scope, pending.Contract);
+                        (emissions ??= []).Insert(pending.Position, intent);
+                    }
                 }
 
                 return Complete(
@@ -739,16 +756,27 @@ public static class TransitionReferenceInterpreter
             EmitTransitionNode emit,
             Dictionary<ValueBindingId, PortableExpressionValue> scope)
         {
-            var contract = FindExpressionContract(
-                emit.Id,
-                TransitionExpressionSiteKind.EmissionPayload) ?? new ValueContract();
-            var payload = EvaluateTyped(emit.Payload, contract, emit.Id, candidateState: false, scope);
-            (emissions ??= []).Add(new(emit.Id, emit.Contract, payload));
-            AddTrace(
-                TransitionTraceEventKind.EmissionProduced,
-                emit.Id,
-                contract: emit.Contract);
+            var site = plan.Analysis.ExpressionSites.First(s =>
+                s.Node == emit.Id && s.Kind == TransitionExpressionSiteKind.EmissionPayload);
+            var contract = site.Analysis.KnownResult ?? new ValueContract();
+            if (site.RequiresFinalState)
+            {
+                // The lexical scope only grows with immutable, uniquely named bindings.
+                // Keep the original position among any immediately evaluated emissions.
+                deferredEmissions ??= [];
+                deferredEmissions.Add((emit, scope, contract, (emissions?.Count ?? 0) + deferredEmissions.Count));
+            }
+            else
+                (emissions ??= []).Add(Materialize(emit, scope, contract));
             return null;
+        }
+
+        TransitionEmissionIntent Materialize(EmitTransitionNode emit,
+            Dictionary<ValueBindingId, PortableExpressionValue> scope, ValueContract contract)
+        {
+            var payload = EvaluateTyped(emit.Payload, contract, emit.Id, candidateState: false, scope);
+            AddTrace(TransitionTraceEventKind.EmissionProduced, emit.Id, contract: emit.Contract);
+            return new(emit.Id, emit.Contract, payload);
         }
 
         Terminal? ExecuteMachineMovement(
@@ -1018,6 +1046,10 @@ public static class TransitionReferenceInterpreter
 
         public override PortableExpressionValue ResolveBinding(ValueBindingId binding)
         {
+            if (binding == TransitionBindingIds.After)
+                return ReadCandidateWhole(evaluationNode);
+            if (binding == TransitionBindingIds.Before)
+                return ReadOriginal(TransitionObservationAccess.Whole, evaluationNode);
             if (binding == TransitionBindingIds.Observation)
                 return evaluatingCandidate
                     ? ReadCandidateWhole(evaluationNode)
@@ -1033,6 +1065,10 @@ public static class TransitionReferenceInterpreter
         public override PortableExpressionValue ResolveField(ValueBindingId? binding, FieldPath path)
         {
             var selected = binding ?? TransitionBindingIds.Observation;
+            if (selected == TransitionBindingIds.After)
+                return ReadCandidate(path, evaluationNode);
+            if (selected == TransitionBindingIds.Before)
+                return ReadOriginal(TransitionObservationAccess.At(path), evaluationNode);
             if (selected == TransitionBindingIds.Observation)
                 return evaluatingCandidate
                     ? ReadCandidate(path, evaluationNode)

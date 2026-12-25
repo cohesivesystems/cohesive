@@ -16,6 +16,17 @@ namespace Cohesive.Adapters.Postgres;
 /// This builder is used only during definition completion; retained instances reject late edits.</remarks>
 public sealed class PostgresEntitySchemaBuilder
 {
+    internal readonly Dictionary<QualifiedShapeId, Func<PostgresEntityRepositoryMapping,
+        ImmutableArray<PostgresCatalogSchema.Column>>> Attachments = [];
+
+    internal void Attach(QualifiedShapeId shape,
+        Func<PostgresEntityRepositoryMapping, ImmutableArray<PostgresCatalogSchema.Column>> columns)
+    {
+        RequireMutable();
+        if (!Attachments.TryAdd(shape, columns))
+            throw new ArgumentException($"Storage columns already declared for {shape}.", nameof(shape));
+    }
+
     internal readonly List<RelationshipDefinition> References = [];
     internal readonly Dictionary<(QualifiedShapeId, string), string> Collations = [];
     internal readonly Dictionary<(QualifiedShapeId, string), int> Defaults = [];
@@ -158,8 +169,7 @@ public sealed class PostgresEntitySchemaBuilder
 /// existing tables; incompatible schemas require a reviewed migration. Cyclic FK graphs require native migration.</remarks>
 public sealed class PostgresEntitySchema
 {
-    sealed record Column(string Name, string Type, bool Required, string? Collation, int? DefaultValue = null);
-    sealed record Table(QualifiedShapeId Shape, string Sql, ImmutableArray<Column> Columns, string Partition, string Identity);
+    sealed record Table(QualifiedShapeId Shape, string Sql, ImmutableArray<PostgresCatalogSchema.Column> Columns, string Partition, string Identity);
     sealed record Reference(Table Source, string Field, Table Target);
     sealed record Check(Table Table, string Field, string Operator, string Value, bool Text)
     {
@@ -201,7 +211,7 @@ public sealed class PostgresEntitySchema
         {
             var sql = mapping.Table.ToSql(PostgresSqlDialect.Instance);
             if (!physical.Add(sql)) throw new ArgumentException($"Multiple entities map to table {sql}.");
-            var columns = ImmutableArray.CreateBuilder<Column>();
+            var columns = ImmutableArray.CreateBuilder<PostgresCatalogSchema.Column>();
             foreach (var field in mapping.Fields.OrderBy(x => x.Column.Value, StringComparer.Ordinal))
             {
                 var mapped = MappedColumn(entity, mapping, field.FieldName);
@@ -211,14 +221,19 @@ public sealed class PostgresEntitySchema
                 int? defaultValue = builder.Defaults.TryGetValue((shape, field.FieldName), out var value) ? value : null;
                 if (defaultValue.HasValue && field.ScalarType != PostgresRelationQueryScalarType.Int32)
                     throw new ArgumentException($"Integer default requires an Int32 field: {field.FieldName}.");
-                columns.Add(new(mapped.Name, mapped.Type, mapped.Required, collation, defaultValue));
+                columns.Add(new(mapped.Name, mapped.Type, mapped.Required, collation, DefaultValue: defaultValue));
             }
             columns.Add(new(mapping.VersionColumn.Value, "bigint", true, null));
+            if (builder.Attachments.TryGetValue(shape, out var attach))
+                columns.AddRange(attach(mapping));
             if (mapping.PartitionField == mapping.IdentityField)
                 throw new ArgumentException($"Projected schema {sql} requires distinct partition and identity fields.");
             selected.Add(shape, new(shape, sql, columns.ToImmutable(), mapping.FieldByName[mapping.PartitionField].Column.Value,
                 mapping.FieldByName[mapping.IdentityField].Column.Value));
         }
+        foreach (var shape in builder.Attachments.Keys)
+            if (!mappings.ContainsKey(shape))
+                throw new ArgumentException($"Storage columns address an unmapped entity: {shape}.");
         foreach (var ((shape, field), _) in builder.Collations)
             if (!mappings.TryGetValue(shape, out var mapping) || !mapping.Mapping.FieldByName.ContainsKey(field))
                 throw new ArgumentException($"Collation addresses an unmapped entity field: {field}.");
@@ -279,7 +294,7 @@ public sealed class PostgresEntitySchema
         {
             var clauses = table.Columns.Select(column => $"{Quote(column.Name)} {column.Type}" +
                 (column.Collation is { } collation ? $" COLLATE pg_catalog.{Quote(collation)}" : "") + (column.Required ? " NOT NULL" : "")
-                + (column.DefaultValue is int value ? FormattableString.Invariant($" DEFAULT {value}") : "")).ToList();
+                + (column.DefaultNow ? " DEFAULT now()" : column.DefaultValue is int value ? FormattableString.Invariant($" DEFAULT {value}") : "")).ToList();
             clauses.Add($"PRIMARY KEY ({Quote(table.Partition)}, {Quote(table.Identity)})");
             foreach (var reference in references.Where(x => x.Source == table))
                 clauses.Add($"FOREIGN KEY ({Quote(table.Partition)}, {Quote(reference.Field)}) REFERENCES {reference.Target.Sql} ({Quote(reference.Target.Partition)}, {Quote(reference.Target.Identity)})");
@@ -309,7 +324,7 @@ public sealed class PostgresEntitySchema
         }
         CreateSql = ddl.ToString();
         catalog = new([.. tables.Select(table => new PostgresCatalogSchema.Table(table.Sql,
-            [.. table.Columns.Select(column => new PostgresCatalogSchema.Column(column.Name, column.Type, column.Required, column.Collation, DefaultValue: column.DefaultValue))],
+            table.Columns,
             [new([table.Partition, table.Identity])],
             [.. references.Where(reference => reference.Source == table).Select(reference => new PostgresCatalogSchema.Reference(
                 [table.Partition, reference.Field], reference.Target.Sql, [reference.Target.Partition, reference.Target.Identity], reference.Field))],

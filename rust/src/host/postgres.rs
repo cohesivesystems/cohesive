@@ -19,13 +19,39 @@ use serde_json::{Value as Json, json};
 use sqlx::{ConnectOptions, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
+// The computation borrows the transaction. Only the common driver may
+// publish it, including when the transaction contains an admission or receipt.
+impl super::execution::Channel for PgPool {
+    type State = ();
+    type Writer = Transaction<'static, Postgres>;
+
+    async fn acquire(&self) -> Result<((), Self::Writer)> {
+        Ok(((), self.begin().await.map_err(database)?))
+    }
+
+    async fn commit(&self, writer: Self::Writer, _: &()) -> Result<()> {
+        writer.commit().await.map_err(database)
+    }
+}
+
 fn literal(name: &str) -> String {
     let mut text = String::with_capacity(name.len() + 3);
     crate::sql::Dialect::Postgres.push_literal(&mut text, name);
     text
 }
 
-fn database(error: sqlx::Error) -> String {
+// Confirmed writes must survive a server restart under PostgreSQL's normal
+// durable-storage assumptions, including when a caller defaults to async commit.
+pub(super) async fn synchronous_connection(url: &str) -> Result<sqlx::PgConnection> {
+    let mut db = postgres_options(url)?.connect().await.map_err(database)?;
+    sqlx::query("SET synchronous_commit = on")
+        .execute(&mut db)
+        .await
+        .map_err(database)?;
+    Ok(db)
+}
+
+pub(super) fn database(error: sqlx::Error) -> String {
     // Avoid including provider text, credentials or parameter values.
     let code = error.as_database_error().and_then(|e| e.code());
     format!(
@@ -48,21 +74,44 @@ mod atomic;
 mod atomic_tests;
 mod backfill;
 mod catalog;
+mod correction;
 mod cosmos;
+mod cutover;
 mod deployment;
+mod grouped;
 mod http;
 mod import;
 mod indexes;
+mod lookup;
 pub use deployment::PostgresDeployment;
 use deployment::{Binding, Settings};
+mod changes;
 mod concurrency;
+#[cfg(unix)]
+mod exchange;
+#[cfg(test)]
+mod flow_tests;
+mod flows;
+mod participant;
 mod partition;
 mod publication;
 mod qualification;
 mod recovery;
+#[cfg(unix)]
+mod selection;
+#[cfg(unix)]
+mod waits;
+#[cfg(unix)]
+pub use participant::WorkflowReplyAddress;
+#[cfg(unix)]
+pub use selection::WorkflowDestination;
+#[cfg(unix)]
+pub use waits::SignalRegistration;
 #[cfg(test)]
 mod recovery_tests;
+mod retained;
 mod rooted;
+mod windows;
 pub use rooted::BackfillSession;
 #[cfg(test)]
 mod saga_tests;
@@ -79,6 +128,8 @@ mod tests;
 /// The embedding service controls the named methods exposed to callers.
 pub struct PostgresApplication {
     app: Application,
+    cutover: Vec<cutover::Publication>,
+    stream_workers: std::sync::OnceLock<Vec<Worker>>,
     backfill_worker: std::sync::OnceLock<Worker>,
     publication_worker: std::sync::OnceLock<Vec<Worker>>,
     dispatcher: tokio::sync::OnceCell<admission::Dispatcher>,
@@ -103,7 +154,7 @@ impl PostgresApplication {
         if app.has_serialized_roots() {
             return Err("serialized commands require a keyed transaction deployment".into());
         }
-        let sources = Self::sources(&app, &[], None)?;
+        let sources = Self::sources(&app, &[], None, &[])?;
         Self::connect(url, app, rules, sources, None)
     }
 
@@ -111,11 +162,15 @@ impl PostgresApplication {
         app: &Application,
         remotes: &[crate::plan::realization::RemotePlan],
         tables: Option<&[infra::ReadTable]>,
+        placements: &[infra::Placement],
     ) -> Result<Sources> {
         let tables = crate::plan::query::tables::validate(app, tables)?;
         for op in &app.ops {
             if let Action::Workflow(w) = &op.action {
                 w.check_serial()?;
+                if w.durable_forks && !remotes.is_empty() {
+                    return Err("durable forks require local PostgreSQL".into());
+                }
             }
         }
         app.queries()
@@ -128,6 +183,7 @@ impl PostgresApplication {
                         app,
                         remotes,
                         tables,
+                        placements,
                     )?,
                 ))
             })
@@ -157,6 +213,8 @@ impl PostgresApplication {
         let commit = deployment.as_ref().map_or("on", Binding::commit);
         let pool = Self::postgres_pool(url, commit)?;
         Ok(Self {
+            cutover: Vec::new(),
+            stream_workers: Default::default(),
             backfill_worker: Default::default(),
             publication_worker: Default::default(),
             dispatcher: tokio::sync::OnceCell::new(),
@@ -204,6 +262,66 @@ impl PostgresApplication {
                         .filter(|r| matches!(r, infra::Resource::Projection(_)))
                         .collect::<Vec<_>>()
                 );
+            }
+            if let Some(plan) = &i.page_publication {
+                pin["pagePublication"] = json!(plan);
+            }
+            if let Some(plans) = &i.keyed_publications {
+                pin["keyedPublications"] = json!(plans);
+                pin["keyedSources"] = json!(
+                    binding
+                        .keyed
+                        .iter()
+                        .zip(plans)
+                        .map(|((_, evaluator), plan)| {
+                            let mut sources = std::collections::BTreeSet::new();
+                            for id in evaluator.query.source_ids() {
+                                let entry = match i
+                                    .read_tables
+                                    .iter()
+                                    .flatten()
+                                    .find(|t| t.subject.id() == id)
+                                {
+                                    Some(t) => {
+                                        ("public", t.table.as_str(), t.subject == plan.subject)
+                                    }
+                                    None => ("cohesive", "entities", false),
+                                };
+                                sources.insert(entry);
+                            }
+                            sources
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+            // Preserve the original update trigger ordinals independently of
+            // event subscriptions, which are captured by the receipt writer.
+            binding.pin_streams(&mut pin);
+            if let Some(receiver) = &binding.participant {
+                pin["participant"] = receiver.pin.clone();
+            }
+            if !binding.flows.is_empty() {
+                // Keep all contracts and channel evidence pinned by default.
+                // Only scheduling may change across a restart with pending work.
+                pin["flows"] = Json::Array(
+                    binding
+                        .flows
+                        .iter()
+                        .map(|spec| {
+                            let mut contract = json!(spec);
+                            if let Json::Object(fields) = &mut contract {
+                                fields.remove("execution");
+                            }
+                            contract
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(routes) = &binding.entity_impact {
+                pin["entityImpact"] = json!(routes);
+            }
+            if let Some(routes) = &binding.page_impact {
+                pin["pageImpact"] = json!(routes);
             }
             if let Some(plan) = &i.backfill {
                 pin["backfill"] = json!(plan);
@@ -365,7 +483,7 @@ impl PostgresApplication {
             }
         }
         sqlx::query("INSERT INTO cohesive.deployment VALUES ($1)")
-            .bind(pin)
+            .bind(&pin)
             .execute(&mut *tx)
             .await
             .map_err(database)?;
@@ -377,6 +495,49 @@ impl PostgresApplication {
         .execute(&mut *tx)
         .await
         .map_err(database)?;
+        if !self.cutover.is_empty() {
+            let install = if self.cutover[0].scope.is_some() {
+                include_str!("postgres/keyed.sql")
+            } else {
+                include_str!("postgres/cutover.sql")
+            };
+            sqlx::raw_sql(install)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if pin.get("pageImpact").is_some() {
+            let sql = cutover::capture_sql(
+                &self.app,
+                self.deployment.as_ref().ok_or("missing deployment")?,
+            )?;
+            // capture_sql quotes each table identifier and trigger literal via the SQL dialect.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if ["changeStreams", "eventStreams", "externalStreams"]
+            .iter()
+            .any(|k| pin.get(k).is_some())
+        {
+            sqlx::raw_sql(include_str!("postgres/changes.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_scan()) {
+            sqlx::raw_sql(include_str!("postgres/scan.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
+        if self.deployment.as_ref().is_some_and(|b| b.uses_windows()) {
+            sqlx::raw_sql(include_str!("postgres/windows.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+        }
         self.initialize_deferred(&mut tx).await?;
         self.create_indexes(&mut tx).await?;
         if self
@@ -386,6 +547,13 @@ impl PostgresApplication {
             .any(|i| !i.valid)
         {
             return Err("secondary index installation mismatch".into());
+        }
+        if self
+            .deployment
+            .as_ref()
+            .is_some_and(|b| b.participant.is_some())
+        {
+            super::publication::postgres::install(&mut tx).await?;
         }
         if self.split_recovery() {
             recovery::install_intents(&mut tx).await?;
@@ -738,6 +906,14 @@ struct Execution<'a>(
 );
 
 impl StepExecutor<TaskError> for Execution<'_> {
+    fn invalid_binding(
+        &self,
+        reason: String,
+        _: &(impl Fn(String) -> TaskError + Sync),
+    ) -> TaskError {
+        TaskError::Terminal(reason)
+    }
+
     fn immediate(&self) -> bool {
         false
     }
@@ -752,6 +928,49 @@ impl StepExecutor<TaskError> for Execution<'_> {
         }
     }
 
+    async fn round(
+        &self,
+        slots: &[usize],
+        action: impl Future<Output = TaskResult<Vec<bool>>> + Send,
+    ) -> TaskResult<Vec<bool>> {
+        let replay = self
+            .2
+            .ok_or_else(|| TaskError::Deferred("fork requires durable dispatch".into()))?;
+        replay.round(&self.0.pool, self.1, slots, action).await
+    }
+
+    async fn capture(
+        &self,
+        slot: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+        field: Option<&str>,
+        _invalid: &(impl Fn(String) -> TaskError + Sync),
+    ) -> TaskResult<Option<Json>> {
+        let replay = self.2.ok_or("missing result journal".to_owned())?;
+        let action = async {
+            let Some(mut row) = self.result(slot, op, key, command).await? else {
+                return Ok(None);
+            };
+            if let Some(field) = field {
+                return Ok(Some(
+                    row.get_mut(field)
+                        .ok_or("missing captured field".to_owned())?
+                        .take(),
+                ));
+            }
+            if command.is_some() {
+                // Never expose the private snapshot, events or attestation.
+                return Ok(Some(
+                    serde_json::json!({"applied":row["applied"],"outcome":row["outcome"]}),
+                ));
+            }
+            Ok(Some(row))
+        };
+        replay.capture(&self.0.pool, self.1, slot, action).await
+    }
+
     async fn invoke(
         &self,
         slot: usize,
@@ -759,21 +978,39 @@ impl StepExecutor<TaskError> for Execution<'_> {
         key: &str,
         command: Option<&Row>,
     ) -> TaskResult<bool> {
+        Ok(self
+            .result(slot, op, key, command)
+            .await?
+            .is_some_and(|v| command.is_none() || v["applied"] == true))
+    }
+}
+
+impl Execution<'_> {
+    async fn result(
+        &self,
+        slot: usize,
+        op: usize,
+        key: &str,
+        command: Option<&Row>,
+    ) -> TaskResult<Option<Json>> {
         match command {
-            Some(cmd) => Ok(self
-                .0
-                .execute_step(
-                    Occurrence {
-                        instance: self.1,
-                        step: slot as i64,
-                    },
-                    op,
-                    key,
-                    cmd,
-                )
-                .await?
-                .is_some_and(|v| v["applied"] == true)),
-            None => Ok(self.0.point(op, key).await?.is_some()),
+            Some(cmd) => {
+                self.0
+                    .execute_step(
+                        Occurrence {
+                            instance: self.1,
+                            step: slot as i64,
+                        },
+                        op,
+                        key,
+                        cmd,
+                    )
+                    .await
+            }
+            None => Ok(self.0.point(op, key).await?),
         }
     }
 }
+
+#[cfg(unix)]
+mod effects;

@@ -13,15 +13,16 @@ from Placement import joined_binding, literal, page_binding
 
 
 @contextmanager
-def temporary_postgres(image):
+def temporary_postgres(image, *server_args):
     """A temporary, password-protected server published only to loopback."""
-    def docker(*args, **kwargs):
-        return subprocess.run(["docker", *args], check=True, timeout=60, text=True,
-                              capture_output=True, **kwargs).stdout.strip()
+    def docker(*args, notices=False, **kwargs):
+        result = subprocess.run(["docker", *args], check=True, timeout=60, text=True,
+                                capture_output=True, **kwargs)
+        return (result.stdout.strip(), result.stderr) if notices else result.stdout.strip()
 
     password = secrets.token_hex(24)
     cid = docker("run", "--pull=never", "--rm", "-d", "-e", "POSTGRES_PASSWORD",
-                 "-p", "127.0.0.1::5432", image,
+                 "-p", "127.0.0.1::5432", image, *server_args,
                  env=os.environ | {"POSTGRES_PASSWORD": password})
     try:
         for _ in range(100):
@@ -34,9 +35,9 @@ def temporary_postgres(image):
             raise AssertionError("PostgreSQL did not start")
         port = docker("port", cid, "5432/tcp").rsplit(":", 1)[1]
 
-        def setup(sql):
+        def setup(sql, *, notices=False):
             return docker("exec", "-i", cid, "psql", "-U", "postgres", "-XqAt", "-v",
-                          "ON_ERROR_STOP=1", input=sql)
+                          "ON_ERROR_STOP=1", input=sql, notices=notices)
 
         yield f"postgres://postgres:{password}@127.0.0.1:{port}/postgres?sslmode=disable", setup
     finally:
@@ -255,6 +256,8 @@ def run(runtime, artifact, suites, package, provider, connection, verify_index, 
     ApplicationQueries.check(application, deployment, env, suites, seed)
     import DurablePacking
     DurablePacking.check(durable, deployment, env, suites, seed, application[1])
+    if provider == "postgres":
+        DurablePacking.check_keyed_postgres(durable[0], deployment, env, seed)
     # Force the read to block beyond its deadline. Neither backend may
     # publish a prefix on cancellation.
     seed(fixture)

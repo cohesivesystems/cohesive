@@ -29,7 +29,17 @@ pub(crate) struct Published {
     pub(crate) values: Vec<(String, &'static str)>,
 }
 
-type Stores = Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable>;
+pub(crate) type Stores =
+    Infrastructure<Placement, ImportPlan, BackfillPlan, MaterializedTable, super::infra::KeyedPlan>;
+pub(crate) type PagePublication = super::infra::PagePublication<super::infra::KeyedPlan>;
+
+impl Stores {
+    pub(crate) fn pages(&self) -> impl Iterator<Item = &PagePublication> {
+        self.page_publication
+            .iter()
+            .chain(self.keyed_publications.iter().flatten())
+    }
+}
 
 impl Published {
     /// Match declarations, physical stores and GETs by exact reference. Route

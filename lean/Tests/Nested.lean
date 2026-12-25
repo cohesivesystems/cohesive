@@ -1,3 +1,5 @@
+import Examples.LoadSearch
+import Cohesive.Adapters.ChangeFeed
 import Cohesive.Relations.Rooted
 import Cohesive.Syntax.Relation
 import Cohesive.Relations.Batched
@@ -6,36 +8,7 @@ import Cohesive.Relations.Batched
 open Cohesive
 open scoped Cohesive.RelationSyntax Cohesive.ExpressionSyntax
 
-def Load := shape { id : text, reference : text }
-def Stop := shape { id : text, loadId : text, sequence : integer, facilityId : text }
-def Facility := shape { id : text, name : text }
-def Inputs := shape {
-  loads : .collection Load, stops : .collection Stop, facilities : .collection Facility
-}
-def Item := shape { Id : text, Sequence : integer, FacilityName : .nullable .text }
-def Document := shape { Id : text, Reference : text, Stops : .collection Item }
-
-def visits : Rooted.Relation Inputs Item := relation Inputs {
-  from s in stops key s.id
-  select {
-    Id := s.id,
-    Sequence := s.sequence,
-    FacilityName := lookup optional f in facilities key f.id via s.facilityId select f.name
-  }
-}
-
-def search : Rooted.Relation Inputs Document := relation Inputs {
-  from l in loads key l.id
-  select {
-    Id := l.id,
-    Reference := l.reference,
-    Stops := collect {
-      from s of visits
-      where s.loadId == l.id
-      orderBy s.sequence asc
-    }
-  }
-}
+open LoadSearch
 
 def inlineSearch := relation Inputs {
   from l in loads key l.id
@@ -148,12 +121,6 @@ example := relation Inputs {
   from s in stops key s.id select { Bad := l.id }
 }
 
-def tables := [
-  search.postgres (path% loads) "ops" "loads",
-  search.postgres (path% stops) "ops" "stops" [("loadId","load_id"),("facilityId","facility_id")]
-]
-def directory := search.mongo (path% facilities) "directory" "facilities" [("id","_id"),("name","Name")]
-
 def stopRows : Path Inputs (.collection Stop) := path% stops
 def facilityRows : Path Inputs (.collection Facility) := path% facilities
 def loadRows : Path Inputs (.collection Load) := path% loads
@@ -175,8 +142,87 @@ private def delivery (m : Rooted.Mapping Load) (source : Path Inputs (.collectio
   let keys ← IO.ofExcept (m.impact source c)
   IO.println (Lean.toJson (wire, keys)).compress
 
+-- The same Load Search relation is also an incremental state consumer.
+def syncSearch := subscription "search" {
+  maintain := .view search ⟨"load/search", 2⟩ "test"
+  source := "loads"
+  settlement := .explicit
+}
+
+#guard syncSearch.graph.toOption.any fun (nodes, flows) =>
+  nodes.size == 12 && flows.size == 11
+
+-- Only PostgreSQL inputs receive acknowledgement flows.
+#guard LoadSearch.deployment.isOk
+#guard LoadSearch.changes.realize {
+  source := .feeds feeds, publication := .postgres "directory" } matches .error _
+#guard LoadSearch.changes.graph.toOption.any fun (nodes, flows) =>
+  nodes.size == 11 && flows.size == 10
+#guard { LoadSearch.changes with settlement := .selected ["loads", "loads"] }.lower.toOption.isNone
+#guard { LoadSearch.changes with settlement := .selected ["missing"] }.lower.toOption.isNone
+#guard { LoadSearch.changes with settlement := .explicit }.realize {
+  source := .feeds feeds, publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .feeds feeds.tail, publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "stops_search" }) :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "bad.slot" }) :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
+
+-- Reordering registrations cannot change the admitted bytes or the poll order.
+#guard (do
+  let a ← LoadSearch.deployment
+  let b ← { LoadSearch.changes with settlement := .selected ["stops", "loads"] }.realize {
+    source := .feeds feeds.reverse, publication := .postgres "warehouse" }
+  return (Lean.toJson a).compress == (Lean.toJson b).compress) matches .ok true
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "loads_search" }) "stops" :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error "duplicate change feed ID stops for inputs loads and stops"
+#guard LoadSearch.changes.realize {
+  source := .feeds (changeFeed (Postgres.logicalReplication loadsTable { publication := "loads_pub", slot := "loads_search" }) "bad/id" :: feeds.tail)
+  publication := .postgres "warehouse" } matches .error _
+
+private def replaySearch : IO Unit := do
+  let late : Record Facility := ("late", "New", ())
+  let old : Record Stop := ("x", "A", 2, "late", ())
+  let moved : Record Stop := ("x", "B", 2, "late", ())
+  let changed : Record Facility := ("late", "Updated", ())
+  let page₁ ← IO.ofExcept (Synchronization.page facilityRows 1 [.insert late])
+  let page₂ ← IO.ofExcept (Synchronization.page stopRows 1 [.update old moved])
+  let page₃ ← IO.ofExcept (Synchronization.page facilityRows 2 [.update late changed])
+  let page₄ ← IO.ofExcept (Synchronization.page facilityRows 3 [.delete changed])
+  let page₅ ← IO.ofExcept (Synchronization.page loadRows 1 [.delete ("B", "empty", ())])
+  let pages := [page₁, page₂, page₃, page₄, page₅]
+  let movedDb := stopRows.write (moved :: populated.2.1.tail) populated
+  let snapshots := [populated, sample [late, ("east", "Pier", ())],
+    facilityRows.write (late :: populated.2.2.1) movedDb,
+    facilityRows.write (changed :: populated.2.2.1) movedDb, movedDb,
+    loadRows.write [("A", "one", ())] movedDb]
+  IO.println (Lean.toJson (← IO.ofExcept (Synchronization.replay (db := Inputs) populated pages))).compress
+  for db in snapshots do
+    let rows ← IO.ofExcept (search.eval db)
+    IO.println (encodeValue (.collection Document) rows).compress
+
 def main (args : List String) : IO Unit := do
   let m ← IO.ofExcept (search.mapping "load/search" 2 "test")
+  if args == ["readers"] then
+    for reader in [LoadSearch.numbers, LoadSearch.keys] do
+      let deployed ← IO.ofExcept (reader.realize {
+        source := .postgres "events"
+        publication := .postgres "warehouse"
+      })
+      IO.println (Lean.toJson deployed).compress
+    return
+  if args == ["streams"] then return ← IO.println (← IO.ofExcept syncSearch.streamRefs).compress
+  if args == ["subscription"] then
+    let deployment ← IO.ofExcept (syncSearch.realize {
+      source := .postgres "events"
+      publication := .postgres "warehouse"
+    })
+    return ← IO.println (Lean.toJson deployment).compress
+  if args == ["sync"] then return ← replaySearch
   if args == ["changes"] then
     for change in [Rooted.Change.insert a, .delete b, .update a b, .update b a,
         .update a ("x","Z",-2,"shared",())] do

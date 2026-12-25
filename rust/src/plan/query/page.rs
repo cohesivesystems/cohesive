@@ -11,13 +11,19 @@ use crate::plan::{
 use std::{cmp::Ordering, collections::BTreeSet};
 
 impl<F, S> Node<F, S> {
-    pub(super) fn paged(&self) -> bool {
-        match self {
-            Self::Page(..) => true,
-            Self::Scan(_) => false,
-            Self::Filter(x, _) | Self::Project(x, _) | Self::Group(x, ..) => x.paged(),
-            Self::LeftJoin(_, x, y, ..) | Self::Bind(_, x, y, ..) => x.paged() || y.paged(),
-        }
+    pub(super) fn any_operator(&self, test: fn(&Self) -> bool) -> bool {
+        test(self)
+            || match self {
+                Self::Scan(_) => false,
+                Self::Page(x, _)
+                | Self::SumOver(_, x, ..)
+                | Self::Filter(x, _)
+                | Self::Project(x, _)
+                | Self::Group(x, ..) => x.any_operator(test),
+                Self::Join(x, y, ..) | Self::LeftJoin(_, x, y, ..) | Self::Bind(_, x, y, ..) => {
+                    x.any_operator(test) || y.any_operator(test)
+                }
+            }
     }
 }
 
@@ -62,27 +68,31 @@ impl Page<PageColumn<Vec<String>>> {
     }
 }
 
+pub(super) fn compare(keys: &[PageColumn<Path>], row: &Row, other: &Row, seek: bool) -> Ordering {
+    for key in keys {
+        let rhs = if seek {
+            key.boundary.as_ref().expect("complete keyset")
+        } else {
+            &key.field
+        };
+        let cmp = match (key.field.read(row), rhs.read(other)) {
+            (Value::Text(x), Value::Text(y)) => ordinal(x, y),
+            (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+            _ => unreachable!("admitted page types"),
+        };
+        if !cmp.is_eq() {
+            return match key.direction {
+                Direction::Asc => cmp,
+                Direction::Desc => cmp.reverse(),
+            };
+        }
+    }
+    Ordering::Equal
+}
+
 impl Page<PageColumn<Path>> {
     fn compare(&self, row: &Row, other: &Row, seek: bool) -> Ordering {
-        for key in &self.order_by {
-            let rhs = if seek {
-                key.boundary.as_ref().expect("complete keyset")
-            } else {
-                &key.field
-            };
-            let cmp = match (key.field.read(row), rhs.read(other)) {
-                (Value::Text(x), Value::Text(y)) => ordinal(x, y),
-                (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-                _ => unreachable!("admitted page types"),
-            };
-            if !cmp.is_eq() {
-                return match key.direction {
-                    Direction::Asc => cmp,
-                    Direction::Desc => cmp.reverse(),
-                };
-            }
-        }
-        Ordering::Equal
+        compare(&self.order_by, row, other, seek)
     }
 
     pub(super) fn select(&self, mut rows: Vec<Row>, args: &Row) -> Result<Vec<Row>, QueryError> {
@@ -109,4 +119,50 @@ impl Page<PageColumn<Path>> {
             .take(limit)
             .collect())
     }
+}
+
+// Sort only positions. Keep input encounter order observable to later operators.
+// i128 holds every exact sum over the admitted input budget.
+pub(super) fn sum_over(
+    rows: &mut [Row],
+    name: &str,
+    field: &Path,
+    parts: &[PageColumn<Path>],
+    order: &[PageColumn<Path>],
+) -> Result<(), QueryError> {
+    let mut positions: Vec<_> = (0..rows.len()).collect();
+    let cmp =
+        |keys: &[PageColumn<Path>], i: usize, j: usize| compare(keys, &rows[i], &rows[j], false);
+    positions.sort_unstable_by(|&i, &j| cmp(parts, i, j).then_with(|| cmp(order, i, j)));
+    let mut values = vec![0; rows.len()];
+    let checked = |n| i64::try_from(n).map_err(|_| QueryError::Overflow(name.into()));
+    for group in positions.chunk_by(|&i, &j| cmp(parts, i, j).is_eq()) {
+        if !order.is_empty()
+            && group
+                .windows(2)
+                .any(|pair| cmp(order, pair[0], pair[1]).is_eq())
+        {
+            return Err(QueryError::InvalidWindow(name.into()));
+        }
+        let mut sum = 0i128;
+        for &i in group {
+            if !order.is_empty() {
+                values[i] = checked(sum)?;
+            }
+            let Value::Integer(n) = field.read(&rows[i]) else {
+                unreachable!("bound integer")
+            };
+            sum += i128::from(*n);
+        }
+        if order.is_empty() {
+            let total = checked(sum)?;
+            for &i in group {
+                values[i] = total;
+            }
+        }
+    }
+    for (row, value) in rows.iter_mut().zip(values) {
+        row.insert(0, Value::Integer(value));
+    }
+    Ok(())
 }

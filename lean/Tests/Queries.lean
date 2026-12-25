@@ -236,7 +236,38 @@ private def summedLines := relation sources fun _p : ReservationSeek => {
 example : seekDemand.eval overfull "west" ("A", 99, 0, "z", ()) =
   .error (.overflow "total") := rfl
 
+-- The reference calculation is independent of the sorted Rust and SQL implementations.
+private def priced := relation sources fun _p : DemandFilter => {
+  from r in Reservation
+  join s in InventoryItem on r.sku == s.sku
+  select { id := r.id, sku := r.sku, units := r.quantity, stock := s.available }
+  otherwise { id := r.id, sku := r.sku, units := r.quantity, stock := 0 }
+}
+
+private def running := windowSum priced fun r => {
+  prior := r.units partitionBy [r.sku] orderBy r.units desc r.id asc
+}
+
+private def totals := windowSum priced fun r => {
+  total := r.units partitionBy [r.sku]
+}
+
+private def ambiguous := windowSum priced fun r => {
+  prior := r.units partitionBy [r.sku] orderBy r.units desc
+}
+
+-- Encounter order differs from UTF-16 ordinal order. A tied tuple is an error.
+#guard ((running.eval ties "west" ("", 0, ())).toOption.map (·.map Prod.fst)) == some [0, 6, 3, 9]
+#guard (ambiguous.eval ties "west" ("", 0, ())).toOption.isNone
+#guard (totals.eval overfull "west" ("", 0, ())).toOption.isNone
+
 def main : IO Unit := do
+  let windows : List (String × sources.Snapshot × Record DemandFilter) :=
+    [("west", ties, "", 0, ()), ("east", ties, "", 0, ()), ("west", stockRows, "", 0, ()),
+     ("west", overfull, "", 0, ()), ("east", stockRows, "", 0, ())]
+  suite "strictPrefix" running windows
+  suite "partitionSum" totals windows
+  suite "ambiguousPrefix" ambiguous windows
   let lines : List (String × sources.Snapshot × Record ReservationSeek) :=
     [("west", stockRows, "A", 6, "", ()), ("west", stockRows, "A", 5, "b", ()),
      ("west", stockRows, "A", 5, "c", ()), ("west", stockRows, "A", 1, "e", ()),

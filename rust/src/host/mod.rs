@@ -5,17 +5,35 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+// Shared ceiling for complete, in-memory relational snapshots.
+#[cfg(feature = "databases")]
+pub(crate) const SNAPSHOT_ROWS: usize = 20_000;
+
 pub(crate) mod connection;
+#[cfg(feature = "databases")]
+pub(crate) mod conversation;
+#[cfg(feature = "databases")]
+mod encoding;
+#[cfg(feature = "databases")]
+mod execution;
 mod http;
 #[cfg(unix)]
 mod journal;
 #[cfg(feature = "mongodb")]
 mod mongo;
 #[cfg(feature = "databases")]
+pub(crate) mod pages;
+#[cfg(feature = "databases")]
 pub(crate) mod postgres;
+#[cfg(feature = "databases")]
+pub(crate) mod publication;
 mod queries;
 mod runtime;
+#[cfg(all(unix, feature = "databases"))]
+pub mod scheduled;
 pub(crate) mod storage;
+#[cfg(feature = "databases")]
+pub(crate) mod subscription;
 pub use runtime::Runtime;
 
 // The publication lease protects the whole request. Hold the index only to

@@ -210,7 +210,7 @@ pub struct BackfillPlan {
 }
 
 // Assert the binding contract at preparation, never per page.
-fn bounded(query: Select, slots: &[&str]) -> Check<String> {
+pub(super) fn bounded(query: Select, slots: &[&str]) -> Check<String> {
     let sql = query
         .limit(param("limit"))
         .compile(Dialect::Postgres)
@@ -225,6 +225,52 @@ fn bounded(query: Select, slots: &[&str]) -> Check<String> {
 fn keyed(query: Select, key: Expr) -> Check<String> {
     let predicate = Expr::EqualAny(Box::new(key), Box::new(param("owners")));
     bounded(query.filter(predicate), &["owners", "limit"])
+}
+
+// Backfill and native streams must decode the same logical document.
+pub(super) fn document_fields(
+    source: &crate::plan::codec::placement::RootedTable,
+    input: &super::MappingSource,
+) -> Check<Vec<(String, String)>> {
+    if source.ordinal.is_some()
+        || source.table.trim().is_empty()
+        || source.table.contains(['$', '\0'])
+        || source.table.starts_with("system.")
+    {
+        return Err(format!("invalid document source {}", input.name));
+    }
+    let fields: Vec<_> = input
+        .fields
+        .0
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let names = aliases(source, &fields, |n| {
+        if n.trim().is_empty() || n.starts_with('$') || n.contains(['.', '\0']) {
+            return Err("expected direct BSON field".into());
+        }
+        Ok(())
+    })?;
+    let fields: Vec<_> = fields.into_iter().map(str::to_owned).zip(names).collect();
+    if !fields
+        .iter()
+        .any(|(field, name)| field == &input.key && name == "_id")
+    {
+        return Err(format!("{}: lookup key must map to _id", input.name));
+    }
+    Ok(fields)
+}
+
+impl RootedPlan {
+    // The same projection can be backfilled from live providers or maintained
+    // from complete images. Both require all reads to come from that catalog.
+    pub(super) fn unplaced(mapping: super::RootedSpec, revision: String) -> Check<Self> {
+        let plan = Self::prepare(mapping, revision)?;
+        if plan.spec.sqlite.is_some() || plan.spec.page.is_some() || !plan.spec.lookups.is_empty() {
+            return Err("backfill requires unplaced roots and direct collections".into());
+        }
+        Ok(plan)
+    }
 }
 
 impl BackfillPlan {
@@ -248,11 +294,8 @@ impl BackfillPlan {
         if !(1..=u32::MAX as u64).contains(&concurrent_reads) {
             return Err("invalid concurrent provider limit".into());
         }
-        let mapping = RootedPlan::prepare(mapping, frame.sha256)?;
+        let mapping = RootedPlan::unplaced(mapping, frame.sha256)?;
         let spec = &mapping.spec;
-        if spec.sqlite.is_some() || spec.page.is_some() || !spec.lookups.is_empty() {
-            return Err("backfill requires unplaced roots and direct collections".into());
-        }
         if !(1..=i32::MAX as u64).contains(&max_roots)
             || !(1..i32::MAX as u64).contains(&source_rows)
         {
@@ -340,33 +383,10 @@ impl BackfillPlan {
                     .flatten()
                     .find(|t| t.input == input.name)
                     .ok_or_else(|| format!("unbound lookup {}", input.name))?;
-                if source.ordinal.is_some()
-                    || source.domain == root.domain
-                    || source.table.trim().is_empty()
-                    || source.table.contains(['$', '\0'])
-                    || source.table.starts_with("system.")
-                {
+                if source.domain == root.domain {
                     return Err(format!("invalid document source {}", input.name));
                 }
-                let fields: Vec<_> = input
-                    .fields
-                    .0
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                let names = aliases(source, &fields, |n| {
-                    if n.trim().is_empty() || n.starts_with('$') || n.contains(['.', '\0']) {
-                        return Err("expected direct BSON field".into());
-                    }
-                    Ok(())
-                })?;
-                let fields: Vec<_> = fields.into_iter().map(str::to_owned).zip(names).collect();
-                if !fields
-                    .iter()
-                    .any(|(field, name)| field == &input.key && name == "_id")
-                {
-                    return Err(format!("{}: lookup key must map to _id", input.name));
-                }
+                let fields = document_fields(source, input)?;
                 round.documents.push(documents.len());
                 documents.push(DocumentLookup {
                     request,
@@ -441,50 +461,20 @@ impl BackfillPlan {
     pub(crate) fn impact(&self, bytes: &[u8]) -> Check<super::RootedImpact> {
         let change: crate::plan::codec::runtime::RootedChange =
             super::strict::request_object(bytes).map_err(|e| format!("rooted change: {e}"))?;
-        let spec = &self.mapping.spec;
-        let (source, owner, lookup) = if change.input == spec.root.name {
-            (&spec.root, &spec.root.key, None)
-        } else if let Some(child) = spec.children.iter().find(|c| c.input.name == change.input) {
-            (&child.input, &child.owner, None)
-        } else {
-            let input = spec
-                .optional
-                .iter()
-                .flatten()
-                .chain(
-                    spec.children
-                        .iter()
-                        .flat_map(|c| c.optional.iter().flatten()),
-                )
-                .map(|edge| &edge.input)
-                .find(|input| input.name == change.input)
-                .ok_or_else(|| format!("{}: unknown change input", change.input))?;
-            (input, &input.key, Some(change.input))
-        };
-        let mut keys = Vec::with_capacity(2);
-        for (index, image) in [change.before, change.after].into_iter().enumerate() {
-            let Some(image) = image else { continue };
-            let row = image.as_object().ok_or("expected a logical row")?;
-            source.check_row(row, index, &Default::default())?;
-            if row.len() != source.fields.0.len() {
-                return Err(format!("{}: unexpected image fields", source.name));
-            }
-            let text = |field: &str| {
-                image[field]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("{}: invalid identity or owner {field}", source.name))
-            };
-            text(&source.key)?;
-            let key = text(owner)?;
-            if keys.first().is_none_or(|first| first != key) {
-                keys.push(key.to_owned());
-            }
-        }
-        if keys.is_empty() {
-            return Err("expected before or after image".into());
-        }
-        Ok(super::RootedImpact { keys, lookup })
+        self.mapping.spec.impact(&change)
+    }
+
+    /// Replay bounded, ordered input pages against a view baseline without database I/O.
+    /// # Errors
+    /// Rejects incomplete snapshots, invalid changes and inconsistent feed positions.
+    #[cfg(feature = "host")]
+    pub fn replay(&self, bytes: &[u8]) -> Check<Json> {
+        self.maintenance().replay(bytes)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn maintenance(&self) -> super::sync::Program<'_> {
+        super::sync::Program(vec![super::sync::Branch::view(&self.mapping)])
     }
 
     #[cfg(feature = "databases")]

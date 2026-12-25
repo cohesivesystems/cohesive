@@ -241,10 +241,12 @@ async fn live_atomic_process() {
     db.verify().await.unwrap();
     let args = |id: &str| json!({"orderId":id,"sku":"A","quantity":3});
     let check = |pool: PgPool| async move {
-        sqlx::query_as::<_, (i64, i64, i64)>(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
             "SELECT
             (SELECT count(*) FROM cohesive.receipts),
             (SELECT count(*) FROM cohesive.invocations),
+            (SELECT count(*) FROM cohesive.stream_events),
+            (SELECT count(*) FROM cohesive.stream_pending),
             (SELECT sum(version)::bigint FROM cohesive.entities)",
         )
         .fetch_one(&pool)
@@ -259,7 +261,7 @@ async fn live_atomic_process() {
             .unwrap(),
         "OrderRejected"
     );
-    assert_eq!(check(db.pool.clone()).await, (0, 0, 3));
+    assert_eq!(check(db.pool.clone()).await, (0, 0, 0, 0, 3));
     assert_eq!(db.get("stock", "A").await.unwrap().unwrap()["available"], 8);
 
     // Block submission after a provisional stock reservation. Drop the
@@ -276,7 +278,7 @@ async fn live_atomic_process() {
             "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='transactionid' AND NOT granted)") => {}
     }
     blocker.rollback().await.unwrap();
-    assert_eq!(check(db.pool.clone()).await, (0, 0, 3));
+    assert_eq!(check(db.pool.clone()).await, (0, 0, 0, 0, 3));
 
     // Force a database failure after every operation and both reads.
     sqlx::query("ALTER TABLE cohesive.invocations ADD CONSTRAINT broken CHECK (outcome IS NULL)")
@@ -289,7 +291,7 @@ async fn live_atomic_process() {
             .unwrap_err()
             .contains("23514")
     );
-    assert_eq!(check(db.pool.clone()).await, (0, 0, 3));
+    assert_eq!(check(db.pool.clone()).await, (0, 0, 0, 0, 3));
     sqlx::query("ALTER TABLE cohesive.invocations DROP CONSTRAINT broken")
         .execute(&db.pool)
         .await
@@ -305,7 +307,7 @@ async fn live_atomic_process() {
             .unwrap(),
         "ReservedAndSubmitted"
     );
-    assert_eq!(check(db.pool.clone()).await, (3, 1, 6));
+    assert_eq!(check(db.pool.clone()).await, (3, 1, 1, 1, 6));
     db.pool.close().await;
     let db = connect();
     assert_eq!(
@@ -320,6 +322,6 @@ async fn live_atomic_process() {
             .unwrap_err()
             .contains("different intent")
     );
-    assert_eq!(check(db.pool.clone()).await, (3, 1, 6));
+    assert_eq!(check(db.pool.clone()).await, (3, 1, 1, 1, 6));
     assert_eq!(db.get("stock", "A").await.unwrap().unwrap()["available"], 5);
 }

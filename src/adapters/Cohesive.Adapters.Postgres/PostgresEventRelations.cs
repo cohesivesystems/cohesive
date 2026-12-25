@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Cohesive.Authoring;
 using Cohesive.Model;
+using Cohesive.Model.Expressions;
 using Cohesive.Prelude;
 using Cohesive.Relations.Authoring;
 using Cohesive.Storage;
@@ -8,18 +9,47 @@ using Npgsql;
 
 namespace Cohesive.Adapters.Postgres;
 
+/// <summary>One expression result at a validated position in a subject stream.</summary>
+/// <param name="Position">One-based stream position.</param>
+/// <param name="Version">Entity state version.</param>
+/// <param name="Value">Result after this action.</param>
+/// <param name="Change">Replacement at the opening, then the edit from the preceding result.</param>
+public sealed record EventProjectionPoint(long Position, long Version, ObservationValue Value, ObservationChange Change);
+
 public sealed partial class PostgresPersistenceRegistration
 {
+    /// <summary>Project a bounded history of one subject using its original reducers and an incremental expression.</summary>
+    /// <remarks>Authorize the caller for the historical entity fields before reading. The opening counts toward the limit.</remarks>
+    /// <typeparam name="TEntity">Entity type of the bound runtime.</typeparam>
+    /// <param name="entity">The registered event runtime.</param>
+    /// <param name="partition">Stream partition.</param>
+    /// <param name="id">Subject identifier.</param>
+    /// <param name="plan">Compiled expression over entity state.</param>
+    /// <param name="maximumRows">Maximum accepted positions, including unchanged outputs.</param>
+    /// <param name="cancellationToken">Cancellation for the read.</param>
+    /// <returns>All projected positions in order or an empty list for a missing subject.</returns>
+    /// <exception cref="InvalidOperationException">The runtime is unbound, history is invalid or the budget is exceeded.</exception>
+    public Task<IReadOnlyList<EventProjectionPoint>> ReadProjectionHistoryAsync<TEntity>(
+        EntityRuntime<TEntity> entity, string partition, string id, ExprDifferential plan, int maximumRows = 1000,
+        CancellationToken cancellationToken = default) where TEntity : notnull =>
+        StreamFor(entity).ProjectAsync(runtime.DataSource, partition, id, plan, maximumRows, cancellationToken);
+
+    PostgresEntityEvents StreamFor<TEntity>(EntityRuntime<TEntity> entity) where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        var stream = streams?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId);
+        if (stream is null || !stream.Owns(entity.Events))
+            throw new InvalidOperationException("Expected the registered event runtime.");
+        return stream;
+    }
+
     /// <summary>Prepare typed historical reads for this exact attributed event runtime.</summary>
     /// <remarks>The caller authorizes both the audit and the selected event payload before reading.</remarks>
     public EntityHistory<TEntity> History<TEntity>(EntityRuntime<TEntity> entity) where TEntity : notnull
     {
         ArgumentNullException.ThrowIfNull(entity);
         var audit = Audit(entity.Entity);
-        var stream = streams?.GetValueOrDefault(entity.Definition.StateShape.QualifiedId);
-        if (stream is null || !stream.Owns(entity.Events))
-            throw new InvalidOperationException("Expected the registered event runtime.");
-        return new BoundHistory<TEntity>(entity, audit, stream, runtime.DataSource);
+        return new BoundHistory<TEntity>(entity, audit, StreamFor(entity), runtime.DataSource);
     }
 
     sealed class BoundHistory<TEntity>(EntityRuntime<TEntity> entity, IEntityAuditReader audit,
@@ -28,7 +58,7 @@ public sealed partial class PostgresPersistenceRegistration
         protected override async Task<RecordedEvent<TFact>?> LookupAsync<TFact>(EntityEventRelation<TEntity, TFact> source,
             string partition, string id, Guid changeId, CancellationToken cancellationToken)
         {
-            var facts = await stream.ReadFacts<TFact>(db, source.Definition, partition, 1, cancellationToken,
+            var facts = await stream.ReadFacts(db, source, partition, 1, cancellationToken,
                 (id, changeId)).ConfigureAwait(false);
             return facts.SingleOrDefault();
         }
@@ -38,7 +68,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         _ = bindings.Mapping(source.Entity);
         var events = streams?.GetValueOrDefault(source.Entity.Definition.StateShape.QualifiedId);
-        if (events is null || !events.Supports(source.Definition))
+        if (events is null || source.Revisions.Any(r => !events.Supports(r.Source)))
             throw new InvalidOperationException("The bound runtime does not record this exact event.");
         return events;
     }
@@ -47,7 +77,7 @@ public sealed partial class PostgresPersistenceRegistration
     public Task<IReadOnlyList<RecordedEvent<TFact>>> ReadEventsAsync<TEntity, TFact>(
         EntityEventRelation<TEntity, TFact> events, string partition, int maximumRows = 1000,
         CancellationToken cancellationToken = default) where TEntity : notnull where TFact : notnull =>
-        StreamFor(events).ReadFacts<TFact>(runtime.DataSource, events.Definition, partition, maximumRows, cancellationToken);
+        StreamFor(events).ReadFacts(runtime.DataSource, events, partition, maximumRows, cancellationToken);
 
     /// <summary>Run a canonical relation query over the complete bounded partition of typed facts.
     /// The source is read from PostgreSQL and the query is evaluated locally. The bound applies before filtering.</summary>
@@ -90,20 +120,21 @@ internal sealed partial class PostgresEntityEvents
         throw new EntityStreamIntegrityException("Event contradicts stream identity.");
     }
 
-    internal async Task<IReadOnlyList<RecordedEvent<TFact>>> ReadFacts<TFact>(NpgsqlDataSource db,
-        EventSourceDefinition source, string partition, int maximumRows, CancellationToken ct,
-        (string Id, Guid ChangeId)? match = null) where TFact : notnull
+    internal async Task<IReadOnlyList<RecordedEvent<TFact>>> ReadFacts<TEntity, TFact>(NpgsqlDataSource db,
+        EntityEventRelation<TEntity, TFact> source, string partition, int maximumRows, CancellationToken ct,
+        (string Id, Guid ChangeId)? match = null) where TEntity : notnull where TFact : notnull
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
         var subject = match.HasValue ? "AND subject=$4 AND change_id=$5" : "";
         await using var read = db.CreateCommand($"""
             SELECT subject, position, occurred_at, body, digest FROM {stream}
-            WHERE scope=$1 {subject} AND (convert_from(body,'UTF8')::jsonb -> 'action' -> 'reducer') = $2::jsonb
+            WHERE scope=$1 {subject} AND (convert_from(body,'UTF8')::jsonb -> 'action' -> 'reducer') = ANY($2::jsonb[])
             ORDER BY subject,position LIMIT $3
             """);
         read.Parameters.AddWithValue(partition);
-        read.Parameters.AddWithValue(JsonSerializer.Serialize(source.Evolution, EntityStorageJson.Options));
+        read.Parameters.AddWithValue(source.Revisions.Select(r =>
+            JsonSerializer.Serialize(r.Source.Evolution, EntityStorageJson.Options)).ToArray());
         read.Parameters.AddWithValue(1L + maximumRows);
         if (match is { } key)
         {
@@ -124,8 +155,13 @@ internal sealed partial class PostgresEntityEvents
             if (facts.Count == maximumRows || (budget -= bytes.Length) < 0)
                 throw new InvalidOperationException("Event relation read budget exceeded.");
             var entry = Decode(bytes, rows.GetString(4), EntityType, partition, id, position, match?.ChangeId);
-            if (entry.Reducer != source.Evolution || entry.Fact?.Contract != source.Payload ||
-                entry.Fact.Value is not { } value || materialize(value) is not { } payload)
+            ObservationValue value;
+            try { value = source.Project(entry); }
+            catch (InvalidOperationException error)
+            {
+                throw new EntityStreamIntegrityException("Invalid business event.", error);
+            }
+            if (materialize(value) is not { } payload)
                 throw new EntityStreamIntegrityException("Invalid business event.");
             facts.Add(new(partition, id, position, rows.IsDBNull(2) ? null : rows.GetFieldValue<DateTimeOffset>(2), payload));
         }

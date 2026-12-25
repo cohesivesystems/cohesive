@@ -2,6 +2,7 @@
 //! No workflow step dispatches through HTTP or looks up a mutable revision.
 #[cfg(feature = "host")]
 mod process;
+mod service;
 use super::{
     Check, Plan, Repository,
     codec::{ApplicationSpec, Endpoint, ErrorBody, RequestBody, SubjectCondition},
@@ -13,6 +14,11 @@ pub(crate) use process::Request;
 pub(crate) use process::Work;
 #[cfg(feature = "host")]
 pub(super) use process::dependencies as workflow_dependencies;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use process::{
+    Activation, ChildMode, ChildRound, MAX_BLOCKS, MatchPlan, OutboundMessage, ProtocolSend, Saved,
+    Serial, SerialExit, Snapshot,
+};
 #[cfg(feature = "databases")]
 pub(crate) use process::{StepExecutor, TransactionEnd};
 #[cfg(feature = "host")]
@@ -86,10 +92,11 @@ pub(crate) struct WorkflowHttp {
 pub(crate) enum HttpBinding {
     Direct,
     Workflow(Arc<WorkflowHttp>),
-    View(Box<super::view::View>),
+    View(Arc<super::view::View>),
     // The execution program retains its own digest. These routes are pinned
     // to the deployment that introduced the physical reader.
     Materialized { index: usize, revision: String },
+    Lookup { index: usize, revision: String },
     Transaction { query: usize },
 }
 
@@ -124,7 +131,9 @@ pub(crate) struct Route {
 impl Route {
     pub(crate) fn revision<'a>(&'a self, app: &'a Application) -> &'a str {
         #[cfg(feature = "databases")]
-        if let HttpBinding::Materialized { revision, .. } = &self.binding {
+        if let HttpBinding::Materialized { revision, .. } | HttpBinding::Lookup { revision, .. } =
+            &self.binding
+        {
             return revision;
         }
         &app.revision
@@ -134,6 +143,10 @@ impl Route {
 /// A verified application catalog with resolved operations and HTTP projections.
 /// Native builds also support workflows and database queries.
 pub struct Application {
+    // Interface metadata is only retained for native inspection. Admission
+    // enforces it on every target before publishing any dispatch table.
+    #[cfg(feature = "host")]
+    pub(crate) service: Option<super::codec::ServiceDefinition>,
     #[cfg(feature = "host")]
     pub(crate) id: String,
     pub(crate) revision: String,
@@ -295,7 +308,7 @@ impl Application {
     /// Rejects digest mismatches, unsupported capabilities, invalid state,
     /// unresolved references and incompatible endpoint bindings.
     pub fn load(bytes: &[u8]) -> Check<Self> {
-        Self::admit(frame::decode(bytes)?)
+        Self::admit(frame::decode(bytes)?, None)
     }
 
     /// A standalone host has no admission ledger or startup dispatcher.
@@ -324,12 +337,16 @@ impl Application {
     pub fn inspect(bytes: &[u8]) -> Check<Json> {
         let mut decoded = frame::decode(bytes)?;
         let manifest = decoded.manifest.take();
-        let app = Self::admit(decoded)?;
-        Ok(serde_json::json!({
+        let app = Self::admit(decoded, None)?;
+        let mut document = serde_json::json!({
             "revision": app.revision,
             "manifest": manifest,
             "decisionEndpoints": app.requires_preview()
-        }))
+        });
+        if let Some(service) = app.service {
+            document["service"] = serde_json::json!(service);
+        }
+        Ok(document)
     }
 
     /// Project the sample page inputs only for a distributable decision
@@ -340,7 +357,7 @@ impl Application {
     pub fn preview_data(bytes: &[u8]) -> Check<Json> {
         let decoded = frame::decode(bytes)?;
         let raw = decoded.model;
-        let app = Self::admit(decoded)?;
+        let app = Self::admit(decoded, None)?;
         if !app.requires_preview() {
             return Err("expected a decision endpoint".into());
         }
@@ -362,15 +379,24 @@ impl Application {
         }))
     }
 
-    fn admit(decoded: frame::Decoded<'_>) -> Check<Self> {
+    /// Only a linked deployment can consume a private program without endpoints.
+    #[cfg(feature = "databases")]
+    pub(crate) fn for_publication(bytes: &[u8], query: &Target) -> Check<Self> {
+        Self::admit(frame::decode(bytes)?, Some(query))
+    }
+
+    fn admit(decoded: frame::Decoded<'_>, private_query: Option<&Target>) -> Check<Self> {
         let spec = catalog(decoded.model)?;
         check_target(&spec.application)?;
         let queries = spec.queries.unwrap_or_default();
         if !valid_id(&spec.partition)
             || (spec.entities.is_empty() && queries.is_empty())
-            || spec.endpoints.is_empty()
+            || (spec.endpoints.is_empty() && private_query.is_none() && spec.service.is_none())
         {
-            return Err("application requires a partition, roots or queries, and endpoints".into());
+            return Err(
+                "application requires a partition, roots or queries, and a service or endpoints"
+                    .into(),
+            );
         }
         // A journal owns the whole application. Never mix volatile and
         // replayed roots or admit this model to an in-memory serving path.
@@ -505,21 +531,40 @@ impl Application {
                     Scope::DurableChild
                 }
             };
-            // Private children have no child dependencies and must link first.
-            let mut workflows = spec.workflows;
-            workflows.sort_by_key(|(target, _)| scope(target) == Scope::Coordinator);
-            for (target, raw) in workflows {
-                // Decode the complete tree once the target is known, so even
-                // malformed nested blocks carry the workflow identity.
+            // Link local child definitions before durable callers regardless
+            // of declaration order. Transport-owned coordinators still follow
+            // their private journal children.
+            let mut workflows = Vec::with_capacity(spec.workflows.len());
+            for (target, raw) in spec.workflows {
                 let body: process::Process = serde_json::from_str(raw.get()).map_err(|e| {
                     format!("{}: unsupported or invalid process node: {e}", target.id)
                 })?;
+                workflows.push((target, body));
+            }
+            workflows.sort_by_key(|(target, body)| {
+                (
+                    scope(target) == Scope::Coordinator,
+                    body.durability.is_some(),
+                    body.owns_partitions(),
+                )
+            });
+            for (target, body) in workflows {
                 if body.durability.is_some() {
                     durable_workflows.push(target.clone());
                 }
                 let prepared = body
                     .prepare(&linker, scope(&target))
                     .map_err(|e| format!("{}: {e}", target.id))?;
+                if prepared.record_result()?.is_some()
+                    && spec.endpoints.iter().any(|ep| match ep {
+                        Endpoint::JsonLines(_, id)
+                        | Endpoint::Admission(_, _, id, _)
+                        | Endpoint::Transaction(_, _, _, id, ..) => id == &target,
+                        _ => false,
+                    })
+                {
+                    return Err("structured results require a private child".into());
+                }
                 for isolation in prepared
                     .atomic_isolation
                     .into_iter()
@@ -593,9 +638,22 @@ impl Application {
                 }
             }
         }
+        #[cfg(feature = "databases")]
+        if let Some(query) = private_query {
+            let operation = linker.resolve(query.clone())?;
+            if !matches!(linker.ops[operation].action, Action::Catalog(_)) {
+                return Err("publication requires a catalog query".into());
+            }
+        }
+        // Preserve target, shape and policy diagnostics from the protocol linker.
+        // Only after those checks can a binding be compared to the service.
+        let mut offered = Vec::new();
         let mut routes: Vec<Route> = Vec::new();
         let mut lines = BTreeMap::new();
         for endpoint in spec.endpoints {
+            if spec.service.is_some() {
+                offered.push(endpoint.service_call());
+            }
             let (name, path, target, responses, projection, input, _errors) = match endpoint {
                 #[cfg(not(feature = "databases"))]
                 Endpoint::Transaction(..) => {
@@ -662,7 +720,7 @@ impl Application {
                             path,
                             operation,
                             get: true,
-                            binding: HttpBinding::View(Box::new(view)),
+                            binding: HttpBinding::View(Arc::new(view)),
                             statuses: vec![],
                             projection: Projection::Standard,
                             fixed: None,
@@ -806,6 +864,9 @@ impl Application {
                 receipts,
             )?;
         }
+        if let Some(service) = &spec.service {
+            linker.check_service(service, &offered, &creates)?;
+        }
         #[cfg(feature = "databases")]
         for binding in routes.iter().filter_map(Route::admission) {
             if lines.contains_key(&binding.key) {
@@ -826,8 +887,10 @@ impl Application {
         {
             return Err("journal requires workflow and optional point-read methods only".into());
         }
-        Ok(Self {
+        let app = Self {
             durable,
+            #[cfg(feature = "host")]
+            service: spec.service,
             #[cfg(feature = "host")]
             durable_workflows,
             #[cfg(feature = "host")]
@@ -847,7 +910,10 @@ impl Application {
             ops: linker.ops,
             routes,
             lines,
-        })
+        };
+        #[cfg(feature = "host")]
+        app.effect_calls()?;
+        Ok(app)
     }
 
     #[cfg(feature = "host")]
@@ -870,5 +936,68 @@ impl Application {
             unreachable!("root command")
         };
         plan
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::Stream {
+    pub(crate) fn target(&self) -> &Target {
+        match self {
+            Self::Updates(s) => &s.target,
+            Self::Published(target, _) | Self::Changes(target) => target,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_target(&self) -> bool {
+        super::model::check_target(self.target()).is_ok()
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Application {
+    /// Match the checked output catalog, never a payload that merely resembles
+    /// a named emission. Application admission already unified event schemas.
+    pub(crate) fn publishers<'a>(
+        &'a self,
+        event: &'a Target,
+        producer: Option<&'a Target>,
+    ) -> impl Iterator<Item = (&'a str, u64)> {
+        self.ops.iter().filter_map(move |op| {
+            let Action::Command(command) = &op.action else {
+                return None;
+            };
+            if producer.is_some_and(|p| p.id != op.id || p.revision != op.revision) {
+                return None;
+            }
+            command
+                .outputs
+                .as_ref()?
+                .events
+                .as_ref()?
+                .iter()
+                .any(|(declared, _)| declared == event)
+                .then_some((op.id.as_str(), event.revision))
+        })
+    }
+}
+
+#[cfg(feature = "databases")]
+impl super::infra::StreamView {
+    pub(crate) fn target(&self) -> &Target {
+        self.subscription
+            .as_ref()
+            .unwrap_or_else(|| self.stream.target())
+    }
+
+    pub(crate) fn subscriber(&self) -> &str {
+        &self.target().id
+    }
+
+    pub(crate) fn valid_subscription(&self) -> bool {
+        super::model::check_target(self.target()).is_ok() && !self.subscriber().contains('\0')
     }
 }

@@ -61,12 +61,18 @@ inductive Capability where
   | pagination
   /-- Point projections over an entity row. -/
   | «point-reads»
+  /-- Pair projections with an explicit missing-row policy. -/
+  | «projected-joins»
   /-- Reusable validation contracts. -/
   | refinements
+  /-- Ordered and partition-wide exact sums. -/
+  | «relational-windows»
   /-- Recover committed participants in reverse order on a declared abort. -/
   | «saga-compensation»
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
   | «serialized-commands»
+  /-- Explicit service operation membership and checked result dependencies. -/
+  | «service-operations»
   /-- Entity state, command validation and transition execution. -/
   | transitions
   /-- Linked processes including private calls. -/
@@ -75,7 +81,9 @@ inductive Capability where
 
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
 def Query.requirements (plan : Query.Node a r) : List Capability :=
-  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.hasPage then [.pagination] else [])
+  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.anyOperator (· matches .page ..) then [.pagination] else []) ++
+    (if plan.anyOperator (· matches .join ..) then [.«projected-joins»] else []) ++
+    (if plan.anyOperator (· matches .sumOver ..) then [.«relational-windows»] else [])
 
 /-- Storage requirement shared by the application manifest and resource witnesses. -/
 def repositoryCapability : Repository → Capability
@@ -88,6 +96,7 @@ def repositoryCapability : Repository → Capability
 Each feature denotes the complete corresponding language fragment at revision 1. -/
 def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
   let mut tags : Std.TreeSet Capability := {}
+  if d.service?.isSome then tags := tags.insert .«service-operations»
   if !d.entities.isEmpty then
     tags := tags.insert .transitions
     tags := tags.insert (repositoryCapability d.repository)
@@ -118,6 +127,7 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .grouped .. | .correction .. | .streamGet .. => tags := tags.insert .http
     | .materialized .. => tags := (tags.insert .http).insert .«point-reads»
     | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
     | .transaction .. => tags := (tags.insert .http).insert .«http-transaction»

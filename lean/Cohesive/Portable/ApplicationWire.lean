@@ -64,6 +64,8 @@ structure ApplicationSpec (Q W : Type) where
   workflows : Array (IR.Ref × W)
   /-- Public bindings in declaration order. -/
   endpoints : Array Endpoint
+  /-- Independent application interface, omitted by legacy producers. -/
+  service? : Option IR.Application.ServiceDefinition := none
   deriving Lean.ToJson
 
 /-- Verified publication input to the framing driver. M is the application

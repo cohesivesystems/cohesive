@@ -18,6 +18,10 @@ impl Expr<Path> {
             Entity(p) | Command(p) if p.len() > 1 => Feature::NestedField,
             Entity(_) => Feature::FirstBinding,
             Command(_) => Feature::SecondBinding,
+            ScaleBy(a, _) => {
+                a.features(out);
+                Feature::CheckedScale
+            }
             Eq(a, b) | Le(a, b) | Both(a, b) | Add(a, b) | Sub(a, b) => {
                 a.features(out);
                 b.features(out);
@@ -102,6 +106,24 @@ impl Prepared {
                     revision: e.revision,
                     schema: q.schema(*i),
                     partition: e.fields.0[q.sources[*i].partition].0.clone(),
+                }
+            }
+            SumOver(_, input, _, _, order) => {
+                child("input", input);
+                Demand::WindowSum {
+                    ordered: !order.is_empty(),
+                }
+            }
+            Join(left, right, p, cols, miss) => {
+                child("left", left);
+                child("right", right);
+                p.features(&mut demands);
+                for (_, e) in cols.iter().chain(miss.iter().flatten()) {
+                    e.features(&mut demands);
+                }
+                Demand::ProjectedJoin {
+                    fallback: miss.is_some(),
+                    requires: features(demands),
                 }
             }
             Page(input, p) => {

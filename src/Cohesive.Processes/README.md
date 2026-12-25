@@ -483,6 +483,15 @@ while authorization is pending, the outcome determines which receipts can be rev
 | Reversal refused | Stop at `CancellationFailed` with the intervention result |
 | All corrections confirmed | Finish as `Cancelled` with the declared cancellation result |
 
+When lookup cannot settle an ambiguous request and its policy escalates, a trusted
+host can use `DurableOperationReferenceExecutor.GetRecoveryIntent(operation)` to
+identify the exact attempt. Authorize the operator and verify the provider decision
+against the intent's request and deduplication key before calling
+`runtime.ResolveEscalationAsync(context, plan, instanceId, intent.Identity, outcome, evidence)`.
+Supply the reply origin if required. Keep the same outcome, evidence and identity
+when retrying an uncertain commit. After admission, resume `RunRequestsAsync`.
+A confirmed refusal remains final. Never infer a successful reversal from an outage.
+
 Before the first emission or after root completion, cancellation has no scoped receipts
 to reverse. A timer or ordinary request after `Complete()` therefore cancels immediately.
 While settling a scoped request, retrying the same cancellation keeps the existing wait.
@@ -491,7 +500,12 @@ A different cancellation command is rejected.
 Stopping a worker or cancelling a .NET call leaves durable recovery to the
 next worker. Neither action requests business cancellation.
 
-Every effect in a cancellable scope needs a correction, including booking. Keep reads,
+Each cancellable request needs a correction. When the final operation is irreversible,
+use `await scope.Finish(release, ticket, onRefused: "compensated")` to close the
+cancellation window before dispatch. A definite refusal still reverses the earlier
+receipts. The final request has no cancellation route. Use conditional cancellation
+at the host boundary, since an unconditional Process cancel outside a protected
+wait can terminate without undoing it. Keep reads,
 timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
 supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
 `process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)

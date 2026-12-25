@@ -17,6 +17,8 @@ private def fieldName : Field → String
 
 private def arguments (args : Arguments) : Wire.Program.Arguments :=
   ⟨args.map fun (name, arg) => (name, match arg with
+    | .computed e => .computed (Wire.expression boundField e)
+    | .bound p => .bound p
     | .input p => .input (fieldName p)
     | .lit k v => .lit (encodeValue k v))⟩
 
@@ -48,7 +50,13 @@ private def flow : Flow result → Json
   | .advance => node .advance
   | .done outcome => node (.«return» outcome.wire)
   | .fail outcome => node (.fail outcome.wire)
+  | .sendExchange port args next none => node (.sendExchange port (arguments args) next)
+  | .sendExchange port args next (some (reply, missed)) =>
+    node (.protocolTurn port (arguments args) next reply missed.wire)
+  | .performInto action field next missing => node (.performInto (task action) field next missing.wire)
   | .perform action yes no => node (.perform (task action) (flow yes) (flow no))
+  | .boundChoice p yes no =>
+    node (.boundChoice (Wire.expression boundField p) (flow yes) (flow no))
   | .choice p yes no =>
     node (.choice (Wire.expression (fun f => .entity (fieldName f)) p) (flow yes) (flow no))
   | .matchText key pattern yes no => node (.«match» (fieldName key) pattern (flow yes) (flow no))
@@ -70,7 +78,8 @@ def Document.toWire (doc : Document) : Except String (Ref × Wire.Program.Proces
     atomicIsolation? := d.atomicIsolation
     durability? := if d.durability == .required then some .required else none
     recovery := d.recovery
-    finalizer := d.finalizer.map Effect.cancellationFinalizer }
+    finalizer := d.finalizer.map Effect.cancellationFinalizer
+    finalizerTimeoutMs? := d.finalizerTimeoutMs }
   return (doc.target, body)
 
 /-- Inspect the same target and body as the published application. -/

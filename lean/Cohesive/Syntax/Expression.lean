@@ -15,7 +15,10 @@ private def findField (s : Lean.Expr) (field : String) : TermElabM (Term × Lean
     let node ← whnf cursor
     if node.isAppOf ``Shape.nil then break
     unless node.isAppOfArity ``Shape.field 3 do
-      throwError "field lookup requires a concrete shape"
+      -- The enclosing term may still be inferring the receiver from the
+      -- application or from a later argument. Let unification finish first.
+      if node.hasExprMVar then tryPostpone
+      throwError "cannot resolve field '{field}' until the receiver has a concrete shape"
     let #[name, k, rest] := node.getAppArgs | unreachable!
     let .lit (.strVal key) ← whnf name | throwError "expected a literal field name"
     if key == field then
@@ -92,7 +95,13 @@ private def navigation (first : Ident) (more : Array Ident) : TermElabM Term := 
       else `(TextReference.required $p)
     else if more.isEmpty then do
       unless ty.isAppOfArity ``Path 2 do throwErrorAt id "expected a typed Cohesive path"
-      pure (← resolvePath id ty.getAppArgs[0]!).1
+      let (p, actual) ← resolvePath id ty.getAppArgs[0]!
+      -- Report the selected field, before a mismatch gets buried under Path.next.
+      let required := ty.appArg!
+      unless required.hasExprMVar do
+        unless ← isDefEq actual required do
+          throwErrorAt id "field '{id.getId}' has type {actual}, expected {required}"
+      pure p
     else throwError "collection mapping requires a read-only Navigation"
   elabTermEnsuringType result expected
 
@@ -204,6 +213,32 @@ def scopedPath (binder source : Ident) : MacroM Ident := do
   unless binder.getId == receiver.getId do
     Macro.throwErrorAt source s!"expected a field of '{binder.getId}'"
   return path
+
+/-- Check the lexical receiver and delegate schema lookup to the same elaborator
+as an explicit path. The expected type determines read versus write semantics. -/
+def boundPath (row source : Ident) (more : Array Ident := #[]) : MacroM Term := do
+  let path ← scopedPath row source
+  withRef source `(path% $path $[ [*].$more ]*)
+
+/-- Accept selector lambdas only at a known Cohesive path type. Ordinary Lean
+functions, including proofs and partially inferred lambdas, fall through. -/
+@[scoped term_elab Lean.Parser.Term.«fun»] private def elabSelector : TermElab := fun stx expected? => do
+  let some ty := expected? | throwUnsupportedSyntax
+  let ty ← if ty.isMVar then instantiateMVars ty else pure ty
+  unless ty.isAppOfArity ``Path 2 || ty.isAppOfArity ``Navigation 2 ||
+      ty.isAppOfArity ``TextReference 1 do throwUnsupportedSyntax
+  let `(fun $row:ident => $field:ident) := stx
+    | throwErrorAt stx "expected a field selector such as 'fun row => row.id'"
+  elabTermEnsuringType (← liftMacroM <| boundPath row field) ty
+
+/-- A collection marker is outside Lean's ordinary field notation. Claim only
+this explicit form and let the expected Navigation type check multiplicity. -/
+scoped syntax:lead atomic("fun" ident "=>" ident "[" "*" "]" ".") ident
+    ("[" "*" "]" "." ident)* : term
+
+macro_rules
+  | `(fun $row:ident => $field:ident [*].$next:ident $[ [*].$more:ident ]*) =>
+    boundPath row field (#[next] ++ more)
 
 /-- Resolve the fixed left and optional right roots of a two-input expression. -/
 def lower (left : String) (right : Option String) (e : TSyntax `cohesiveExpr) :

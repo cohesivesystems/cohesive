@@ -37,7 +37,7 @@ public sealed partial class PostgresPersistenceRegistration
 
         readonly Dictionary<ExecutionNodeId, ExecutionNodeId> pipelinedEdges = [];
         bool PipelineUpdates => writeMode is PostgresAtomicWriteMode.PipelinedLockedUpdates
-            or PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites;
+            or PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites or PostgresAtomicWriteMode.BatchedIndependentUpdates;
         bool ValidateCreationKeys => PipelineUpdates || writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
 
         static bool InputField(Expr expression) =>
@@ -65,7 +65,10 @@ public sealed partial class PostgresPersistenceRegistration
         // across a condition, read, update, receipt, or dependent input.
         internal void PrepareBatches(CompiledProcessPlan plan)
         {
-            var orderedStarts = writeMode == PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites
+            if (writeMode == PostgresAtomicWriteMode.BatchedIndependentUpdates && guarded is null)
+                PrepareUpdateGroups(plan);
+            var orderedStarts = writeMode is PostgresAtomicWriteMode.PipelinedPrimaryKeyWrites
+                or PostgresAtomicWriteMode.BatchedIndependentUpdates
                 ? plan.Definition.Nodes.OfType<InvokeTransitionProcessNode>()
                     .Where(node => !creations.ContainsKey(node.Transition))
                     .Select(node => node.Continuation.Edge.Target).ToHashSet()
@@ -133,6 +136,22 @@ public sealed partial class PostgresPersistenceRegistration
     readonly record struct Arguments(string Id, PortableValue Input)
     {
         internal (TransitionDecision Decision, EntityObservationSnapshot? Candidate)? Prepared { get; init; }
+
+        internal static bool TryProject(ObservationValue root, InvokeTransitionProcessNode node,
+            CompiledTransitionPlan plan, CompiledProcessPlan process, out Arguments argument)
+        {
+            argument = default;
+            if (!root.TryGetField(((FieldExpr)node.Subject).Path, out var key)
+                || key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String)
+                || !root.TryGetField(((FieldExpr)node.Input).Path, out var value)
+                || value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
+                return false;
+            var input = PortableValue.Concrete(plan.Definition.Input, value);
+            if (!PortableExecutionValidator.Validate(input, process.ValidationContext.ShapeGraph).IsValid)
+                return false;
+            argument = new(key.String, input);
+            return true;
+        }
     }
 
     readonly record struct Preview(CreationBatch Batch, ActivationId Activation, Arguments[] Items);
@@ -146,6 +165,7 @@ public sealed partial class PostgresPersistenceRegistration
         internal volatile bool DeferPreview;
         bool UseCommandTag => validateKeys && !Projected;
         internal Step[] Steps { get; } = steps;
+        readonly InvokeTransitionProcessNode[] nodes = steps.Select(s => s.Node).ToArray();
         internal CreationBatch? Extended { get; init; }
 
         internal CreationBatch ForUpdate(LockedUpdate? update) =>
@@ -262,15 +282,8 @@ public sealed partial class PostgresPersistenceRegistration
             for (var i = 0; i < Steps.Length; i++)
             {
                 var (node, creation) = Steps[i];
-                if (!root.TryGetField(((FieldExpr)node.Subject).Path, out var key)
-                    || key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String)
-                    || !root.TryGetField(((FieldExpr)node.Input).Path, out var value)
-                    || value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
+                if (!Arguments.TryProject(root, node, creation.Plan, projection, out arguments[i]))
                     return null;
-                var input = PortableValue.Concrete(creation.Plan.Definition.Input, value);
-                if (!PortableExecutionValidator.Validate(input, projection.ValidationContext.ShapeGraph).IsValid)
-                    return null;
-                arguments[i] = new(key.String, input);
             }
             return arguments;
         }
@@ -378,7 +391,7 @@ public sealed partial class PostgresPersistenceRegistration
                     var completed = await writes.ExecuteAsync(batch, transaction, constraintNames, context.CancellationToken)
                         .ConfigureAwait(false);
                     session.Update = null;
-                    return new(this, invocation, id, arguments, results, completed);
+                    return new(nodes, invocation, id, arguments, results, completed);
                 }
                 command!.Connection = transaction.Connection;
                 command.Transaction = transaction;
@@ -409,7 +422,7 @@ public sealed partial class PostgresPersistenceRegistration
                     count--;
                 }
                 commands!.Return(command);
-                return new(this, invocation, id, arguments, results, (int)count);
+                return new(nodes, invocation, id, arguments, results, (int)count);
             }
             catch (PostgresException error) when (validateKeys && error.SqlState == PostgresErrorCodes.UniqueViolation && error.Where is null
                 && command?.Transaction is not null && constraintNames is { } names
@@ -420,7 +433,7 @@ public sealed partial class PostgresPersistenceRegistration
                 // PostgreSQL aborted the transaction and Pending blocks any commit.
                 lease.Dispose();
                 session.Update = null;
-                return new(this, invocation, id, arguments, results, index);
+                return new(nodes, invocation, id, arguments, results, index);
             }
             catch
             {
@@ -432,24 +445,32 @@ public sealed partial class PostgresPersistenceRegistration
 
     // The reducer still visits and validates every operation. Do not publish a
     // success for the conflicting node or let an undelivered prefix commit.
-    sealed class BatchResults(CreationBatch batch, ProcessTransitionInvocation first, string id,
-        Arguments[]? arguments, ProcessOperationResult[] results, int completed)
+    sealed class BatchResults(InvokeTransitionProcessNode[] nodes, ProcessTransitionInvocation first, string id,
+        Arguments[]? arguments, ProcessOperationResult[] results, int completed, LockedUpdate? last = null,
+        ExceptionDispatchInfo? fault = null)
     {
         int index;
 
         internal ProcessOperationResult Take(Session session, ProcessTransitionInvocation invocation, string subject)
         {
-            var node = batch.Steps[index].Node;
+            var node = nodes[index];
             var expected = arguments?[index] ?? new Arguments(id, first.Input);
             if (node.Id != invocation.Node || node.Transition != invocation.Definition || subject != expected.Id
                 || invocation.Token != first.Token || invocation.Occurrence != first.Occurrence + index
                 || invocation.Activation != first.Activation || invocation.Continuation != first.Continuation
                 || invocation.Input != expected.Input || invocation.ReturnRejection)
-                throw new InvalidOperationException("Unexpected transition in atomic creation batch.");
+                throw new InvalidOperationException("Unexpected transition in atomic batch.");
             if (index == completed)
+            {
+                fault?.Throw();
                 return CreationConflict(node.Id);
+            }
             var result = results[index++];
-            if (index == results.Length) session.Pending = null;
+            if (index == results.Length)
+            {
+                session.Pending = null;
+                session.Update = last;
+            }
             return result;
         }
     }

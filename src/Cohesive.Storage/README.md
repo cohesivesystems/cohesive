@@ -613,6 +613,34 @@ app.MapGroup("/orders").MapCommand(command, c => c.Key, respond);
 await store.SubscribeAsync("carrier", deliver, stoppingToken);
 ```
 
+For a command with no request body, supply a stable ID and only the outcome type.
+The authoring overload uses the same portable singleton input as a parameterless
+transition. A prepared command can also run directly with
+`await prepared.ExecuteAsync(subjectId, operationId, context)`.
+
+```csharp
+var reset = meters.Command<ResetOutcome>(t => t
+    .Requires((m, _) => m.Reading > 0, (_, _) => ResetOutcome.Empty)
+    .Set(m => m.Reading, 0)
+    .Emit(recorded.Contract, (m, _) => new Recorded(m.Reading, 0))
+    .Return(ResetOutcome.Reset), id: "meters/reset");
+var prepared = new PreparedEntityCommand<Meter, Unit, ResetOutcome>(
+    reset, store.Repository, new("lab", "one"), authorize);
+app.MapCommand("/meters/{id}/reset", prepared,
+    http => http.Request.Headers["Idempotency-Key"].ToString(),
+    (meter, _) => Results.Ok(meter),
+    (_, outcome) => Results.Conflict(outcome), retryConflicts: 2);
+```
+
+The route reads the key once and supplies Unit internally. It neither reads nor
+advertises a JSON body. Blank keys return 400. The caller must reuse its key
+for HTTP retries. A new key asks for another decision. The applied callback
+receives the retained snapshot and the rejection callback receives the subject
+ID and outcome. Existing enum classifications also work with an explicit route
+pattern. Both bindings use the request operation context when registered.
+Configure its middleware before endpoints. Otherwise the principal and request
+cancellation token supply the context.
+
 The transition and its Events are canonical exportable documents. IDs derive from the
 entity shape and kebab-case CLR names. Pin command and typed event IDs before renaming
 types and pin node IDs when changing step order across durable versions. A reused key is
@@ -650,7 +678,52 @@ executed changes of applied transitions. Replay checks each before-value and app
 already resolved assignments, including state machine changes. A visible audit can select a
 smaller set of fields. Keep the private stream protected like the entity itself.
 
-To retain a named business fact, share its state assignments between the command and a
+For a CLR event, register the producer once and select its typed relation by declaration.
+Here the command calls the quantity Amount and the event calls it Units.
+
+```csharp
+var added = items.Event<StockAdded>();
+var add = items.Transition<ReceiveStock, bool>(new("stock/receive"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Amount)
+    .Emit(added, e => e.Map(f => f.Units, c => c.Amount))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+var facts = runtime.EventsOf(added);
+var daily = facts.SumByUtcDay(f => f.Units);
+
+record ReceiveStock(int Amount, string PurchaseOrderId);
+record StockAdded(int Units, string PurchaseOrderId);
+```
+
+The relation resolves the exact registered contract and reducer fingerprint. It rejects
+unknown revisions and incompatible schemas. The same relation works with ReadEventsAsync,
+QueryEventsAsync and incremental daily totals. Registration alone does not dispatch events.
+
+An inferred event can also register its producer directly.
+
+```csharp
+var added = items.Event("StockAdded");
+var add = items.Transition<AddStock, bool>(new("stock/add"), new("1"), t => t
+    .Set(s => s.Units, (s, c) => s.Units + c.Units)
+    .Emit(added, e => e.Include(c => c.PurchaseOrderId))
+    .Return(true));
+var runtime = EntityRuntime.For(items).EventSourced().Record(add);
+
+record AddStock(int Units, string PurchaseOrderId);
+```
+
+The event policy retains the emitted payload and exact generated reducer reference.
+It checks that replay reconstructs the proposed entity before append. Producers registered
+together under one event ID and revision must agree on payload and evolution fingerprints.
+Retain prior producers for historical facts with `Retain`. Compare the generated documents with
+previous releases and bump the event revision for incompatible changes. A new runtime alone
+cannot detect an omitted historical registration until it encounters an unknown reducer.
+
+PostgreSQL `PrepareTransition` can record that single registered fact in the private stream.
+It performs no external dispatch. Additional emissions require an outbox-enabled binding.
+`PrepareStateOnlyTransition` continues to reject emissions.
+
+For an explicitly mapped business fact, share its state assignments between the command and a
 versioned evolution. Keep validation and publication on the command.
 
 ```csharp
@@ -678,6 +751,58 @@ retain compatible entity shapes. There is no automatic schema migration or upcas
 fencing and atomic persistence. The initial binding is PostgreSQL. Recovery by complete
 replacements and Marten history remain separate options.
 
+### Propagating events through an expression
+
+An event explains the action. Its registered reducer determines what changed in the
+entity. A differentiated expression then determines what changed in a dependent value.
+For example, a balance of 300 drops to 185 and then 100. The first payment leaves
+`Balance > 100` true. The second changes it to false.
+
+```csharp
+using Cohesive.Model;
+using Cohesive.Model.Expressions;
+
+var plan = Expr.Gt(Expr.Field("Balance"), Expr.Const(100m)).Differentiate();
+var projection = runtime.Events!.Project(opening, plan);
+foreach (var entry in tail)
+{
+    var update = projection.Apply(entry);
+    projection = update.Next;
+    if (update.Change is not ObservationChange.Unchanged)
+        Console.WriteLine((projection.Action.Position, projection.Value));
+}
+```
+
+Supply the opening and consecutive `EntityStreamEntry` values from one subject.
+Keep `Next` even when the result stays the same. The projection is immutable, so a
+failed step leaves the previous position available for retry. `EntityChange` is
+relative to the prior entity observation. `Change` is relative to the prior expression
+value. `EvaluatedNodes` counts expression work only. An edit to an unrelated field can
+advance the stream with zero expression evaluations.
+
+If several expressions follow the same stream, call `runtime.Events.ApplyWithChange(previous, entry)`
+once per entry and feed its `Change` to each initialized differential. The returned
+`Action` is the basis for the next replay step. The SDK compares affected root fields
+after validation, including derived fields. It follows the original reducer for each
+fact and honors before-value evidence for stored patches. Reporting defaults on
+`IncludeRevision` do not participate in replay.
+
+For a PostgreSQL registration, read one bounded subject history directly.
+
+```csharp
+var points = await persistence.ReadProjectionHistoryAsync(
+    runtime, partition, id, plan, maximumRows: 1000);
+```
+
+Authorize the caller to read the historical state used by the expression. Each point
+contains the stream position, entity version, resulting value and output change.
+The opening supplies a replacement. Subsequent positions include unchanged outputs.
+An absent stream returns an empty list. Exceeding the row or replay byte budget fails
+the read. Each call replays the subject from the opening and caches expression results
+within that call. It creates no database objects or persistent projection checkpoints.
+This API handles one subject and the [supported expression fragment](../Cohesive/README.md#incremental-expression-evaluation).
+Joins and cross-subject aggregates require their own maintenance rules.
+
 ### Typed event relations
 
 Select an exact recorded evolution on the same runtime. The source excludes openings,
@@ -701,6 +826,125 @@ The in-memory interpretation requires a complete bounded input with unique strea
 per subject. The [PostgreSQL target](../adapters/Cohesive.Adapters.Postgres/README.md#event-totals)
 maintains that specific aggregate transactionally. This first target does not incrementally
 maintain arbitrary query plans.
+
+### Reading historical revisions through a current event contract
+
+Keep the event identity stable when the CLR record changes. Register the old producer
+with `Retain` for recovery and historical reads. Register the new writer with `Record`.
+For a rolling deployment where both writers should remain enabled, use `Record` for both.
+
+```csharp
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var current = accounts.Event<PaymentPosted>(original.Id, new("2"));
+
+var pay = accounts.Transition<OriginalPayment, bool>(new("pay"), new("1"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit)
+    .Emit(original).Return(true));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced().Retain(pay).Record(charge);
+var latest = runtime.EventsOf(current);
+var changes = latest.CompareRevision(original);
+var payments = latest.IncludeRevision(original, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record OriginalPayment(decimal Debit);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`changes.Required` contains Fee. The application knows that historical payments had no fee.
+A read of a revision 1 debit of 115 through `payments` yields `PaymentPosted(115, 0)`.
+`latest` still selects only revision 2. Neither operation rewrites the stream. Recovery
+runs each fact's original reducer, even if an application later changes a reporting default.
+Keep the original producer or its archived event definition for as long as those entries exist.
+
+Compatibility compares direct serialized field names, types, cardinality, presence,
+nullability and annotations. Added optional fields may be absent and new required
+nullable fields receive null. Supply an explicit constant for each new required non-null
+field. A default cannot replace an existing field. Removed or renamed serialized fields,
+type changes and changes inside an existing nested record require a separate projection.
+Keeping an existing serialized name via JsonPropertyName preserves its identity.
+This covers event payload evolution with the same entity state schema.
+
+Include each historical revision directly against the selected schema. The SDK checks
+the registered revision and fingerprint, rejects duplicate inclusions and keeps one
+combined row and byte budget for PostgreSQL reads. Use `ReadEventsAsync` or
+`QueryEventsAsync` with the resulting relation. Its `Revisions` list exposes the
+exact sources and portable defaults. Integer daily totals apply the same defaults in
+backfill and live maintenance. Use a new target name if the selected revisions or
+the measured field's historical values change.
+
+### Retiring the original command implementation
+
+Export the event while building the release that owns its producer. The archive contains
+the entity identity, versioned event contract and exact replay transition. It excludes
+command inputs, admission rules and the code that populates the fact.
+
+```csharp
+using System.IO;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var original = accounts.Event<OriginalPayment>(new("payment-posted"), new("1"));
+var pay = accounts.Transition<Pay, bool>(new("pay"), new("1"), t =>
+{
+    var debit = t.Let("debit", (s, c) => c.Amount * c.ExchangeRate);
+    t.Set(s => s.Balance, (s, c) => s.Balance - debit.Value)
+        .Emit(original, e => e.Map(f => f.Debit, debit))
+        .Return(true);
+});
+File.WriteAllText("payment-v1.json", pay.DerivedEvent!.ToJson());
+
+record Account(decimal Balance);
+record Pay(decimal Amount, decimal ExchangeRate);
+record OriginalPayment(decimal Debit);
+```
+
+Ship that file as a trusted release artifact. A later application can remove the old
+command, its input and the old CLR event record. It needs only the current entity shape,
+the new producer and the file.
+
+```csharp
+using System.IO;
+using Cohesive.Storage;
+using Cohesive.Transitions.Authoring;
+
+var accounts = new DomainModelBuilder().Entity<Account>("accounts");
+var archived = DerivedEntityEvent.FromJson(File.ReadAllText("payment-v1.json"));
+var current = accounts.Event<PaymentPosted>(new("payment-posted"), new("2"));
+var charge = accounts.Transition<PaymentPosted, bool>(new("pay"), new("2"), t => t
+    .Set(s => s.Balance, (s, c) => s.Balance - c.Debit - c.Fee)
+    .Emit(current).Return(true));
+
+var runtime = EntityRuntime.For(accounts).EventSourced()
+    .Retain(archived)
+    .Record(charge);
+
+var payments = runtime.EventsOf(current)
+    .IncludeRevision(archived, d => d.Default(f => f.Fee, 0m));
+
+record Account(decimal Balance);
+record PaymentPosted(decimal Debit, decimal Fee);
+```
+
+`FromJson` checks the archive format, portable documents, fingerprints, payload
+agreement and replay structure. The archive fingerprint detects accidental changes.
+It does not authenticate the publisher. Load artifacts only from a trusted release.
+`Retain` compiles the reducer against the registered entity and checks its state
+contract. It adds no command to the writer lookup. For a still-active revision use
+`Record` instead. The same revision cannot be both archived and writable.
+
+`runtime.EventsOf(current).CompareRevision(archived)` reports the fields that need
+defaults before inclusion. Each archive must match its registered reducer exactly.
+The default in this example applies only to reads. Recovery still subtracts the original
+debit from the previous balance. Keep each file while its revision appears in the stream.
+A change to the entity state schema requires a separate migration.
 
 ### Correlating an audited field with its event
 
@@ -729,6 +973,145 @@ no link and actions without that event return null. Multiple matching facts fail
 Use a fresh trusted ID for each action. An action may span subjects. Correlation
 establishes shared action identity, not field-level causality within a multi-write
 transaction. The first adapter is PostgreSQL.
+
+### Explain a field at a committed revision
+
+Declare the source order once. Use direct scalar selectors and a stable rule ID.
+The enrollment snapshot is revision zero. A source revision belongs to one
+proposal and is independent of the order of commits.
+
+```csharp
+var title = new FieldReconciliation<Listing, string>("title", "titles/v1", absent: "")
+    .PreferOverride("editor", x => x.Title, x => x.Editor)
+    .Prefer("catalog", x => x.Catalog, x => x.CatalogVersion)
+    .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
+var runtime = EntityRuntime.For(listing).Audit(title.Capture);
+var current = title.Resolve(row);
+
+// Authorize tenant and listing before looking up the enrolled audit.
+var cut = await ReconciliationSnapshot.ReadAsync(reader, tenant, id, revision);
+var then = cut is null ? null : title.Explain(cut);
+```
+
+Capture composes with an existing allowlist and honors its aliases. A blank
+override actor disables that proposal. A zero field revision means unknown.
+On assignment update the value and its contributing revision together, even
+when the value matches the old one. On omission keep both. On withdrawal
+write the absent value. Only an actual change to an audited scalar advances
+the visible history. The writer owns authentication, ordering and deduplication.
+
+A decision lists all sources in priority order, the winner and present
+alternatives in descending order. Equal values from different sources stay
+distinct. Keep the rule that was in effect at the requested revision when
+changing policy. Display labels never identify sources or fields.
+
+The reader loads one bounded timeline (1,000 snapshots by default). Reuse
+the same cut for every field in a response. A missing subject or revision
+returns null. Incomplete capture or an exceeded bound fails closed. Only
+include data the caller may see in the returned proposals. Test examples
+cover independent counters, hidden writes, rollback and storage reopen in
+[FieldReconciliationTests](../Cohesive.Tests/Storage/FieldReconciliationTests.cs).
+
+### Conditional sources and time
+
+A preferred catalog title may be usable only on a premium listing and
+for 24 hours from publication. Pass the same instant to each field.
+
+```csharp
+var titles = new FieldReconciliation<Listing, string>("title", "titles/v2", absent: "")
+    .PreferOverride("editor", x => x.Title, x => x.Editor)
+    .Prefer("catalog", x => x.Catalog, x => x.CatalogVersion)
+    .When("catalog", x => x.Tier, "premium", "tier")
+    .FreshFor("catalog", x => x.Issued, TimeSpan.FromHours(24))
+    .Prefer("vendor", x => x.Vendor, x => x.VendorVersion);
+var live = titles.Resolve(listing, asOf);
+var prior = titles.Explain(snapshot, asOf);
+```
+
+Only present proposals compete. A failed condition records its source
+and the first failure code in declaration order. Use
+`decision.Excluded.IsDefaultOrEmpty` before enumerating. Passing no clock
+to a time-dependent rule throws. Issuance uses positive Unix seconds.
+Zero means `unknown-time`. Times before issuance give `not-yet-effective`.
+At issuance plus the window a proposal becomes `expired`. Store the
+original source time alongside the value, preserving it on retries and
+unrelated edits. A decision depends on both the revision and the evaluation
+instant. A clock tick creates no history entry.
+
+For PostgreSQL, keep the old fields first when extending an existing audit.
+Apply the old capture declaration, then the new rule's capture to append
+dependencies. After preparing the new columns and before binding, call
+`await bindings.ExtendAuditAsync(db, priorAudit, defaults)` with the exact
+old convention and a dictionary of scalar legacy defaults by canonical
+field name. The upgrade checks the prior trigger, layout and live suffix
+values under a source lock, then appends the defaults to retained snapshots
+and replaces capture atomically. It skips missing installations and checks
+already upgraded ones. Allow for a full history rewrite. Use only with
+ordinary entity audit and drained older writers. Keep the old rule for
+legacy revisions. Never infer a past publication time from migration time.
+
+### Rolling out a new preference
+
+Persist the policy ID on the entity. Read it from the same revision as
+the proposals. Reordering retains source selectors, overrides, eligibility
+requirements and their reason codes.
+
+```csharp
+var vendorFirst = titles.Reprioritize("titles/v3", "editor", "vendor", "catalog");
+var versions = titles.VersionedBy(x => x.Policy, vendorFirst);
+var runtime = EntityRuntime.For(entity).Audit(versions.Capture);
+var current = versions.Resolve(listing, asOf);
+var earlier = versions.Explain(snapshot, asOf);
+```
+
+The original rule covers an empty marker. To distinguish two cohorts from
+before IDs existed, add `.LegacyWhen(x => x.Tier, "", original)` with
+another retained rule. A nonempty ID always wins. Unknown IDs fail closed.
+Each ID must retain its meaning across deployments. The application ships
+the immutable rule definitions with the reader and keeps every version
+needed by history. Capture includes the marker and the union of dependencies.
+For an existing audit, keep the old layout first and extend it explicitly.
+
+Deploy readers before changing IDs. Pin the target population and approved
+version. Commit the ID in an authorized transaction on each current entity,
+guarded by its previous version. A retry skips completed entities. A change
+of rule creates one audit revision even when the displayed winner is
+unchanged. Resolve from stored proposals on read, including amendments made
+while rollout was in progress. The policy set performs no writes, scheduling
+or external calls.
+
+### Preview a policy on a fixed population
+
+Read authorized revisions in one partition. Keep the subject IDs and
+revisions with the evaluation instant to reproduce the comparison later.
+
+```csharp
+var cuts = new List<ReconciliationSnapshot>();
+foreach (var (id, revision) in approvedOrders)
+{
+    var cut = await ReconciliationSnapshot.ReadAsync(reader, partition, id, revision,
+        cancellationToken: ct);
+    cuts.Add(cut ?? throw new InvalidOperationException("Missing approved revision."));
+}
+var impact = versions.Preview(vendorFirst.Rule, asOf, cuts);
+foreach (var row in impact.Rows.Where(x => x.ValueChanged || x.SourceChanged))
+    Console.WriteLine($"{row.Id} at {row.Revision} {row.Before.Rule} → {row.After.Rule}");
+```
+
+Both decisions use the same historical facts and instant. A missing winner
+differs from a winner with the default value. Values use the default equality
+comparer for the field type. A different source or override actor counts as
+a source change even when values agree. Affected subjects count once.
+All rows retain both decisions, including unchanged winners, exclusions and
+alternatives. The SDK rejects duplicate IDs, mixed partitions, unknown rules
+and missing required evidence.
+
+The caller authorizes and bounds the population, uses one entity reader
+and retains the rule definitions. Reading successive latest revisions
+does not guarantee a simultaneous database snapshot. Use a fixed revision
+list or obtain a consistent cut from storage when that guarantee matters.
+Preview performs no storage reads or writes. Approval and committing a
+policy remain separate application operations.
 
 ### Previewing commands at a past revision
 

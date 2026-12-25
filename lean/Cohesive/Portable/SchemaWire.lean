@@ -76,7 +76,7 @@ def nestedFields : Shape → IR.Lower Layout
 
 /-- Only the portable view erases ordering proofs. The reader checks
 the intervals again when binding them to concrete fields. -/
-private def refinementJson (r : Refinement) : Json :=
+def refinementJson (r : Refinement) : Json :=
   let bounds := match r.bounds with
     | .range lo hi _ => tag "range" (toJson (lo, hi))
     | .length lo hi _ => tag "length" (toJson (lo, hi))

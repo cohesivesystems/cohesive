@@ -31,6 +31,30 @@ fn continuation_and_index_use_the_same_terms() {
 }
 
 #[test]
+fn sum_frames_exclude_the_current_row_only_for_ordered_prefixes() {
+    let sum = |order| Expr::WindowSum(Box::new(field("qty")), vec![field("sku")], order);
+    let query = Select::from(Table::new("claims"))
+        .column(sum(vec![]))
+        .column(sum(vec![
+            Order::Desc(field("priority")),
+            Order::Asc(field("id")),
+        ]));
+    for dialect in [Postgres, Sqlite] {
+        let template = query.compile(dialect).unwrap();
+        assert!(template.text().contains(r#"OVER (PARTITION BY "sku")"#));
+        assert_eq!(
+            template
+                .text()
+                .matches("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING")
+                .count(),
+            1
+        );
+    }
+    let ordinal = Select::from(Table::new("claims")).column(Expr::Utf16(Box::new(field("id"))));
+    assert!(ordinal.compile(Sqlite).is_err());
+}
+
+#[test]
 fn malformed_continuations_and_windows_fail_closed() {
     let q = Select::from(Table::new("items"))
         .column(field("id"))
@@ -262,6 +286,7 @@ fn unsupported_features_never_disappear() {
 #[test]
 fn reject_ambiguous_or_incomplete_mutations() {
     let update = |set| Mutation::Update {
+        returning: vec![],
         table: Table::new("notes"),
         set,
         from: vec![],
@@ -335,6 +360,7 @@ mod live {
             let filter = col("t", "id").binary_text().eq(param("key"));
             let table = Table::new("notes").alias("t");
             let update = Mutation::Update {
+                returning: vec![],
                 table: table.clone(),
                 set: vec![("body".into(), param("edit"))],
                 from: vec![],
