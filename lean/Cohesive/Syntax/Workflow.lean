@@ -54,11 +54,23 @@ scoped syntax workflowGroup "else" workflowElse workflowBody : workflowBody
 /-- A typed scheduler instruction, referencing labeled continuations. -/
 scoped syntax "effect" term:max : workflowBody
 
+/-- Internal expansion of a workflow selector. Keep the full dotted name for
+diagnostics while checking the suffix with the ordinary path elaborator. -/
+scoped syntax (name := workflowPath) "workflowPath% " ident ident : term
+@[term_elab workflowPath] private def elabWorkflowPath : Elab.Term.TermElab := fun stx expected? => do
+  let `(workflowPath% $id:ident $path:ident) := stx | Elab.throwUnsupportedSyntax
+  try
+    Elab.Term.withoutErrToSorry <| Elab.Term.elabTermEnsuringType (← `(path% $path)) expected?
+  catch
+    | .error _ msg =>
+      throwErrorAt id "[workflow.field] In '{id.getId.eraseMacroScopes}', {msg}"
+    | ex => throw ex
+
 -- Lean resolves the receiver, including aliases and helper parameters.
 -- The existing path elaborator checks each field against that input shape.
 private def key (id : Ident) : MacroM Term := withRef id do
   let (receiver, p) ← ExpressionSyntax.splitField id "expected a workflow input field"
-  `(($receiver).field (path% $p))
+  `(($receiver).field (workflowPath% $id $p))
 
 private def expression (e : TSyntax `cohesiveExpr) : MacroM Term :=
   ExpressionSyntax.lowerWith (fun id => do `(Expr.left $(← key id))) e
@@ -71,7 +83,7 @@ macro_rules
   | `(inputExpr% ($e:cohesiveExpr)) => expression e
   | `(policyField% $id:ident) => do
     let (owner, path) ← ExpressionSyntax.splitField id "expected a workflow input field"
-    `(($owner).policyField (path% $path))
+    `(($owner).policyField (workflowPath% $id $path))
 
 /-- Count rows in a recorded collection. -/
 scoped syntax "rowsOf(" ident ")" : cohesiveExpr
@@ -105,7 +117,7 @@ scoped syntax:25 cohesiveExpr:25 " |> " ident
 private def collectionSource (id : Ident) : MacroM Term := do
   if id.getId.eraseMacroScopes.isAtomic then return id
   let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-  `(($ref).collection (path% $path))
+  `(($ref).collection (workflowPath% $id $path))
 
 /-- Name a symbolic collection in an ordinary Lean let binding. -/
 scoped syntax "collection% " ident : term
@@ -122,7 +134,7 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
   let go := fun expr => boundExpression expr current
   let reduce := fun (id binder : Ident) (body : TSyntax `cohesiveExpr) (op : Term) => do
     let (ref, path) ← ExpressionSyntax.splitField id "expected a recorded collection"
-    `(($ref).reduceRows (path% $path) $op (fun $binder => $(← go body)))
+    `(($ref).reduceRows (workflowPath% $id $path) $op (fun $binder => $(← go body)))
   match e with
   | `(cohesiveExpr| $lhs:cohesiveExpr |> $stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?) => do
     go (← `(cohesiveExpr| $lhs:cohesiveExpr |>.$stage:ident $[($[fun $binder:ident =>]? $body:cohesiveExpr)]?))
@@ -180,7 +192,7 @@ private partial def boundExpression (e : TSyntax `cohesiveExpr) (current : Optio
     if id.getId.eraseMacroScopes.isAtomic then
       return ← `(IR.Expression.field (F := IR.Process.BoundField) {binding := $(quote (Schema.label id))})
     let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
-    `(($ref).select (path% $path))
+    `(($ref).select (workflowPath% $id $path))
   | `(cohesiveExpr| $v:str) => `(IR.Expression.lit (k := .text) $v)
   | `(cohesiveExpr| $v:num) => `(IR.Expression.lit (k := .integer) $v)
   | `(cohesiveExpr| - $v:num) => `(IR.Expression.lit (k := .integer) (-$v))
@@ -291,6 +303,21 @@ end
 
 open Lean.Parser.Term
 
+/-- Internal expansion shared by script and graph workflows. Check the expected
+signature before issuing field or enum errors from an untyped body. -/
+scoped syntax (name := workflowSignature) "workflowSignature% " term:max : term
+@[term_elab workflowSignature] private def elabSignature : Elab.Term.TermElab := fun stx expected? => do
+  let `(workflowSignature% $body) := stx | Elab.throwUnsupportedSyntax
+  let some expected ← Elab.Term.tryPostponeIfHasMVars? expected? | do
+    -- A typed helper in the body may itself supply the missing contract.
+    -- Retain successful inference, but avoid cascading field and enum errors.
+    try
+      return ← Elab.Term.withoutErrToSorry <| Elab.Term.elabTermEnsuringType body expected?
+    catch
+      | .error .. => throwError "[workflow.signature] Declare the input and result with ': Workflow Input Outcome' or use the inline 'input ... returns ...' form."
+      | ex => throw ex
+  Elab.Term.elabTermEnsuringType body expected
+
 /-- A typed workflow with explicit control flow and optional resumption labels. -/
 scoped syntax "workflow" str num "fun" funBinder "=>" "{" workflowBody
   ("resume" ident "{" workflowBody "}")* "}" : term
@@ -300,9 +327,9 @@ macro_rules
     Schema.checkFieldNames names
     let labels := names.map fun n => quote (Schema.label n)
     let handlers ← blocks.mapM body
-    `(Workflow.bindInput fun $arg:funBinder =>
+    `(workflowSignature% (Workflow.bindInput fun $arg:funBinder =>
       { id := $id, revision := $revision, source := location%, body := $(← body entry),
-        continuations := [$[($labels, $handlers)],*] })
+        continuations := [$[($labels, $handlers)],*] }))
 
 /-- Suspend until a direct integer field in the workflow input. -/
 scoped syntax:lead "sleepUntil" ident : term
@@ -467,7 +494,7 @@ private def projectedPayload (args : TSyntax `projectionFields) (result := false
         if let `(cohesiveExpr| $id:ident) := e then
           unless id.getId.eraseMacroScopes.isAtomic do
             let (ref, path) ← ExpressionSyntax.splitField id "expected a result or input field"
-            return ← `(($ref).resultField (path% $path))
+            return ← `(($ref).resultField (workflowPath% $id $path))
         return ← `(({computed? := some (.expr $(← boundExpression e))} : IR.Process.PolicyValue))
       `(IR.Process.Computation.expr $(← boundExpression e))
     `([$[($fields, $terms)],*])
@@ -928,8 +955,8 @@ a symbolic input in an ordinary Lean script returning a declared case. -/
 scoped syntax "workflow" term:max num "fun" funBinder "=>" "do" doSeq : term
 macro_rules
   | `(workflow $id:term $revision:num fun $arg:funBinder => do $seq:doSeq) => do
-    `(Workflow.bindInput fun $arg:funBinder =>
-      Workflow.Script.workflowOf $id $revision location% $(← script seq))
+    `(workflowSignature% (Workflow.bindInput fun $arg:funBinder =>
+      Workflow.Script.workflowOf $id $revision location% $(← script seq)))
 
 /-- Inline contracts abbreviate the same typed declaration with binder `input`. -/
 scoped syntax "workflow" str num "{" hygieneInfo &"input" term:max &"returns" term:max "do" doSeq "}" : term

@@ -629,6 +629,20 @@ private def checkRecovery (blocks : List (String × IR.Process.Flow r)) :
     let some (.fail _) := blocks.lookup expired.target | throw "corrective timeout must abort"
   | _ => throw "expected a cancellation decision, correction or exit"
 
+-- Preserve the exact coverage checks, but report the difference in declaration
+-- order. Successful linking does not build a diagnostic or a second symbol table.
+private def checkCoverage (w : Workflow input result) (kind : String)
+    (declared observed : List String) : Except String Unit := do
+  let used := observed.eraseDups
+  if declared.mergeSort == used.mergeSort then return
+  let missing := declared.filter (!used.contains ·)
+  let extra := used.filter (!declared.contains ·)
+  let reason := if missing.isEmpty && extra.isEmpty then "duplicate declarations"
+    else String.intercalate ", " <|
+      (if missing.isEmpty then [] else [s!"unused {missing}"]) ++
+      (if extra.isEmpty then [] else [s!"undeclared {extra}"])
+  throw s!"{w.source} {w.id}@{w.revision} [workflow.{kind}] {kind} mismatch, {reason}"
+
 private def lowerWorkflow (symbols : Symbols) :
     Workflow.Packed → Except String (IR.Process.Document × List Symbol)
   | .pack (input := input) (result := result) w => do
@@ -672,11 +686,10 @@ private def lowerWorkflow (symbols : Symbols) :
     if let some f := w.finalizer then
       let _ ← (IR.Process.Effect.cancellationFinalizer f).edges
     let externallyUsed := if use.receives && w.durability == .required then correlationKeys input.shape else []
-    unless input.shape.names.eraseDups == input.shape.names && input.shape.names.all Get.validPartition &&
-        (input.shape.names.mergeSort == (use.keys ++ externallyUsed).eraseDups.mergeSort) do
-      throw s!"{w.id}: invalid workflow inputs"
-    unless (result.cases.map Prod.fst).mergeSort == use.outcomes.eraseDups.mergeSort do
-      throw s!"{w.id}: every workflow result case must occur in the body"
+    if let some field := input.shape.names.find? (!Get.validPartition ·) then
+      throw s!"{w.source} {w.id}@{w.revision} [workflow.inputs] Invalid input name '{field}'"
+    checkCoverage w "inputs" input.shape.names (use.keys ++ externallyUsed)
+    checkCoverage w "outcomes" (result.cases.map Prod.fst) use.outcomes
     for target in use.sends do
       unless blocks.any (fun (label, block) => label == target && (block matches .done _)) do
         throw "participant.expectedReturn"

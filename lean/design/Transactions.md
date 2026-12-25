@@ -374,3 +374,53 @@ Run [the live suite](../../rust/examples/fulfillment/scopes.py) against disposab
 PostgreSQL 17 after building the Lean examples and Rust database binaries.
 It exercises typed abort, cancellation while blocked, late storage failure,
 replay, actual isolation, grouped imports and read-your-writes.
+
+## Diagnosing a workflow
+
+Check the [workflow declaration](../Examples/Proofs/WorkflowDiagnostics.lean)
+before checking infrastructure. For example, a checkpoint on the refusal
+branch of a whole-attempt transaction would suspend while that transaction
+is still open.
+
+```lean
+import Examples.Remainder
+open Cohesive Cohesive.Portable
+open scoped Cohesive.WorkflowSyntax
+
+def refused : Workflow Benchmark.Key Remainder.Lookup :=
+  Workflow.atomic .readCommitted <|
+    workflow "test/refusal" 1 fun order => do
+      require exists Remainder.summary(order.orderId) else do
+        checkpoint
+        return .missing
+      return .found
+
+#eval refused.checkScopes
+```
+
+The diagnostic contains the workflow declaration site, `test/refusal@1`,
+the path `/body/declined/checkpoint`, and
+`processes.compilation.atomicScope.crossesDurableBoundary`. The source is
+the workflow's start position. The path follows the typed body to the
+failing step. It is not a source range or a persisted continuation ID.
+Use a separate workflow for the wait. Returning normally commits a
+successful attempt, so keep an explicit abort wherever rollback is required.
+
+`validateScopes` returns the first failure in authored branch order.
+It checks the body before generated continuations, visits the forward
+participant before compensation, and checks both cardinality failures
+before the singleton continuation. `checkScopes` renders that same result
+for preflight, linking and transaction endpoints. This check only covers
+transaction structure. The linker also checks declared inputs, result cases
+and operation references. Deployment checks may report a storage mismatch
+first. For example, a fixed snapshot taken before waiting for an advisory
+lock cannot guarantee a fresh read of a serialized entity. The compiler
+preserves the requested isolation level and identifies the first workflow
+or import with that demand.
+
+The C# [Process effect analysis](../../src/Cohesive.Processes/Compilation/ProcessEffectAnalysis.cs)
+collects diagnostics by execution node. Lean reuses the durable-boundary and
+external-interaction codes where the rules coincide. Its serial profile
+also restricts row capture, saga registration and lexical rollback. The
+[Rust planner](../../rust/src/plan/application/process.rs) independently
+checks the lowered artifact. Compiler diagnostics do not enter that artifact.
