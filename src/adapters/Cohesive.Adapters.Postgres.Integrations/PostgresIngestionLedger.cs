@@ -14,7 +14,7 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 /// replay. Retain the log for the whole recovery horizon. Do not run multiple source owners.</remarks>
 public sealed class PostgresIngestionLedger(NpgsqlDataSource database) : IIngestionLedger
 {
-    readonly NpgsqlDataSource database = database ?? throw new ArgumentNullException(nameof(database));
+    internal NpgsqlDataSource Database { get; } = database ?? throw new ArgumentNullException(nameof(database));
 
     /// <summary>Create the log before starting consumers. The runtime requires SELECT and INSERT.</summary>
     public static async Task MigrateAsync(NpgsqlDataSource database, CancellationToken ct = default)
@@ -49,7 +49,14 @@ public sealed class PostgresIngestionLedger(NpgsqlDataSource database) : IIngest
     /// <inheritdoc />
     public async ValueTask<IngestionLedgerEntry?> ReadAsync(IngestionLedgerAddress address, CancellationToken cancellationToken)
     {
-        await using var command = database.CreateCommand(Latest);
+        await using var command = Database.CreateCommand();
+        return await ReadLatestAsync(command, address, cancellationToken);
+    }
+
+    internal static async ValueTask<IngestionLedgerEntry?> ReadLatestAsync(NpgsqlCommand command,
+        IngestionLedgerAddress address, CancellationToken cancellationToken)
+    {
+        command.CommandText = Latest;
         command.Parameters.AddWithValue(Scope(address));
         return (await ReadReceipt(command, address, cancellationToken))?.Entry;
     }
@@ -73,7 +80,7 @@ public sealed class PostgresIngestionLedger(NpgsqlDataSource database) : IIngest
         var address = proposal!.Address;
         var scope = Scope(address);
         var id = Encoding.UTF8.GetBytes(proposal.Publication.PublicationId);
-        await using var db = await database.OpenConnectionAsync(cancellationToken);
+        await using var db = await Database.OpenConnectionAsync(cancellationToken);
         await using var tx = await db.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         // Serialize even the first insert. Subsequent statements take a fresh snapshot after the lock.
         await using var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock($1)", db, tx);

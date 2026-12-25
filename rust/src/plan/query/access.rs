@@ -146,6 +146,28 @@ impl<'a> Input<'a> {
     }
 }
 
+// For either (a && b) && c or a && (b && c), the innermost right
+// sibling on the left spine starts the second conjunct.
+fn first_conjunct(mut p: &Expr<Path>) -> (&Expr<Path>, Option<&Expr<Path>>) {
+    let mut next = None;
+    while let Expr::Both(left, right) = p {
+        next = Some(right.as_ref());
+        p = left;
+    }
+    (p, next)
+}
+
+/// At most two consecutive, direct (row slot, argument slot) equalities.
+/// Consumers that can use only one key take just the first. Stop at any
+/// other expression because skipping its evaluation could mask a failure.
+pub(super) fn leading_equalities(p: &Expr<Path>) -> impl Iterator<Item = (usize, usize)> {
+    let (first, next) = first_conjunct(p);
+    std::iter::once(first)
+        .chain(next.into_iter().map(|rest| first_conjunct(rest).0))
+        .map_while(direct_equality)
+        .fuse()
+}
+
 pub(super) fn direct_equality(p: &Expr<Path>) -> Option<(usize, usize)> {
     if let Expr::Eq(a, b) = p
         && let (Expr::Entity(a), Expr::Command(b)) | (Expr::Command(b), Expr::Entity(a)) =
@@ -228,7 +250,7 @@ impl<'a> Lookup<'a> {
                 (
                     driver,
                     cols,
-                    Some(Join {
+                    Some(self::Join {
                         right,
                         left_key,
                         label,

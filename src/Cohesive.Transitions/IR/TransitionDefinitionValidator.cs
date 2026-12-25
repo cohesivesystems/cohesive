@@ -126,6 +126,22 @@ public static class TransitionDefinitionValidator
             }
 
             ValidateNode(definition.Body, "/body");
+            if (!definition.Changes.IsDefault)
+            {
+                var events = new HashSet<ExecutionDefinitionId>();
+                for (var i = 0; i < definition.Changes.Length; i++)
+                {
+                    var change = definition.Changes[i];
+                    var path = $"/changes/{i}";
+                    if (change is null) { Missing(path, "Missing event projection."); continue; }
+                    var contract = change.Contract?.Definition;
+                    ValidateEmissionContract(contract, path + "/contract");
+                    if (contract is not null && !events.Add(contract.DefinitionId))
+                        Error(TransitionDefinitionDiagnosticCodes.EmissionContractInvalid, "Duplicate change event.", path);
+                    ValidatePath(change.Field, path + "/field");
+                    ValidateExpression(change.Payload, path + "/payload");
+                }
+            }
 
             for (var index = 0; index < definition.Invariants.Length; index++)
             {
@@ -416,8 +432,12 @@ public static class TransitionDefinitionValidator
 
         void ValidateEmit(EmitTransitionNode emit, string location)
         {
-            var contractLocation = Child(location, "contract");
-            var contract = emit.Contract;
+            ValidateEmissionContract(emit.Contract, Child(location, "contract"));
+            ValidateExpression(emit.Payload, Child(location, "payload"));
+        }
+
+        void ValidateEmissionContract(ExecutionDefinitionReference? contract, string contractLocation)
+        {
             if (contract is null
                 || string.IsNullOrWhiteSpace(contract.DefinitionId.Value)
                 || string.IsNullOrWhiteSpace(contract.RevisionId.Value)
@@ -428,11 +448,9 @@ public static class TransitionDefinitionValidator
             {
                 Error(
                     TransitionDefinitionDiagnosticCodes.EmissionContractInvalid,
-                    "An Emit node requires a complete exact definition, revision, and fingerprint reference.",
+                    "An event requires a complete exact definition, revision, and fingerprint reference.",
                     contractLocation);
             }
-
-            ValidateExpression(emit.Payload, Child(location, "payload"));
         }
 
         void ValidateMachineMovement(MoveMachineTransitionNode movement, string location)

@@ -1,0 +1,13 @@
+stops_per_load,phase,mean_us,allocated_bytes
+1,projection_validation,79.36,126976
+1,to_dto,4.86,4864
+1,to_observation,28.93,23552
+1,diff_apply,32.59,50944
+32,projection_validation,495.04,815616
+32,to_dto,38.61,44544
+32,to_observation,269.32,214016
+32,diff_apply,186.80,218112
+256,projection_validation,3835.78,7062018
+256,to_dto,274.59,331264
+256,to_observation,2084.20,1590286
+256,diff_apply,1360.21,1788160

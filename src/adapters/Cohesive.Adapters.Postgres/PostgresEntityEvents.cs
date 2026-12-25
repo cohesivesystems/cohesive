@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Serialization;
 using Cohesive.Model;
+using Cohesive.Model.Expressions;
 using System.Text.Json;
 using Cohesive.Adapters.Sql;
 using Cohesive.Storage;
@@ -170,23 +171,65 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
     public override async Task<EntityStateAction?> ReadAsync(EntityDefinition definition, NpgsqlTransaction transaction,
         string entityType, string partition, string id, string partitionField, bool latestOnly, CancellationToken cancellationToken)
     {
-        await using var read = new NpgsqlCommand($"""
-            SELECT position,body,digest FROM {stream} WHERE scope=$1 AND subject=$2 ORDER BY position
-            """, transaction.Connection, transaction);
+        await using var read = new NpgsqlCommand(ReplaySql, transaction.Connection, transaction);
+        return await ReplayAsync(read, entityType, partition, id, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    string ReplaySql => $"SELECT position,body,digest FROM {stream} WHERE scope=$1 AND subject=$2 ORDER BY position";
+
+    internal async Task<IReadOnlyList<EventProjectionPoint>> ProjectAsync(NpgsqlDataSource db, string partition,
+        string id, ExprDifferential plan, int maximumRows, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(partition);
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentNullException.ThrowIfNull(plan);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRows);
+        await using var read = db.CreateCommand(ReplaySql + " LIMIT $3");
+        List<EventProjectionPoint> points = [];
+        DifferentialState? expression = null;
+        await ReplayAsync(read, EntityType, partition, id, Observe, cancellationToken, maximumRows).ConfigureAwait(false);
+        return points;
+
+        void Observe(EntityStateAction action, ObservationChange? change)
+        {
+            var snapshot = action.State.Observation.Value;
+            if (expression is null)
+            {
+                expression = plan.Initialize(snapshot);
+                points.Add(new(action.Position, action.State.Version, expression.Value, new ObservationChange.Replace(expression.Value)));
+                return;
+            }
+            var update = expression.ApplyValidated(change!, snapshot);
+            expression = update.State;
+            points.Add(new(action.Position, action.State.Version, expression.Value, update.Change));
+        }
+    }
+
+    async Task<EntityStateAction?> ReplayAsync(NpgsqlCommand read, string entityType, string partition, string id,
+        Action<EntityStateAction, ObservationChange?>? observe, CancellationToken cancellationToken, int? maximumRows = null)
+    {
         read.Parameters.AddWithValue(partition);
         read.Parameters.AddWithValue(id);
+        if (maximumRows.HasValue)
+            read.Parameters.AddWithValue(1L + maximumRows.Value);
         EntityStateAction? current = null;
         var budget = MaxBytes;
         await using var rows = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await rows.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            if (maximumRows.HasValue && current?.Position >= maximumRows.Value)
+                throw new InvalidOperationException("Event projection row budget exceeded.");
             var bytes = rows.GetFieldValue<byte[]>(1);
             if ((budget -= bytes.Length) < 0)
                 throw new EntityStreamIntegrityException("Exceeded entity event replay bound.");
             var entry = Decode(bytes, rows.GetString(2), entityType, partition, id, rows.GetInt64(0));
+            ObservationChange? change = null;
             try
             {
-                current = policy.Apply(current, entry);
+                if (observe is not null && current is not null)
+                    (current, change) = policy.ApplyWithChange(current, entry);
+                else
+                    current = policy.Apply(current, entry);
                 if (current.State.EntityId.Value != id || projection.GetPartitionKey(current.State) != partition
                     || current.State.Observation.GetField(mapping.IdentityField).GetRequiredString() != id)
                     throw new InvalidOperationException("Reconstituted state changed identity.");
@@ -195,6 +238,8 @@ internal sealed partial class PostgresEntityEvents : PostgresEntityHistoryStorag
             {
                 throw new EntityStreamIntegrityException("Cannot reconstitute entity event stream.", error);
             }
+            // Projection errors belong to the selected expression, not stream integrity.
+            observe?.Invoke(current, change);
         }
         return current;
     }

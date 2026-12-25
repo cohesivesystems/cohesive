@@ -1,9 +1,8 @@
 //! Stateless authenticated positions. The fixed-length payload exposes its
 //! ordinal. No secret, query text or argument value travels in the cursor.
 use crate::plan::Object;
-use cursor_sha2::Sha256;
 use hmac::{Hmac, KeyInit, Mac};
-use std::fmt::Write;
+use sha2::Sha256;
 
 type Signer = Hmac<Sha256>;
 
@@ -47,9 +46,7 @@ impl Cursors {
     pub(super) fn encode(&self, args: &Object, position: i64) -> String {
         let tag = self.sign(args, position).finalize().into_bytes();
         let mut token = format!("1.{position:016x}.");
-        for byte in tag {
-            write!(&mut token, "{byte:02x}").expect("write to string");
-        }
+        crate::plan::append_hex(&mut token, &tag);
         token
     }
 

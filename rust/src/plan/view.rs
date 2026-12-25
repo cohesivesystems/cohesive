@@ -1,5 +1,6 @@
 //! Bind public labels to slots once. A sorted display and any independent
 //! collection maps observe the same unmodified query result.
+pub(crate) mod grouped;
 use super::{
     Check, Kind, Row, Shape, Value,
     codec::{Selector, ViewPolicy},
@@ -9,6 +10,7 @@ use super::{
 use serde_json::{Map, Value as Json};
 use std::collections::BTreeSet;
 
+#[derive(PartialEq)]
 pub(crate) struct View {
     collection: Path,
     order: Path,
@@ -79,6 +81,10 @@ impl View {
         if !matches!(params.0.as_slice(), [(_, Kind::Text)]) {
             return Err("view requires exactly one text parameter".into());
         }
+        Self::projector(root, policy)
+    }
+
+    pub(super) fn projector(root: &Shape, policy: ViewPolicy) -> Check<Self> {
         if policy.max_rows == 0 || policy.max_bytes == 0 || policy.columns.is_empty() {
             return Err("view requires columns and positive limits".into());
         }
@@ -122,8 +128,39 @@ impl View {
         })
     }
 
-    pub(crate) fn arguments(&self, key: String) -> Row {
-        vec![Value::Text(key)]
+    /// External documents must obey the same flat scalar layout and page bound.
+    pub(crate) fn publishable(&self) -> bool {
+        self.parent.is_none()
+            && self.take.is_some()
+            && self.items.iter().all(|(_, item)| {
+                item.steps.is_empty()
+                    && matches!(item.kind, Kind::Text | Kind::Flag | Kind::Integer)
+            })
+    }
+
+    pub(crate) fn validate_page(&self, page: &Json) -> Check<()> {
+        let rows = page.as_array().ok_or("expected published collection")?;
+        if rows.len() as u64 > self.take.unwrap_or(self.max_rows)
+            || !rows.iter().all(|row| {
+                row.as_object().is_some_and(|obj| {
+                    obj.len() == self.items.len()
+                        && self.items.iter().all(|(name, item)| {
+                            let v = &row[name];
+                            match item.kind {
+                                Kind::Text => v.is_string(),
+                                Kind::Flag => v.is_boolean(),
+                                Kind::Integer => {
+                                    v.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+                                }
+                                _ => false,
+                            }
+                        })
+                })
+            })
+        {
+            return Err("published document does not match ordered view".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn project(&self, rows: Vec<Row>) -> Check<Projected> {
@@ -139,17 +176,10 @@ impl View {
         }
     }
 
-    fn body(&self, root: &Row) -> Result<Json, ReadError> {
-        let Value::Records(items) = self.collection.read(root) else {
-            return Err(ReadError::Invalid("missing view collection".into()));
-        };
-        let mut remaining = self
-            .max_rows
-            .checked_sub(self.take.unwrap_or(u64::MAX).min(items.len() as u64))
-            .ok_or(ReadError::TooLarge)?;
-        // Sort references only. A second path such as rows[*].id retains bag order.
-        let mut ordered: Vec<_> = items.iter().collect();
-        ordered.sort_by(|a, b| {
+    // Keep the source bag intact for other projections. Original positions
+    // preserve stable ties even when selection splits a group at the limit.
+    fn ordered_indices(&self, items: &[Row], count: usize) -> Vec<usize> {
+        let compare = |a: &Row, b: &Row| {
             if let Some(key) = &self.descending {
                 let (Value::Integer(x), Value::Integer(y)) = (key.read(a), key.read(b)) else {
                     unreachable!("checked numeric priority")
@@ -162,14 +192,37 @@ impl View {
                 unreachable!("checked text order key")
             };
             super::ordinal(a, b)
-        });
-        if let Some(take) = self.take {
-            ordered.truncate(usize::try_from(take).unwrap_or(usize::MAX));
+        };
+        if count == items.len() {
+            let mut indices: Vec<_> = (0..count).collect();
+            indices.sort_by(|&a, &b| compare(&items[a], &items[b]));
+            return indices;
         }
+        if items.is_sorted_by(|a, b| compare(a, b).is_le()) {
+            return (0..count).collect();
+        }
+        let mut indices: Vec<_> = (0..items.len()).collect();
+        let rank = |&a: &usize, &b: &usize| compare(&items[a], &items[b]).then_with(|| a.cmp(&b));
+        indices.select_nth_unstable_by(count, rank);
+        indices.truncate(count);
+        indices.sort_unstable_by(rank);
+        indices
+    }
+
+    fn body(&self, root: &Row) -> Result<Json, ReadError> {
+        let Value::Records(items) = self.collection.read(root) else {
+            return Err(ReadError::Invalid("missing view collection".into()));
+        };
+        let count = self.take.unwrap_or(u64::MAX).min(items.len() as u64);
+        let mut remaining = self
+            .max_rows
+            .checked_sub(count)
+            .ok_or(ReadError::TooLarge)?;
+        let ordered = self.ordered_indices(items, count as usize);
         let list = Json::Array(
             ordered
                 .into_iter()
-                .map(|row| object(&self.items, row, &mut remaining).map(Json::Object))
+                .map(|i| object(&self.items, &items[i], &mut remaining).map(Json::Object))
                 .collect::<Result<_, _>>()?,
         );
         Ok(match &self.parent {
@@ -304,6 +357,29 @@ mod tests {
     }
 
     #[test]
+    fn published_pages_validate_external_rows_without_resorting_them() {
+        let mut spec = policy();
+        spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}],["priority",{"steps":[],"leaf":["score"]}]]);
+        assert!(!bind_item(spec.clone(), true).unwrap().publishable());
+        spec["take"] = json!(1);
+        let view = bind_item(spec, true).unwrap();
+        assert!(view.publishable());
+        let row = json!({"name":"x","priority":73});
+        for ok in [json!([]), json!([row])] {
+            view.validate_page(&ok).unwrap();
+        }
+        for bad in [
+            json!(null),
+            json!([row, row]),
+            json!([{"name":"x","priority":2147483648_i64}]),
+            json!([{"name":"x","priority":false}]),
+            json!([{"extra":"x","priority":1}]),
+        ] {
+            assert!(view.validate_page(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn numeric_rank_then_ordinal_tie_before_page_limit() {
         let mut spec = policy();
         spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}]]);
@@ -350,6 +426,83 @@ mod tests {
             line("b", 1 << 32),
         ] {
             assert!(view.project(vec![root(vec![line("a", 1), bad])]).is_err());
+        }
+    }
+
+    #[test]
+    fn bounded_order_matches_stable_sort_for_every_prefix() {
+        let labels = ["x", "𐀀", "\u{e000}", "x", "a"];
+        let mut spec = policy();
+        spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}]]);
+        for scored in [false, true] {
+            if scored {
+                spec["descending"] = json!(["score"]);
+            }
+            let view = bind_item(spec.clone(), scored).unwrap();
+            let labels_at = |i: usize| labels[(i * 17) % labels.len()];
+            let score = |i: usize| {
+                if scored {
+                    [i64::MAX, 0, i64::MIN][i % 3]
+                } else {
+                    0
+                }
+            };
+            let mut rows = Vec::new();
+            for n in 0..=96 {
+                let mut expected: Vec<usize> = (0..n).collect();
+                expected.sort_by_key(|&i| {
+                    (
+                        std::cmp::Reverse(score(i)),
+                        labels_at(i).encode_utf16().collect::<Vec<_>>(),
+                    )
+                });
+                for take in 0..=n {
+                    assert_eq!(view.ordered_indices(&rows, take), expected[..take]);
+                }
+                rows.push(vec![
+                    Value::Text(labels_at(n).into()),
+                    Value::Absent,
+                    Value::Integer(score(n)),
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "local release benchmark for ordered view projection"]
+    fn measure_ordered_projection() {
+        use std::{hint::black_box, time::Instant};
+        for count in [50, 500, 10_000] {
+            let mut spec = policy();
+            spec["columns"] = json!([["name",{"steps":[],"leaf":["label"]}]]);
+            spec["descending"] = json!(["score"]);
+            spec["take"] = json!(50);
+            spec["maxRows"] = json!(50);
+            let view = bind_item(spec, true).unwrap();
+            for sorted in [false, true] {
+                let rows = (0..count)
+                    .map(|i| {
+                        let rank = if sorted { i } else { i * 7919 % count };
+                        vec![
+                            Value::Text(format!("order-{rank:05}")),
+                            Value::Absent,
+                            Value::Integer(10000 - rank / 20),
+                        ]
+                    })
+                    .collect();
+                let root = vec![Value::Records(rows)];
+                let mut samples = [0.; 7];
+                let iterations = 100_000 / count;
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        black_box(view.body(black_box(&root)).ok().unwrap());
+                    }
+                    *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+                }
+                samples.sort_by(f64::total_cmp);
+                println!("{count} rows, sorted={sorted}: {:.2} us", samples[3]);
+            }
         }
     }
 }

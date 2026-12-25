@@ -198,8 +198,10 @@ private def changed : Transition Order Shape.nil SubmissionResult :=
 #guard diagnostic { store with apis := [{ endpoints := [
     .post "submit" "/submit/{id}" changed (respond { submitted => 200, notDraft => 409 })] }] } ==
   "conflicting definition for 'orders/submit@1'"
-#guard diagnostic { store with entities := [{ orders with transitions := [.pack changed] }, stock] } ==
-  "conflicting definition for 'orders/submit@1'"
+-- The workflow conflict belongs to the third step, after both guards succeed.
+#guard ((fulfill.sites.child 0).child 0).span?.any fun site =>
+  diagnostic { store with entities := [{ orders with transitions := [.pack changed] }, stock] } ==
+    s!"{site} (store/fulfill@2): conflicting definition for 'orders/submit@1'"
 
 -- Different projections, initializers and even kinds can reuse a name in
 -- independent Lean declarations. Linking must reject all three aliases.
@@ -240,8 +242,8 @@ private def incomplete : Workflow CheckRequest CheckResult :=
     body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "present")) (.done (CheckResult.member "present")) }
 
-#guard (diagnostic { store with workflows := [unused] }).contains "workflow inputs"
-#guard (diagnostic { store with workflows := [incomplete] }).contains "workflow result"
+#guard (diagnostic { store with workflows := [unused] }).contains "[workflow.inputs]"
+#guard (diagnostic { store with workflows := [incomplete] }).contains "[workflow.outcomes]"
 
 open scoped Cohesive.WorkflowSyntax
 

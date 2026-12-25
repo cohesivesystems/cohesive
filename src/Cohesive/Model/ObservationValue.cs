@@ -27,6 +27,11 @@ namespace Cohesive.Model;
 [JsonConverter(typeof(ObservationValueJsonConverter))]
 public readonly struct ObservationValue : IEquatable<ObservationValue>
 {
+    /// <summary>Structural changes to observations. Arrays use replacement unless supplied a keyed collection edit.</summary>
+    public static IChangeStructure<ObservationValue, ObservationChange> Changes => StructuralChanges;
+
+    internal static ObservationChangeStructure StructuralChanges { get; } = new();
+
     static readonly Lazy<JsonSerializerOptions> DeclaredJsonOptions = new(() =>
     {
         var options = new JsonSerializerOptions { AllowDuplicateProperties = false };
@@ -162,6 +167,16 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         reference = ImmutableCollectionsMarshal.AsArray(array) ?? EmptyArrayValues;
     }
 
+    internal ObservationValue(ChildSequence<ObservationValue> items)
+    {
+        Kind = ObservationValueKind.Array;
+        scalar = default;
+        reference = items;
+    }
+
+    internal ChildSequence<ObservationValue> ChildItems =>
+        reference as ChildSequence<ObservationValue> ?? new(Array);
+
     ObservationValue(byte[] ownedBytes)
     {
         Kind = ObservationValueKind.Bytes;
@@ -222,7 +237,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     public ImmutableArray<ObservationValue> Array =>
         reference is ObservationValue[] values
             ? ImmutableCollectionsMarshal.AsImmutableArray(values)
-            : [];
+            : reference is ChildSequence<ObservationValue> items ? items.Array : [];
 
     /// <summary>
     /// Binary payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Bytes"/>.
@@ -1822,10 +1837,10 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// </exception>
     public int GetArrayLength()
     {
-        if (Kind != ObservationValueKind.Array || Array.IsDefault)
+        if (Kind != ObservationValueKind.Array)
             throw new InvalidOperationException($"Value kind '{Kind}' cannot be read as Array.");
 
-        return Array.Length;
+        return reference is ChildSequence<ObservationValue> items ? items.Length : Array.Length;
     }
 
     /// <summary>

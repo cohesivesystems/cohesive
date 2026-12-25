@@ -68,6 +68,71 @@ fn same_command_has_independent_protocol_bindings() {
 }
 
 #[test]
+fn service_membership_includes_result_authority_and_unbound_members() {
+    let original = model("protocols");
+    let load = |m: &Value| Application::load(package(&m.to_string()).unwrap().as_bytes());
+    let mut unbound = original.clone();
+    unbound["endpoints"] = json!([]);
+    let interface = load(&unbound).unwrap();
+    assert!(interface.routes.is_empty() && interface.lines.is_empty());
+    let reject = |m: &Value, reason: &str| {
+        let error = load(m).err().expect("invalid service accepted");
+        assert!(error.contains(reason), "{error}");
+    };
+
+    let mut changed = unbound.clone();
+    changed["service"]["operations"][0][1]["decision"]["revision"] = json!(99);
+    reject(&changed, "unresolved target");
+    let mut changed = unbound.clone();
+    changed["service"]["operations"][1][1]["action"][1] =
+        json!({"id": "inventory/summary", "revision": 1});
+    reject(&changed, "incompatible service operation");
+    let mut changed = original.clone();
+    changed["service"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    reject(&changed, "noncanonical");
+    changed["service"]["operations"] = json!([]);
+    reject(&changed, "expected a named service");
+    let mut changed = original.clone();
+    changed["service"]["operations"][1][0] = json!("inspect");
+    reject(&changed, "noncanonical");
+    let mut changed = original.clone();
+    changed["service"]["operations"][1][1] = changed["service"]["operations"][0][1].clone();
+    reject(&changed, "ambiguous");
+    for i in 0..4 {
+        let mut missing = original.clone();
+        missing["service"]["operations"]
+            .as_array_mut()
+            .unwrap()
+            .remove(i);
+        reject(&missing, "undeclared service operation");
+    }
+    // A perfectly valid direct read still needs its own public declaration.
+    let mut leaked = original.clone();
+    leaked["endpoints"].as_array_mut().unwrap().push(json!({
+        "jsonLines": ["stock", {"id": "inventory/summary", "revision": 1}]
+    }));
+    reject(&leaked, "undeclared service operation");
+    leaked["service"] = Value::Null;
+    assert!(load(&leaked).is_err());
+}
+
+#[test]
+fn service_membership_is_manifested_and_inspectable() {
+    let mut raw: Value = serde_json::from_str(&payload("protocols")).unwrap();
+    let frame = frame::package_application(&raw.to_string()).unwrap();
+    let report = Application::inspect(frame.as_bytes()).unwrap();
+    assert_eq!(report["service"], raw["model"]["service"]);
+    raw["requires"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c != "service-operations");
+    assert!(frame::package_application(&raw.to_string()).is_err());
+}
+
+#[test]
 fn embedded_query_retains_original_bytes() {
     let mut raw = model("queryOnly");
     let query = raw["queries"][0].take();

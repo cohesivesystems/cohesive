@@ -136,7 +136,7 @@ public sealed class EntityRequestEffect<TEntity,TInput,TReceipt,TOutcome> where 
         if (Definition.Inspect(row) != EntityRequestStatus.Ready) throw new InvalidOperationException("The request is not eligible.");
         var key = EntityRequestDefinition.Text(row, Definition.Key);
         if (string.IsNullOrWhiteSpace(key)) throw new InvalidOperationException("Missing durable request key.");
-        return (key, Definition.Project(row).Deserialize<TInput>()!);
+        return (key, Definition.Project(row).Deserialize<TInput>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!);
     }
 
     /// <summary>Extract the reference before recording a provider response.</summary>

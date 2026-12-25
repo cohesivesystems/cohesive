@@ -11,13 +11,13 @@ use super::strict;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
+use super::Fingerprint;
 use super::{
     Artifact, Catalog, Check, fingerprint,
     model::{EnumSchema, Target, enum_catalog},
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Deployment identity covers the complete frame or the legacy model.
@@ -166,7 +166,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
     for query in array(model, "queries")? {
         let profile = Vec::<Capability>::deserialize(&query["requires"])
             .map_err(|e| format!("query capability profile: {e}"))?;
-        if profile != super::query::REQUIREMENTS && profile != super::query::profile(true) {
+        let plan = super::codec::Node::<Vec<String>, Target>::deserialize(&query["plan"])
+            .map_err(|e| format!("query plan: {e}"))?;
+        if profile != super::query::profile(&plan) {
             return Err("unsupported query capability profile".into());
         }
         tags.extend(profile);
@@ -205,6 +207,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         definition(body)?;
         dependencies(body, &mut tags)?;
     }
+    if model.get("service").is_some() {
+        tags.insert(Capability::ServiceOperations);
+    }
     for endpoint in array(model, "endpoints")? {
         // Match the same variants as the linker. A future transport must
         // declare its requirements before it can participate in a frame.
@@ -239,10 +244,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
 pub(super) fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
     value.sort_all_objects();
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(serde_json::to_vec(&value).map_err(|e| e.to_string())?);
-    Ok(format!("{:x}", hash.finalize()))
+    let mut hash = Fingerprint::new(domain);
+    hash.json(&value)?;
+    Ok(hash.finish())
 }
 
 #[derive(Clone, Copy)]

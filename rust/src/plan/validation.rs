@@ -234,6 +234,15 @@ impl Shape {
     ) -> Result<Row, Issues> {
         let mut issues = Issues::default();
         let row = self.fields(obj, enums, input, &mut issues, None);
+        self.validate_row(row, input, issues)
+    }
+
+    pub(super) fn validate_row(
+        &self,
+        row: Row,
+        input: Option<&Prepared>,
+        mut issues: Issues,
+    ) -> Result<Row, Issues> {
         let partial = !issues.errors.is_empty();
         if let Some(input) = input {
             for rule in &input.rules {
@@ -333,6 +342,7 @@ impl Expr<usize> {
             Lit(_) | Case(..) => true,
             Entity(_) => unreachable!("input predicates bind against empty state"),
             Command(i) => !matches!(y[*i], Value::Invalid),
+            ScaleBy(a, _) => a.ready(y),
             Eq(a, b) | Le(a, b) | Add(a, b) | Sub(a, b) | Both(a, b) => a.ready(y) && b.ready(y),
             Choose(p, a, b) => p.ready(y) && a.ready(y) && b.ready(y),
         }

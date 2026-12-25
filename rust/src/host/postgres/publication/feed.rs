@@ -6,6 +6,7 @@ use super::{
     Freshness, Maintenance, Policy, PostgresApplication, Published, PublishedRead, Result,
     database, literal,
 };
+use crate::host::execution::{self, Computation};
 use crate::host::postgres::{Settings, infra, qualification::verify_table};
 use serde_json::{Value as Json, json};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, Transaction};
@@ -68,6 +69,31 @@ pub(super) struct Feed {
     pub baseline: String,
 }
 
+struct Replacement<'a, S> {
+    feed: &'a Feed,
+    source: &'a S,
+}
+
+impl<S: source::ChangeFeed> Computation<PgPool> for Replacement<'_, S> {
+    type Output = S::Receipt;
+
+    async fn compute(&self, _: &mut (), dest: &mut Tx<'static>) -> Result<Option<Self::Output>> {
+        let binding = lock_binding(dest, &self.feed.target).await?;
+        let Some(page) = self.source.pull(&binding).await? else {
+            return Ok(None);
+        };
+        self.feed.apply(dest, page.upserts).await?;
+        if !page.deletes.is_empty() {
+            sqlx::query(AssertSqlSafe(self.feed.remove.as_str()))
+                .bind(page.deletes)
+                .execute(&mut **dest)
+                .await
+                .map_err(database)?;
+        }
+        Ok(Some(page.receipt))
+    }
+}
+
 impl Feed {
     async fn apply(&self, tx: &mut Tx<'_>, rows: Vec<Json>) -> Result<()> {
         if !rows.is_empty() {
@@ -95,23 +121,12 @@ impl Feed {
         if !source.has_work().await? {
             return Ok(false);
         }
-        let mut dest = target.begin().await.map_err(database)?;
-        let binding = lock_binding(&mut dest, &self.target).await?;
-        let Some(page) = source.pull(&binding).await? else {
-            dest.commit().await.map_err(database)?;
-            return Ok(false);
-        };
-        self.apply(&mut dest, page.upserts).await?;
-        if !page.deletes.is_empty() {
-            sqlx::query(AssertSqlSafe(self.remove.as_str()))
-                .bind(page.deletes)
-                .execute(&mut *dest)
-                .await
-                .map_err(database)?;
-        }
-        dest.commit().await.map_err(database)?;
-        source.settle(page.receipt).await?;
-        Ok(true)
+        execution::replace(
+            target,
+            &Replacement { feed: self, source },
+            async |ticket| source.settle(ticket).await,
+        )
+        .await
     }
 
     /// Reconcile a complete writer-fenced baseline in bounded transfer pages.

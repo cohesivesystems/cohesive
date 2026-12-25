@@ -52,14 +52,33 @@ public sealed class DomainEntity<T> where T : notnull
         ArgumentNullException.ThrowIfNull(configure);
         var events = new Dictionary<ExecutionDefinitionReference, ExecutionDefinitionDocument>();
         var prefix = Definition.Shape.Id.Value;
-        var transition = Transition<TInput, TOutcome>(new(id ?? $"{prefix}/{EntityCommandAuthoring.Name(typeof(TInput))}"),
+        if (typeof(TInput) == typeof(Unit)) ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var transition = TransitionAuthoring.CreateCommand<T, TInput, TOutcome>(
+            Definition.Shape, new(id ?? $"{prefix}/{EntityCommandAuthoring.Name(typeof(TInput))}"),
             new(revision), steps =>
             {
                 steps.Context.EventCatalog = events;
                 configure(steps);
             }, sourceFile, sourceLine, sourceMember);
-        return new(transition, events.Values);
+        return new(Definition, transition, events.Values);
     }
+
+    /// <summary>Declare a direct command with the portable singleton input of a parameterless transition.</summary>
+    /// <typeparam name="TOutcome">Decision outcome.</typeparam>
+    /// <param name="configure">Author the transition and its emissions.</param>
+    /// <param name="id">Stable command identity. There is no payload type to name it after.</param>
+    /// <param name="revision">Exact command revision.</param>
+    /// <param name="sourceFile">Compiler-supplied source file.</param>
+    /// <param name="sourceLine">Compiler-supplied source line.</param>
+    /// <param name="sourceMember">Compiler-supplied member name.</param>
+    /// <returns>The transition and its exact event catalog.</returns>
+    /// <exception cref="ArgumentException">The identity, revision or configuration is invalid.</exception>
+    /// <exception cref="TransitionExpressionTranslationException">An expression is not portable.</exception>
+    public EntityCommand<T, Unit, TOutcome> Command<TOutcome>(
+        Action<TransitionBuilder<T, Unit, TOutcome>> configure, string id, string revision = "1",
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        Command<Unit, TOutcome>(configure, id, revision, sourceFile, sourceLine, sourceMember);
 
     /// <summary>Authors a transition with a typed invocation payload.</summary>
     /// <typeparam name="TInput">Invocation payload.</typeparam>

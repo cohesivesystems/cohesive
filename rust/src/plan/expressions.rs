@@ -15,12 +15,23 @@ pub(super) struct Bindings<'a> {
 // Transition operands resolve directly. Queries can also follow required
 // record fields. Optional records and collections may only be copied whole.
 pub(super) trait Field {
-    type Slot: Read;
+    type Slot: Evaluate;
     fn resolve(self, shape: &Shape) -> Check<(Self::Slot, Kind)>;
 }
-pub(super) trait Read {
+pub(crate) trait Read {
     fn read<'a>(&self, row: &'a [Value]) -> &'a Value;
 }
+// Ordinary slots borrow a field. A computed selector can instead return a
+// scalar or fail, and is evaluated only when its branch is selected.
+pub(crate) trait Evaluate {
+    fn evaluate(&self, row: &[Value]) -> Check<Value>;
+}
+impl<T: Read> Evaluate for T {
+    fn evaluate(&self, row: &[Value]) -> Check<Value> {
+        Ok(self.read(row).clone())
+    }
+}
+
 impl Field for String {
     type Slot = usize;
     fn resolve(self, shape: &Shape) -> Check<(usize, Kind)> {
@@ -110,9 +121,17 @@ impl Bindings<'_> {
                 (Eq(Box::new(v), Box::new(self.checked(*b, k)?)), Flag)
             }
             Le(a, b) => (Le(integer(a)?, integer(b)?), Flag),
+            ScaleBy(a, n) if self.arithmetic => {
+                if n == 0 || i64::try_from(n).is_err() {
+                    return Err("invalid scale factor".into());
+                }
+                (ScaleBy(integer(a)?, n), Integer)
+            }
             Add(a, b) if self.arithmetic => (Add(integer(a)?, integer(b)?), Integer),
             Sub(a, b) if self.arithmetic => (Sub(integer(a)?, integer(b)?), Integer),
-            Add(..) | Sub(..) => return Err("arithmetic requires a v7 transition".into()),
+            ScaleBy(..) | Add(..) | Sub(..) => {
+                return Err("arithmetic requires a v7 transition".into());
+            }
             Both(a, b) => (Both(predicate(a)?, predicate(b)?), Flag),
             Choose(p, a, b) => {
                 let p = predicate(p)?;
@@ -125,7 +144,7 @@ impl Bindings<'_> {
     }
 }
 
-impl<S: Read> Expr<S> {
+impl<S: Evaluate> Expr<S> {
     pub(super) fn test(&self, x: &[Value], y: &[Value]) -> Check<bool> {
         Ok(self.eval(x, y)? == Value::Flag(true))
     }
@@ -144,10 +163,15 @@ impl<S: Read> Expr<S> {
         Ok(match self {
             Lit(v) => v.clone(),
             Case(..) => unreachable!("enum literals resolved by bind"),
-            Entity(i) => i.read(x).clone(),
-            Command(i) => i.read(y).clone(),
+            Entity(i) => i.evaluate(x)?,
+            Command(i) => i.evaluate(y)?,
             Eq(a, b) => Value::Flag(a.eval(x, y)? == b.eval(x, y)?),
             Le(a, b) => Value::Flag(a.integer(x, y)? <= b.integer(x, y)?),
+            ScaleBy(a, n) => Value::Integer(
+                a.integer(x, y)?
+                    .checked_mul(i64::try_from(*n).map_err(|_| "invalid scale factor")?)
+                    .ok_or("signed 64-bit scaling overflow")?,
+            ),
             Add(a, b) => Value::Integer(
                 a.integer(x, y)?
                     .checked_add(b.integer(x, y)?)
@@ -168,4 +192,22 @@ impl<S: Read> Expr<S> {
             }
         })
     }
+}
+
+#[test]
+fn scaling_checks_the_intermediate_and_respects_choice() {
+    let scale = |n| Expr::<usize>::ScaleBy(Box::new(Expr::Lit(Value::Integer(n))), 1000);
+    assert_eq!(scale(-123).integer(&[], &[]), Ok(-123000));
+    assert!(
+        scale(i64::MIN)
+            .integer(&[], &[])
+            .unwrap_err()
+            .contains("overflow")
+    );
+    let choice = Expr::Choose(
+        Box::new(Expr::Lit(Value::Flag(false))),
+        Box::new(scale(i64::MAX)),
+        Box::new(scale(0)),
+    );
+    assert_eq!(choice.integer(&[], &[]), Ok(0));
 }

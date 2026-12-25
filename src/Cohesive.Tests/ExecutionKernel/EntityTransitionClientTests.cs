@@ -194,7 +194,7 @@ public sealed class EntityTransitionClientTests
         var repository = Repository();
         var context = OperationContext.Create();
         await repository.Upsert(context, RunControlFixture.Write(RunControlFixture.Initial()));
-        EntityCommand<RunControl, MutableCommand, string> Command(string revision) => new(Revision(revision), []);
+        EntityCommand<RunControl, MutableCommand, string> Command(string revision) => new(RunControlFixture.Entity, Revision(revision), []);
         var first = Command("1");
         var original = new PreparedEntityCommand<RunControl, MutableCommand, string>(first, repository, Authority,
             static (_, _) => ValueTask.FromResult(true));

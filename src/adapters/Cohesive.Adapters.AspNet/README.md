@@ -626,13 +626,26 @@ var orders = Service.Define(new("shop/orders"), new("1"), provenance)
 Bindings.BindAtomic(new("shop", "local"), access, orders);
 ```
 
-Subject commands can share a result enum and a response map such as
-`.Accepted(Admission.Queued).NoContent(Admission.Updated)`. Each Process must have one
-success kind. For a mixed map, registration examines explicit enum returns, including both arms
-of conditionals. An enqueue command can advertise and return only 202 on success while an update
-command returns 204. Rejections remain available to both. Dynamic returns or two possible success
-kinds in one Process fail registration with `services.subjectSuccessConflict`. Use separate
-outcome types for dynamic returns. A map with a single success kind needs no inference.
+One subject POST can both return a completed view and acknowledge pending work.
+For example, a cancellation may need to wait for an external release.
+
+```csharp
+.Subjects<CancelDecision>(new("orders.write"), rules => rules
+    .Ok(CancelDecision.Cancelled).Accepted(CancelDecision.Releasing)
+    .NotFound(CancelDecision.Missing).Conflict(CancelDecision.Conflict))
+.Post("cancel", "/orders/{id}/cancel", commands.Cancel, project: ReadCancelledOrder)
+```
+
+Only Cancelled runs the typed post-commit view. Its 200 response is primary.
+Releasing commits the command and returns an empty 202. OpenAPI advertises both.
+The application owns subsequent work and its status resource.
+
+A group can share a result enum across commands. For mixed success maps, registration
+examines explicit enum returns, including both arms of conditionals. An enqueue-only
+command keeps just 202 even if another command returns 200 or 204. Rejections remain
+available to both. Dynamic returns or combining 204 with another success in one
+Process fail registration with `services.subjectSuccessConflict`. A map with a single
+success kind needs no inference.
 
 The service document carries the exact Process and entity point-read references. The view projection is
 host code. Service-wide requirements apply to all operations. The command grant applies only to POST.

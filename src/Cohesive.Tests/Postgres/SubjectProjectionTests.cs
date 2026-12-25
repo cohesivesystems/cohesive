@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Cohesive.Adapters.AspNet;
 using Cohesive.Adapters.AspNet.Services;
+using Cohesive.Adapters.OpenApi;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Services;
 using Cohesive.Api;
@@ -20,17 +22,20 @@ using static Cohesive.Tests.Postgres.AtomicOrder;
 
 namespace Cohesive.Tests.Postgres;
 
+internal enum StockDecision { Committed, Queued, Missing, Conflict }
+
 internal sealed partial class ReserveCommands(OrderCommands queries)
 {
     void Declare()
     {
-        Process.Atomic<string, Admission>("ReserveStock", async (process, key) =>
+        Process.Atomic<string, StockDecision>("ReserveStock", async (process, key) =>
         {
-            if (key == "refused") return Admission.Conflict;
-            if (key == "missing") return Admission.Missing;
+            if (key == "refused") return StockDecision.Conflict;
+            if (key == "missing") return StockDecision.Missing;
             var reserved = await process.Transition(Reserve, "sku");
+            if (key == "queued") return StockDecision.Queued;
             var balance = await process.Query(queries.SingleStock, key);
-            return Admission.Accepted;
+            return StockDecision.Committed;
         }, id: "shop/reserve-stock");
     }
 }
@@ -41,10 +46,10 @@ public sealed class SubjectProjectionTests
     static readonly InteractionAuthorityScope Scope = new("shop", "local");
     static readonly IdentityServiceInvocationAuthorization Access = new("tenant", new("Tenant"));
 
-    static ServiceSubjectBuilder<Admission> Commands() =>
+    static ServiceSubjectBuilder<StockDecision> Commands() =>
         Service.Define(new("shop/reservations"), new("1"), Source)
-            .Subjects<Admission>(new("write"), r => r.Ok(Admission.Accepted)
-                .NotFound(Admission.Missing).Conflict(Admission.Conflict, "Unavailable"), access: Access);
+            .Subjects<StockDecision>(new("write"), r => r.Ok(StockDecision.Committed).Accepted(StockDecision.Queued)
+                .NotFound(StockDecision.Missing).Conflict(StockDecision.Conflict, "Unavailable"), access: Access);
 
     static Task<SubjectResult<BalanceView>> View(OperationContext context, string id) =>
         Task.FromResult(SubjectResult<BalanceView>.Ok(new(1)));
@@ -61,12 +66,18 @@ public sealed class SubjectProjectionTests
         var operation = api.Commands[0].Responses.Endpoint.Operation;
         Assert.Equal(typeof(BalanceView), operation.ResponseType);
         Assert.Equal(200, operation.PrimaryResult.Http!.StatusCode);
+        Assert.Equal(typeof(void), operation.Results.Single(r => r.Http!.StatusCode == 202).BodyType);
+        using var doc = JsonDocument.Parse(new OpenApiEmitter().Emit(new ApiDefinition([operation])).Documents[0].Text);
+        var responses = doc.RootElement.GetProperty("paths").GetProperty(operation.Http!.Route)
+            .GetProperty("post").GetProperty("responses");
+        Assert.True(responses.GetProperty("200").GetProperty("content").TryGetProperty("application/json", out _));
+        Assert.False(responses.GetProperty("202").TryGetProperty("content", out _));
         Assert.Equal(typeof(SubjectConflict), operation.Results.Single(r => r.Http!.StatusCode == 409).BodyType);
         Assert.Equal(typeof(void), operation.Results.Single(r => r.Http!.StatusCode == 404).BodyType);
         Assert.Throws<PreparationArgumentException>(() => Commands().Post("reserve", "/stock/{id}", process).Build());
         Assert.Throws<PreparationArgumentException>(() => Service.Define(new("shop"), new("1"), Source)
-            .Subjects<Admission>(new("write"), r => r.NoContent(Admission.Accepted)
-                .NotFound(Admission.Missing).Conflict(Admission.Conflict))
+            .Subjects<StockDecision>(new("write"), r => r.NoContent(StockDecision.Committed).NoContent(StockDecision.Queued)
+                .NotFound(StockDecision.Missing).Conflict(StockDecision.Conflict))
             .Post("reserve", "/stock/{id}", process, project: View).Build());
     }
 
@@ -101,7 +112,7 @@ public sealed class SubjectProjectionTests
 
     sealed class Api : ApiBindingModel
     {
-        public Api(ServiceSubjectGroup<Admission> commands) =>
+        public Api(ServiceSubjectGroup<StockDecision> commands) =>
             Bindings.BindAtomic(Scope, commands);
     }
 
@@ -167,7 +178,7 @@ public sealed class SubjectProjectionTests
         {
             await using var setup = db.CreateCommand($"""
                 CREATE TABLE {table}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
-                INSERT INTO {table} VALUES ('sku','local',3,0),('other','local',5,0);
+                INSERT INTO {table} VALUES ('sku','local',4,0),('other','local',5,0);
                 """);
             await setup.ExecuteNonQueryAsync();
             await app.StartAsync();
@@ -176,6 +187,11 @@ public sealed class SubjectProjectionTests
             {
                 using var reply = await http.PostAsync(path, null);
                 Assert.Equal(status, reply.StatusCode);
+                if (status == HttpStatusCode.Accepted)
+                {
+                    Assert.Empty(await reply.Content.ReadAsByteArrayAsync());
+                    Assert.Null(reply.Content.Headers.ContentType);
+                }
                 if (status == HttpStatusCode.Conflict)
                     Assert.Equal(new SubjectConflict("Unavailable"), await reply.Content.ReadFromJsonAsync<SubjectConflict>());
                 if (status == HttpStatusCode.OK)
@@ -186,6 +202,9 @@ public sealed class SubjectProjectionTests
             await Expect("/stock/missing", HttpStatusCode.NotFound);
             foreach (var key in new[] { "refused", "absent", "local" })
                 await Expect("/stock/" + key, HttpStatusCode.Conflict);
+            Assert.Equal(0, reads);
+            Assert.Equal(4, await Units());
+            await Expect("/stock/queued", HttpStatusCode.Accepted);
             Assert.Equal(0, reads);
             Assert.Equal(3, await Units());
             await Expect("/stock/sku", HttpStatusCode.OK);

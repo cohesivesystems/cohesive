@@ -49,7 +49,7 @@ public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOu
         if (!IsPending(row)) throw new InvalidOperationException("The request is not eligible.");
         var key = EntityRequestDefinition.Text(row, Key);
         if (string.IsNullOrWhiteSpace(key)) throw new InvalidOperationException("Missing durable request key.");
-        return (key, EntityRequestDefinition.Project(row, Input).Deserialize<TInput>()!);
+        return (key, EntityRequestDefinition.Project(row, Input).Deserialize<TInput>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!);
     }
 
     /// <summary>Verify a decision with a retained key. For consumed keys the original input is required.</summary>

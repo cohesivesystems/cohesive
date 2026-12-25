@@ -128,6 +128,8 @@ inductive Expr (l r : Shape) : Contract → Type where
   | right : Path r k → Expr l r k
   /-- Compare two values of the same scalar type. -/
   | eq : Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r flag
+  /-- Multiply an integer by a positive constant unit conversion factor. -/
+  | scaleBy : Expr l r integer → Nat → Expr l r integer
   /-- Exact integer addition. Portable transitions must establish intermediate range safety. -/
   | add : Expr l r integer → Expr l r integer → Expr l r integer
   /-- Exact integer subtraction, including negative results. -/
@@ -160,6 +162,7 @@ def Expr.eval (x : Record l) (y : Record r) : Expr l r k → Value k
   | .left f => f.read x
   | .right f => f.read y
   | .eq a b => Scalar.equal _ (a.eval x y) (b.eval x y)
+  | .scaleBy a n => (a.eval x y : Int) * n
   | .add a b => (a.eval x y : Int) + b.eval x y
   | .sub a b => (a.eval x y : Int) - b.eval x y
   | .le a b => decide ((a.eval x y : Int) ≤ b.eval x y)
@@ -183,6 +186,7 @@ def Expr.subst (whole : Expr l r (.object s))
   | .get p a => .get p (subst whole readLeft readRight a)
   | .put p v a => .put p (subst whole readLeft readRight v) (subst whole readLeft readRight a)
   | .eq a b => .eq (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .scaleBy a n => .scaleBy (subst whole readLeft readRight a) n
   | .add a b => .add (subst whole readLeft readRight a) (subst whole readLeft readRight b)
   | .sub a b => .sub (subst whole readLeft readRight a) (subst whole readLeft readRight b)
   | .le a b => .le (subst whole readLeft readRight a) (subst whole readLeft readRight b)

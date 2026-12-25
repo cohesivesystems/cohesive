@@ -215,6 +215,9 @@ scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMea
 declare_syntax_cat catalogOutput
 /-- Project fields from each row. -/
 scoped syntax "select" projectionFields : catalogOutput
+/-- Project matching pairs. An explicit fallback can only see the left row. -/
+scoped syntax "join" ident catalogInput "on" cohesiveExpr "select" projectionFields
+  (&"otherwise" projectionFields)? : catalogOutput
 /-- Preserve unmatched left rows with an absent right projection. -/
 scoped syntax "leftJoin" ident catalogInput "on" cohesiveExpr joinOutput : catalogOutput
 /-- Reduce groups or the entire input and optionally filter the summaries. -/
@@ -411,6 +414,46 @@ scoped syntax:lead (name := pageTerm) atomic(pageKeyword term:max "fun") ident i
   let specType := mkApp (mkConst ``Catalog.Page) (mkApp2 (mkConst ``Catalog.PageKey) result params)
   mkAppM ``Catalog.Plan.page #[plan, ← elabTermEnsuringType spec specType]
 
+private def sumKeyword := Parser.nonReservedSymbol "windowSum" (includeIdent := true)
+
+/-- Append a partition total, or a strict prefix sum when ordered. A window
+does not reorder its input. The caller must specify a unique order per partition. -/
+scoped syntax:lead (name := sumTerm) atomic(sumKeyword term:max "fun") ident "=>" "{"
+  ident ":=" ident &"partitionBy" "[" ident,* "]" (&"orderBy" pageOrdering+)? "}" : term
+
+@[term_elab sumTerm] private def elabSum : TermElab := fun stx expected => do
+  let `(windowSum $input:term fun $row:ident => {
+      $name:ident := $value:ident partitionBy [$parts:ident,*] $[orderBy $entries:pageOrdering*]? }) := stx
+    | throwUnsupportedSyntax
+  let plan ← elabTerm input none
+  let some ty ← whnfUntil (← instantiateMVars (← inferType plan)) ``Catalog.Plan
+    | throwErrorAt input "expected a catalog plan"
+  let #[_, _, result] := ty.getAppArgs | throwUnsupportedSyntax
+  let mut seen := #[]
+  let mut keys : Array Term := #[]
+  let mut fields := parts.getElems.map fun p => (p, false)
+  for e in entries.getD #[] do
+    let `(pageOrdering| $field:ident $dir:pageDirection) := e
+      | throwErrorAt e "a sum has no cursor boundary"
+    fields := fields.push (field, ← match dir with
+      | `(pageDirection| desc) => pure true
+      | _ => pure false)
+  for (field, desc) in fields do
+    let path ← liftMacroM <| ExpressionSyntax.scopedPath row field
+    if seen.contains path.getId then throwErrorAt field "duplicate window key"
+    seen := seen.push path.getId
+    let (selector, kind) ← ExpressionSyntax.resolvePath path result
+    let ctor ← if ← isDefEq kind (mkConst ``integer) then `(Catalog.PageKey.number)
+      else if ← isDefEq kind (mkConst ``text) then `(Catalog.PageKey.string)
+      else throwErrorAt field "expected an integer or text window key"
+    let direction ← if desc then `(Catalog.Direction.desc) else `(Catalog.Direction.asc)
+    keys := keys.push (← `($ctor $selector $direction none))
+  let field ← liftMacroM <| ExpressionSyntax.scopedPath row value
+  let ks := keys.take parts.getElems.size
+  let os := keys.extract parts.getElems.size keys.size
+  elabTerm (← `(Catalog.Plan.sumOver $(quote (Schema.label name)) $input (path% $field)
+    [$ks,*] [$os,*])) expected
+
 /-- Grouped queries and derived tables. In a binding such as
 `with totals := scalar demand { sku := r.sku }`, later fields use `r.totals`. -/
 scoped syntax "relation" term:max "fun" ident ":" term:max "=>" "{"
@@ -437,6 +480,15 @@ macro_rules
       input ← `(Catalog.Plan.bind $(quote (Schema.label name)) $input $child
         $(← argumentsFor lower arguments) $observation)
     match output with
+    | `(catalogOutput| join $other:ident $rhs:catalogInput on $test:cohesiveExpr
+        select $fs:projectionFields $[otherwise $fallback:projectionFields]?) => do
+      distinctBinder other [row, param]
+      let right ← queryInput db params rhs
+      let onRow ← boundExpr row (some other) test
+      let miss ← match fallback with
+        | none => `(none)
+        | some columns => `(some $(← joinFields row none columns))
+      `(Catalog.Plan.join $input $right $onRow $(← joinFields row (some other) fs) $miss)
     | `(catalogOutput| leftJoin $other:ident $rhs:catalogInput on $test:cohesiveExpr $out:joinOutput) =>
       distinctBinder other [param]
       let (label, a, b) ← joinOutputTerms row other out
@@ -475,7 +527,7 @@ scoped macro "runQuery" plan:term:max snapshot:term:max partition:term:max
     (ExpressionSyntax.lowerWith fun id => Macro.throwErrorAt id "expected a closed argument") args
   `(Catalog.Plan.run $plan $snapshot $partition $values)
 
-/-- A positive query over one snapshot. -/
+/-- A positive query over snapshot or temporal inputs. -/
 declare_syntax_cat relationBody
 /-- Read all input rows. -/
 scoped syntax "scan" : relationBody
@@ -485,10 +537,31 @@ scoped syntax "from" term:max ("where" cohesiveExpr)? "select" projectionFields 
 scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
   "select" projectionFields : relationBody
 
-/-- Positive queries over one snapshot. Sources may be scans or other typed queries. -/
+/-- Bind a named row over a snapshot query or a temporal relation. -/
+scoped syntax atomic("from" ident "in") term:max ("where" cohesiveExpr)?
+  "select" projectionFields : relationBody
+
+/-- A reusable selection. The binder has an input shape but no source identity. -/
+scoped syntax "relation" "fun" ident ":" term:max "=>" "{" ("where" cohesiveExpr)?
+  "select" projectionFields "}" : term
+
+private def selection (row : Ident) (condition : Option (TSyntax `cohesiveExpr))
+    (fs : TSyntax `projectionFields) : MacroM (Term × Term) := do
+  let pred ← match condition with
+    | some test => boundExpr row none test
+    | none => `(Expr.lit (k := flag) true)
+  return (pred, ← joinFields row none fs)
+
+/-- Positive relational queries over snapshot and temporal sources. -/
 scoped syntax "relation" "{" relationBody "}" : term
 
 macro_rules
+  | `(relation { from $row:ident in $src:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let (pred, columns) ← selection row p fs
+    `(($src).select $pred $columns)
+  | `(relation fun $row:ident : $s:term => { $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let (pred, columns) ← selection row p fs
+    `(Transform.mk (input := $s) $pred $columns)
   | `(relation { scan }) => `(Query.scan)
   | `(relation { from $q:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
     let pred ← match p with

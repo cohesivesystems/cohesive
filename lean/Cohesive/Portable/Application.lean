@@ -1,5 +1,5 @@
 import Cohesive.Portable.IR
-import Cohesive.Storage.Materialization
+import Cohesive.Storage.Streams
 import Cohesive.Portable.Navigation
 import Cohesive.Portable.RuntimeWire
 import Cohesive.Portable.WorkflowIR
@@ -386,6 +386,10 @@ instance : CoeOut (CatalogQuery db params result) CatalogQuery.Packed := ⟨.pac
 /-- A read or command in a sequential or parallel branch. Keys are read
 from the original request. Payload labels and types come from the operation. -/
 inductive Workflow.Task (input : Shape) where
+  /-- Supply named arguments from earlier continuation outputs. -/
+  | forward {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
+      (op : Transition root cmd result event) (key : Path input text)
+      (args : IR.Process.Arguments)
   /-- Observe a point query without reserving the row. -/
   | read {s : Schema} {root : Entity s} (query : IR.PointRead root)
       (key : Path input text) (policy : Option IR.Process.ReadPolicy := none)
@@ -442,14 +446,45 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (block : Fin labels.length → Body params.shape out)
       (args : Expr input .nil (object params.shape))
       (accepted : Case out) (rejected : Case result) (next : Body input result) : Body input result
+  /-- Keep the local child definition for exact link checking. Only the
+  owned instruction survives lowering. -/
+  | ownedWork {params : Schema} {out : EnumSchema} (entry : Body params.shape out)
+      (labels : List String) (block : Fin labels.length → Body params.shape out)
+      (instruction : IR.Process.Effect) : Body input result
+  /-- Keep each branch body at its own input and exit types until link time. -/
+  | projectedWork {n : Nat} (job : Fin n → IR.Process.ProjectedJob)
+      (params : Fin n → Schema) (out : Fin n → EnumSchema)
+      (entry : (i : Fin n) → Body (params i).shape (out i))
+      (labels : Fin n → List String)
+      (block : (i : Fin n) → Fin (labels i).length → Body (params i).shape (out i))
+      (mode : IR.Process.JoinMode) (ms : Nat)
+      (ok : IR.Process.Outcome) (bad : IR.Process.Continuation) : Body input result
+  /-- Link each compensation level to its exact request handler. -/
+  | scopedWork {n : Nat} (group : Fin n → IR.Process.ReceiptGroup)
+      (params : Fin n → Schema) (out : Fin n → EnumSchema)
+      (entry : (i : Fin n) → Body (params i).shape (out i))
+      (labels : Fin n → List String)
+      (block : (i : Fin n) → Fin (labels i).length → Body (params i).shape (out i))
+      (name : String) (ok refused review : IR.Process.Continuation)
+      (withdraw : Option (IR.Process.Computation × IR.Process.Continuation)) : Body input result
   /-- Complete one iteration. Legal only in a row action. -/
   | advance : Body input result
   /-- Successful terminal outcome. -/
   | done (outcome : Case result) : Body input result
   /-- Authored failure is distinct from an adapter fault. -/
   | fail (outcome : Case result) : Body input result
+  /-- Send through the admitting participant. The optional response
+  carries its contract, sender, receiver, payload shape and fallback. -/
+  | sendExchange (target sender receiver : IR.Ref) (fields : Shape)
+      (args : IR.Process.Arguments) (next : IR.Process.Continuation)
+      (reply : Option (IR.Ref × IR.Ref × IR.Ref × Shape × Case result)) : Body input result
+  /-- Continue with the projected result of a successful task. -/
+  | performInto (action : Workflow.Task input) (field : Option String)
+      (name target : String) (missing : Case result) : Body input result
   /-- Continue on success, otherwise follow the explicit absence or rejection edge. -/
   | perform (task : Workflow.Task input) (yes no : Body input result) : Body input result
+  /-- A typed condition on the incoming continuation environment. -/
+  | boundChoice (test : IR.Expression IR.Process.BoundField .flag) (yes no : Body input result) : Body input result
   /-- A typed predicate over the immutable request. -/
   | choice (test : Expr input .nil flag) (yes no : Body input result) : Body input result
   /-- Exact text pattern with an explicit fallback. -/
@@ -459,6 +494,53 @@ inductive Workflow.Body : Shape → EnumSchema → Type where
       (join : IR.Process.JoinPolicy) (yes no : Body input result) : Body input result
   /-- A scheduler or adapter instruction with labeled outgoing edges. -/
   | effect (spec : IR.Process.Effect) : Body input result
+
+/-- Half-open range in Lean source. Lines and Unicode character columns are one-based. -/
+structure Workflow.Span where
+  /-- File name without the machine-specific checkout path. -/
+  file : String
+  /-- First line of the statement. -/
+  startLine : Nat
+  /-- First column of the statement. -/
+  startColumn : Nat
+  /-- Line of the position immediately after the statement. -/
+  endLine : Nat
+  /-- Column immediately after the statement. -/
+  endColumn : Nat
+  deriving Lean.ToJson, BEq
+
+instance : ToString Workflow.Span where
+  toString s := s!"{s.file}:{s.startLine}:{s.startColumn}-{s.endLine}:{s.endColumn}"
+
+/-- Authoring evidence alongside the inline body. Children follow the order of
+the body operands in each constructor. No positions enter labels or portable IR. -/
+inductive Workflow.SourceMap where
+  /-- Generated nodes can have children without a source of their own. -/
+  | node (span? : Option Workflow.Span) (children : List Workflow.SourceMap)
+
+namespace Workflow.SourceMap
+
+/-- Source-free leaf for programmatic bodies and implicit exits. -/
+def empty : SourceMap := .node none []
+
+/-- Statement associated with this body operand, when available. -/
+def span? : SourceMap → Option Span
+  | .node site _ => site
+
+/-- Preserve a more specific inner statement when wrapping a script. -/
+def locate (site : Span) : SourceMap → SourceMap
+  | .node inner children => .node (inner <|> some site) children
+
+/-- Follow a body operand. Synthetic steps such as retry timers inherit
+the nearest authored statement. -/
+def child (m : SourceMap) (index : Nat) : SourceMap :=
+  let .node site children := m
+  let sub := children[index]?.getD empty
+  match site with
+  | none => sub
+  | some parent => sub.locate parent
+
+end Workflow.SourceMap
 
 /-- A workflow owns its public identity, request schema and result contract.
 Paths index the underlying shape. Preflight checks the schema's field
@@ -480,77 +562,202 @@ structure Workflow (input : Schema) (result : EnumSchema) where
   recovery : IR.Process.Recovery := .ephemeral
   /-- Optional cancellation cleanup process. -/
   finalizer : Option IR.Process.Child := none
+  /-- Deadline for one request-backed finalizer, including retries. -/
+  finalizerTimeoutMs? : Option Nat := none
   /-- Source location captured by the workflow syntax. -/
   source : String := ""
+  /-- Inline statement ranges for compiler diagnostics only. -/
+  sites : Workflow.SourceMap := .empty
+  /-- Statement ranges for scheduled blocks, keyed by the same labels as continuations. -/
+  continuationSites : Std.TreeMap String Workflow.SourceMap := {}
+
+/-- Close owned work before requesting cleanup of this exact attempt.
+The request contract carries the original input and cancellation context. -/
+def Workflow.onCancellation (w : Workflow i r) (child : IR.Process.Child)
+    (timeoutMs : Nat) : Workflow i r :=
+  { w with finalizer := some child, finalizerTimeoutMs? := some timeoutMs }
 
 /-- Require a single transaction per attempt. An ordinary return commits
 and an authored failure rolls back, independently of the outcome token. -/
 def Workflow.atomic (isolation : IR.Isolation) (w : Workflow input result) : Workflow input result :=
   { w with atomicIsolation? := some isolation }
 
-private def Workflow.Body.isolations : Body i r → List IR.Isolation
-  | .saga level _ undoLevel _ next => level :: undoLevel :: next.isolations
-  | .atomic level body next => level :: (body.isolations ++ next.isolations)
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b | .parallel _ _ _ a b =>
-    a.isolations ++ b.isolations
-  | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolations
-  | .one _ _ empty many h => empty.isolations ++ many.isolations ++ h.isolations
-  | .forEach _ _ _ a b => a.isolations ++ b.isolations
+private def Workflow.Body.isolationSites (sites : Workflow.SourceMap) :
+    Body i r → List (IR.Isolation × Option Workflow.Span)
+  | .saga level _ undoLevel _ next =>
+    (level, sites.span?) :: (undoLevel, sites.span?) :: next.isolationSites (sites.child 2)
+  | .atomic level body next =>
+    (level, sites.span?) :: (body.isolationSites (sites.child 0) ++ next.isolationSites (sites.child 1))
+  | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b
+  | .parallel _ _ _ a b | .forEach _ _ _ a b =>
+    a.isolationSites (sites.child 0) ++ b.isolationSites (sites.child 1)
+  | .rollback _ h | .fetch _ _ _ h | .nonempty _ _ _ h => h.isolationSites (sites.child 0)
+  | .one _ _ empty many h =>
+    empty.isolationSites (sites.child 0) ++ many.isolationSites (sites.child 1) ++ h.isolationSites (sites.child 2)
   | _ => []
+
+/-- Transaction demands with their authored sites. Whole-attempt isolation
+belongs to the declaration. A saga step owns both participant levels. -/
+def Workflow.isolationSites (w : Workflow input result) : List (IR.Isolation × Option Workflow.Span) :=
+  w.atomicIsolation?.toList.map (·, none) ++ w.body.isolationSites w.sites ++
+    w.continuations.flatMap fun (label, b) => b.isolationSites (w.continuationSites.getD label .empty)
 
 /-- Isolation demands of this invocation, including every possible branch. -/
 def Workflow.isolations (w : Workflow input result) : List IR.Isolation :=
-  w.atomicIsolation?.toList ++ w.body.isolations ++ w.continuations.flatMap (·.2.isolations)
+  w.isolationSites.map Prod.fst
 
 /-- A saga has durable ownership of its confirmed effects. -/
 def Workflow.Body.hasSaga : Body i r → Bool
   | .saga .. => true
-  | .atomic _ a b | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
+  | .atomic _ a b | .perform _ a b | .boundChoice _ a b | .choice _ a b | .matchText _ _ a b =>
     a.hasSaga || b.hasSaga
   | .rollback _ h => h.hasSaga
   | _ => false
 
+/-- First transaction rule violated in authored control-flow order. The path
+names edges of the typed workflow body before lowering, not JSON offsets. -/
+structure Workflow.ScopeDiagnostic where
+  /-- Exact workflow declaration being checked. -/
+  workflow : IR.Ref
+  /-- Declaration site captured by the DSL, empty for unlocated definitions. -/
+  source : String
+  /-- Most specific authored statement, absent for declaration-wide rules. -/
+  span? : Option Workflow.Span
+  /-- Branch path from the declaration to the rejected operation or policy. -/
+  path : List String
+  /-- Stable process compilation code, independent of the rendered advice. -/
+  code : String
+  /-- Observed restriction and how to satisfy it. -/
+  message : String
+  deriving Lean.ToJson, BEq
+
+instance : ToString Workflow.ScopeDiagnostic where
+  toString d :=
+    let location := (d.span?.map toString).getD d.source
+    let site := if location.isEmpty then "" else location ++ " "
+    s!"{site}{d.workflow.id}@{d.workflow.revision} /{String.intercalate "/" d.path} [{d.code}] {d.message}"
+
+namespace Workflow
+
+-- Keep paths in reverse order so sibling checks share the parent spine.
+private def rejectScope (w : Workflow i r) (sites : SourceMap) (path : List String) (rule message : String) :
+    Except ScopeDiagnostic Unit :=
+  .error ⟨⟨w.id, w.revision⟩, w.source, sites.span?, path.reverse, "processes.compilation.atomicScope." ++ rule, message⟩
+
 -- A registered participant must execute a command on every successful
--- path. A declined task must abort. An early return would skip registration.
-private def Workflow.Body.participant (wrote : Bool) : Body i r → Bool
-  | .advance => wrote
-  | .perform (.read _ _ none) (.fail _) no => no.participant wrote
-  | .perform task yes (.fail _) => yes.participant (wrote || (task matches .invoke ..))
-  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) => yes.participant wrote
-  | _ => false
+-- path. A declined task must abort. An early return skips registration.
+private def Body.checkParticipant (w : Workflow input result) (sites : SourceMap) (path : List String) (wrote : Bool) :
+    Body i r → Except ScopeDiagnostic Unit
+  | .advance => if wrote then pure () else
+    rejectScope w sites path "missingCommand" "A saga participant must invoke a command before committing."
+  | .perform (.read _ _ none) (.fail _) no => no.checkParticipant w (sites.child 1) ("absent" :: path) wrote
+  | .perform task yes (.fail _) =>
+    yes.checkParticipant w (sites.child 0) ("accepted" :: path) (wrote || (task matches .invoke ..))
+  | .choice _ yes (.fail _) | .matchText _ _ yes (.fail _) =>
+    yes.checkParticipant w (sites.child 0) ("then" :: path) wrote
+  | .perform .. | .choice .. | .matchText .. =>
+    rejectScope w sites ("decline" :: path) "participantDecline"
+      "A saga participant must abort on refusal. Use 'else abort .outcome' instead of a normal return."
+  | _ => rejectScope w sites path "participantStep"
+      "Use a serial command-backed saga participant. Put the terminal return after the saga steps."
 
--- Only a lexical block may fall through or transfer to a post-rollback handler.
--- The invocation-wide transaction additionally owns the workflow claim.
-private def Workflow.Body.serial (inside : Bool) (capture : Bool := false) : Body i r → Bool
-  | .done _ | .fail _ => true
-  | .advance => inside
-  | .saga _ body _ undo next =>
-    !inside && body.participant false && undo.participant false &&
-      match next with
-      | .saga .. => next.serial false
-      | .done _ | .fail _ => true
-      | .atomic _ last (.done _) => last.participant false
-      | _ => false
-  | .atomic _ body next => !inside && body.serial true && next.serial false
-  | .rollback _ handler => inside && handler.serial false
-  | .perform (.read _ _ (some _)) .. => false
-  | .fetch _ _ _ next | .nonempty _ _ _ next => capture && next.serial inside true
-  | .one _ _ empty many next => capture && empty.serial inside false && many.serial inside false &&
-    next.serial inside false
-  | .perform _ a b | .choice _ a b | .matchText _ _ a b =>
-    a.serial inside capture && b.serial inside capture
-  | _ => false
+private def checkEffect (w : Workflow i r) (sites : SourceMap) (path : List String) (effect : IR.Process.Effect) :
+    Except ScopeDiagnostic Unit :=
+  let wait := fun step => rejectScope w sites (step :: path) "crossesDurableBoundary"
+    s!"Atomic workflows cannot suspend at '{step}'. Move the suspension to a separate workflow."
+  match effect with
+  | .awaitMatch .. => wait "await"
+  | .timer .. => wait "sleepUntil"
+  | .durableCut .. => wait "checkpoint"
+  | .repeatAcrossActivation .. => wait "repeat"
+  | .request target .. | .exchange target .. | .emitEvent target .. | .sendSignal target ..
+  | .reply target .. => rejectScope w sites ("effect" :: path) "containsExternalInteraction"
+      s!"Interaction '{target.id}@{target.revision}' cannot run in a transaction. Move it to a separate workflow."
+  | _ => rejectScope w sites ("effect" :: path) "scheduledStep"
+      "A scheduled effect cannot run in a serial transaction. Move it to a separate workflow."
 
-/-- Check all atomic paths before linking or exposing effects in the reference interpreter. -/
-def Workflow.checkScopes (w : Workflow input result) : Except String Unit := do
+-- A whole attempt can capture rows up to the singleton selection. A lexical
+-- block can advance or roll back. Neither may contain another transaction.
+private def Body.checkSerial (w : Workflow input result) (sites : SourceMap) (path : List String)
+    (inside capture : Bool) : Body i r → Except ScopeDiagnostic Unit
+  | .done _ | .fail _ => pure ()
+  | .advance => if inside then pure () else
+    rejectScope w sites path "unexpectedAdvance" "End the workflow with return or abort outside an atomic block."
+  | .saga _ body _ undo next => do
+    if inside || w.atomicIsolation?.isSome then
+      return ← rejectScope w sites ("saga" :: path) "nested" "A saga must own its transactions. Remove the enclosing transaction."
+    body.checkParticipant w (sites.child 0) ("forward" :: "saga" :: path) false
+    undo.checkParticipant w (sites.child 1) ("compensate" :: "saga" :: path) false
+    match next with
+    | .saga .. => next.checkSerial w (sites.child 2) ("next" :: path) false false
+    | .done _ | .fail _ => pure ()
+    | .atomic _ last (.done _) => last.checkParticipant w ((sites.child 2).child 0) ("final" :: path) false
+    | _ => rejectScope w (sites.child 2) ("next" :: path) "sagaExit"
+              "After a saga step use another step, a terminal result, or a final atomic participant followed by return."
+  | .atomic _ body next => do
+    if inside || w.atomicIsolation?.isSome then
+      return ← rejectScope w sites ("atomic" :: path) "nested"
+        "Transactions cannot nest. Use one whole-workflow transaction or sibling atomic blocks."
+    body.checkSerial w (sites.child 0) ("atomic" :: path) true false
+    next.checkSerial w (sites.child 1) ("next" :: path) false false
+  | .rollback _ handler => if inside then handler.checkSerial w (sites.child 0) ("rollback" :: path) false false else
+    rejectScope w sites ("rollback" :: path) "orphanRollback" "A rollback handler belongs to a lexical atomic block."
+  | .perform (.read q _ (some _)) .. => rejectScope w sites ("read" :: path) "readPolicy"
+      s!"Read '{q.id}' has an independent policy. Use an ordinary point read in a transaction."
+  | .fetch _ q _ next | .nonempty _ q _ next =>
+    if capture then next.checkSerial w (sites.child 0) ("next" :: path) inside true else
+      rejectScope w sites ("rows" :: path) "capture"
+        s!"Cannot capture or guard rows of '{q.id}' here. Fetch in Workflow.atomic before 'require one', or use 'require exists' to test existence."
+  | .one _ q empty many next => do
+    unless capture do
+      return ← rejectScope w sites ("one" :: path) "capture"
+        s!"Cannot select a row of '{q.id}' here. Use 'require one' only in the original Workflow.atomic request scope."
+    empty.checkSerial w (sites.child 0) ("empty" :: path) inside false
+    many.checkSerial w (sites.child 1) ("many" :: path) inside false
+    next.checkSerial w (sites.child 2) ("one" :: path) inside false
+  | .perform _ a b => do
+    a.checkSerial w (sites.child 0) ("accepted" :: path) inside capture
+    b.checkSerial w (sites.child 1) ("declined" :: path) inside capture
+  | .choice _ a b | .matchText _ _ a b => do
+    a.checkSerial w (sites.child 0) ("then" :: path) inside capture
+    b.checkSerial w (sites.child 1) ("else" :: path) inside capture
+  | .forEach _ q .. => rejectScope w sites ("for" :: path) "iteration"
+      s!"Cannot iterate '{q.id}' in an atomic workflow. Use 'require one' for a singleton or move iteration to a separate workflow."
+  | .parallel .. => rejectScope w sites ("parallel" :: path) "parallel"
+      "Atomic workflows execute serially. Sequence these branches or separate their transactions."
+  | .effect spec => checkEffect w sites path spec
+  | .invokeProcess .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .sendExchange .. =>
+    rejectScope w sites path "containsExternalInteraction"
+      "A child process or external interaction needs a separate workflow outside the transaction."
+  | .performInto .. | .boundChoice .. => rejectScope w sites path "continuation"
+      "A transaction cannot consume continuation bindings. Use a request field or a direct guard."
+
+/-- Check the declaration without linking, solving or running tasks. Visit the
+body before generated continuation labels so a wait is reported at its cause. -/
+def validateScopes (w : Workflow input result) : Except ScopeDiagnostic Unit := do
   if w.isolations.isEmpty then return
-  let policy := match w.durability with
-    | .optional => w.recovery == .ephemeral && !w.body.hasSaga
-    | .required => w.atomicIsolation?.isNone && w.recovery != .restartAttempt
-  unless policy && w.continuations.isEmpty &&
-      w.finalizer.isNone && w.body.serial false w.atomicIsolation?.isSome &&
-      (w.atomicIsolation?.isNone || w.body.isolations.isEmpty) do
-    throw "expected finite serial atomic scopes with compatible durability and command-backed saga participants"
+  w.body.checkSerial w w.sites ["body"] false w.atomicIsolation?.isSome
+  if w.durability == .optional && w.body.hasSaga then
+    return ← rejectScope w .empty ["durability"] "sagaDurability" "A saga needs durable recovery. Set durability to .required."
+  if w.durability == .required && w.atomicIsolation?.isSome then
+    return ← rejectScope w .empty ["durability"] "wholeAttemptDurability"
+      "A whole-workflow transaction cannot be durable. For durable execution use lexical atomic blocks."
+  if (w.durability == .optional && w.recovery != .ephemeral) ||
+      (w.durability == .required && w.recovery == .restartAttempt) then
+    return ← rejectScope w .empty ["recovery"] "recovery"
+      "Use .ephemeral for an optional transaction or .continueAttempt for durable atomic blocks."
+  unless w.continuations.isEmpty do
+    return ← rejectScope w .empty ["continuations"] "crossesDurableBoundary"
+      "Atomic workflows cannot resume at a continuation. Separate the resumable work."
+  if w.finalizer.isSome then
+    return ← rejectScope w .empty ["finalizer"] "finalizer"
+      "Atomic workflows cannot register cancellation finalizers. Move cleanup to the owning process."
+
+/-- Shared text boundary for linking, reference execution and HTTP admission. -/
+def checkScopes (w : Workflow input result) : Except String Unit :=
+  w.validateScopes.mapError toString
+
+end Workflow
 
 /-- One effect requested from a Lean interpreter. -/
 inductive Workflow.Step where
@@ -610,6 +817,7 @@ private def Workflow.claim (owners : Owners) (index : Nat) (accesses : List Acce
 -- reached only after other commits. Key equality is scoped to the root.
 private def Workflow.Task.access (request : Record input) :
     Task input → Except String (Option Access)
+  | .forward .. => throw "bound arguments require a process adapter"
   | .someRows .. => pure none
   | .read (root := root) _ key policy => do
     if policy.isSome then throw "read policy requires an adapter"
@@ -655,7 +863,7 @@ private def Workflow.checkBody {i : Shape} {result : EnumSchema} (request : Reco
   | .one _ _ empty many _ => do
     -- Only the success continuation depends on the observed row.
     return (← checkBody request inParallelRow empty) ++ (← checkBody request inParallelRow many)
-  | .effect _ => throw "workflow requires a process adapter"
+  | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .effect _ => throw "workflow requires a process adapter"
   | .perform task yes no => do
     let access ← checkAccess request task
     return access.toList ++ (← checkBody request inParallelRow no) ++ (← checkBody request inParallelRow yes)
@@ -729,6 +937,7 @@ private def Workflow.interpret [Monad m] [MonadExceptOf String m] (beginScope : 
   return result
 where
   perform {i : Shape} (x : Record i) : Task i → m Bool
+    | .forward .. => throwThe String "bound arguments require a process adapter"
     | .someRows q args => do return !(← read q partition (args.eval x ())).isEmpty
     | .read q k none => step (.existsRow q ⟨partition, k.read x⟩)
     | .read _ _ (some _) => throwThe String "read policy requires an adapter"
@@ -832,7 +1041,7 @@ where
     | .perform task yes no => do if ← perform x task then go undo x bags yes else go undo x bags no
     | .choice test yes no => if test.eval x () then go undo x bags yes else go undo x bags no
     | .matchText key pattern yes no => if key.read x == pattern then go undo x bags yes else go undo x bags no
-    | .effect _ => throwThe String "workflow requires a process adapter"
+    | .sendExchange .. | .boundChoice .. | .performInto .. | .ownedWork .. | .projectedWork .. | .scopedWork .. | .effect _ => throwThe String "workflow requires a process adapter"
     | .parallel branches _ join yes no => do
       let mut count := 0
       for b in branches.mergeSort (fun a b => a.id ≤ b.id) do
@@ -895,6 +1104,68 @@ inductive Handler where
 instance : CoeOut (IR.PointRead root) Handler := ⟨.query⟩
 instance : CoeOut (CatalogQuery db params result) Handler := ⟨.catalog⟩
 instance : Coe Mutation Handler := ⟨.mutation⟩
+
+/-- A transition returning an observation of its own committed row.
+The command input and error encoding belong to the transport. -/
+structure Service.Action (root : Entity s) (cmd : Schema) (result : EnumSchema) (event : Events) where
+  /-- Stable identity within the service. -/
+  id : String
+  /-- Behavior responsible for the commit. -/
+  command : Transition root cmd result event
+  /-- Exact point projection on that root. -/
+  query : IR.PointRead root
+
+/-- Pair a command and its success result without choosing a transport. -/
+def Service.action (id : String) (command : Transition root cmd result event)
+    (query : IR.PointRead root) : Service.Action root cmd result event :=
+  ⟨id, command, query⟩
+
+/-- A keyed workflow and its singleton result in one atomic attempt. -/
+structure Service.Transaction (param : String) (result : EnumSchema) (db : Catalog) (row : Shape) where
+  /-- Stable identity within the service. -/
+  id : String
+  /-- Atomic process owning the commit or abort decision. -/
+  process : Workflow (Shape.field param text .nil) result
+  /-- Result read in the same attempt with the same key. -/
+  query : CatalogQuery db (.field param text .nil) row
+
+/-- Require the same logical key on the process and result query. -/
+def Service.transaction (id : String) (process : Workflow (Shape.field param text .nil) result)
+    (query : CatalogQuery db (.field param text .nil) row) : Service.Transaction param result db row :=
+  ⟨id, process, query⟩
+
+/-- Transport-independent contracts. Direct calls retain their native result.
+A projection, a full decision and a workflow admission are separate disclosures. -/
+inductive Service.Operation where
+  /-- Native result of a creation, point read, command, relation or workflow. -/
+  | invoke (id : String) (handler : Handler)
+  /-- Expose the whole transition decision. -/
+  | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
+      (id : String) (command : Command root cmd event outcome)
+  /-- Return a projected commit. -/
+  | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
+      (op : Service.Action root cmd result event)
+  /-- Return a singleton observation in the same transaction. -/
+  | transaction {param : String} {result : EnumSchema} {db : Catalog} {row : Shape}
+      (op : Service.Transaction param result db row)
+  /-- Project a relation. This does not expose its raw rows. -/
+  | view {db : Catalog} {param : String} {row : Shape}
+      (id : String) (query : CatalogQuery db (.field param text .nil) row)
+  /-- Start and observe a workflow without exposing direct execution. -/
+  | admit {input : Schema} {result : EnumSchema} (id : String) (process : Workflow input result)
+
+instance : CoeOut (Service.Action root cmd result event) Service.Operation := ⟨.action⟩
+instance : CoeOut (Service.Transaction param result db row) Service.Operation := ⟨.transaction⟩
+
+/-- Explicit boundary of the portable application. Multiple protocols can
+bind one member. Declaring a member does not register a route. -/
+structure Service where
+  /-- Stable service identity independent of API names. -/
+  id : String
+  /-- Version of the offered operation set. -/
+  revision : Nat
+  /-- Nonempty, canonicalized by unique operation ID during linking. -/
+  operations : List Service.Operation
 
 /-- Only HTTP command routes map cases. Queries, creates and workflows use
 the adapter's fixed response conventions. -/
@@ -994,6 +1265,8 @@ inductive LimitSource where
   | api (name : String)
   /-- Local override on the named endpoint. -/
   | endpoint (name : String)
+  /-- Independent per-key result budget. -/
+  | materialization (name : String)
   deriving Inhabited, Repr, BEq
 
 private def LimitSource.describe : LimitSource → String
@@ -1001,6 +1274,7 @@ private def LimitSource.describe : LimitSource → String
   | .application => "application"
   | .api name => s!"API '{name}'"
   | .endpoint name => s!"endpoint '{name}'"
+  | .materialization name => s!"materialization '{name}'"
 
 /-- An effective budget with authoring provenance, available before encoding. -/
 structure EffectiveLimit where
@@ -1066,10 +1340,62 @@ def Workflow.checkTransaction (w : Workflow input result) (method : IR.Applicati
   unless w.atomicIsolation?.isSome && w.body.compatible method success false do
     throw "expected a whole atomic workflow, read-only GET and explicit aborts for command failures"
 
+/-- Group a flat query into ordered records with one nested collection.
+The list applies visibility and take after computing all rows. Detail
+selects an individual group from the same computation before either filter. -/
+structure GroupedView (query : CatalogQuery db params row) where
+  /-- Group identifier and ascending ordinal tie breaker. -/
+  key : Path row text
+  /-- Highest rank comes first. -/
+  descending : Path row integer
+  /-- Whether the group is eligible for the list. -/
+  visible : Path row flag
+  /-- Invariant fields within a group. -/
+  header : RecordProjection row
+  /-- Name of the child array. -/
+  collection : String
+  /-- Unique child key within each group, ascending UTF-16 ordinal. -/
+  orderBy : Path row text
+  /-- Per-child output fields. -/
+  columns : RecordProjection row
+  /-- Maximum number of visible groups to return in the list. -/
+  take : Nat
+
+/-- A keyed integer resource. Each key occupies one trailing URL segment.
+The deployment must grant replacement of this exact logical field. -/
+structure IR.Application.Correction where
+  /-- Unique public endpoint name. -/
+  name : String
+  /-- Static URL before the ordered text keys. -/
+  base : String
+  /-- Exact catalog source. -/
+  subject : IR.Ref
+  /-- Direct text fields in key order. -/
+  keys : List String
+  /-- Stored logical integer to read or replace. -/
+  field : String
+  /-- Single JSON member of both request and response. -/
+  label : String
+  /-- Inclusive lower bound. -/
+  minimum : Int
+  /-- Inclusive upper bound. -/
+  maximum : Int
+  deriving BEq, Lean.ToJson
+
 /-- Explicitly expose a typed definition through one protocol. -/
 inductive Endpoint where
+  /-- Paired list and detail over a deployment-local read. Detail appends the group ID. -/
+  | grouped {db : Catalog} {params row : Shape} {query : CatalogQuery db params row}
+      (name path : String) (view : GroupedView query) (limits : ViewLimits := {})
+  /-- GET and PUT one integer on an existing row. Append one path segment per key.
+  The binding is available only on a deployment with explicit replacement authority. -/
+  | correction {s : Schema} (name base : String) (source : Entity s)
+      (keys : List (Path s.shape text)) (field : Path s.shape integer)
+      (label : String) (minimum maximum : Int)
   /-- Read a maintained query result by identity. Deployment must supply its store. -/
   | materialized (name path : String) (view : Storage.Materialization)
+  /-- Read the delivered occurrence collection of this exact stream. -/
+  | streamGet (name path : String) (view : Storage.StreamView)
   /-- Expose a full decision including the resulting state, events and references.
   Declared entities take the partition from the URL on this explicit binding only. -/
   | decision {s : Schema} {root : Binding s} {cmd : Schema} {event : Events} {outcome : Contract}
@@ -1083,12 +1409,13 @@ inductive Endpoint where
   | action {s : Schema} {root : Entity s} {cmd : Schema} {result : EnumSchema} {event : Events}
       (name path : String) (op : Transition root cmd result event) (input : HttpInput cmd)
       (responses : ClosedResponses result) (query : IR.PointRead root) (errors : ErrorBody)
+      (member? : Option String := none)
   /-- Bind the path key to both the workflow and the final singleton query.
   Only a successful terminal with one projected row can commit. -/
   | transaction {db : Catalog} {param : String} {row : Shape} {result : EnumSchema}
       (name : String) (method : IR.Application.Method) (path : String)
       (process : Workflow (Shape.field param text .nil) result) (responses : ClosedResponses result)
-      (query : CatalogQuery db (.field param text .nil) row)
+      (query : CatalogQuery db (.field param text .nil) row) (member? : Option String := none)
   /-- Admit a flat JSON request under a separate text identity and expose one
   read-only polling route. The HTTP profile accepts nonblank text and signed
   32-bit integers. Lowering evaluates the projection once per result case.
@@ -1117,6 +1444,9 @@ structure HttpHandler (method : IR.Application.Method) where
   /-- Specialize the operation to a named route. -/
   bind : String → String → Responses → Endpoint
 
+instance : Coe Storage.StreamView (HttpHandler .get) :=
+  ⟨fun v => ⟨Unit, fun name path _ => .streamGet name path v⟩⟩
+
 instance : Coe Storage.Materialization (HttpHandler .get) :=
   ⟨fun v => ⟨Unit, fun name path _ => .materialized name path v⟩⟩
 
@@ -1140,6 +1470,17 @@ route. The linker checks read-only execution for every GET branch. -/
 def HttpHandler.transaction (process : Workflow (Shape.field param text .nil) result)
     (query : CatalogQuery db (.field param text .nil) row) : HttpHandler method :=
   ⟨ClosedResponses result, fun name path codes => .transaction name method path process codes query⟩
+
+/-- Present a service action with the command body and rejection format chosen here. -/
+def HttpHandler.invoke (op : Service.Action root cmd result event) (input : HttpInput cmd)
+    (errors : ErrorBody := .code) : HttpHandler .post :=
+  ⟨ClosedResponses result, fun name path codes =>
+    .action name path op.command input codes op.query errors (some op.id)⟩
+
+/-- Present an atomic operation. The GET binding additionally requires a read-only process. -/
+def HttpHandler.atomic (op : Service.Transaction param result db row) : HttpHandler method :=
+  ⟨ClosedResponses result, fun name path codes =>
+    .transaction name method path op.process codes op.query (some op.id)⟩
 
 /-- Bind an ordered view with optional endpoint-specific limits. -/
 def HttpHandler.view {query : CatalogQuery db (.field param text .nil) result}
@@ -1193,6 +1534,9 @@ structure Application where
   queries : List CatalogQuery.Packed := []
   /-- Named control-flow trees over the operation catalog. -/
   workflows : List Workflow.Packed := []
+  /-- Optional explicit operation boundary shared by all program transports.
+  Without it existing direct bindings continue to select their definitions. -/
+  service? : Option Service := none
   /-- Defaults inherited independently by every API in this application. -/
   defaults : ApiDefaults := {}
   /-- Ordered API declarations sharing one dispatch namespace. -/

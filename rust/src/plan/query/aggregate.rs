@@ -25,7 +25,7 @@ pub(super) struct Plan<'a> {
 
 fn grouped(n: &Prepared) -> bool {
     match n {
-        Node::Group(..) => true,
+        Node::Join(..) | Node::SumOver(..) | Node::Group(..) => true,
         Node::Page(x, _) | Node::Filter(x, _) | Node::Project(x, _) => grouped(x),
         Node::LeftJoin(_, x, y, ..) | Node::Bind(_, x, y, ..) => grouped(x) || grouped(y),
         Node::Scan(_) => false,
@@ -190,6 +190,11 @@ impl Resolve<'_> {
         let input = format!("{path}.input");
         match n {
             Page(x, _) if path == "root" => self.visit(x, &input, fields, params),
+            Join(..) | SumOver(..) => Err(reject(
+                RejectionCode::AggregateExpression,
+                path,
+                "requires a window-capable relational binding",
+            )),
             Page(..) => Err(placement::unsupported_page(path)),
             Scan(_) => Err(reject(
                 RejectionCode::AggregateScope,

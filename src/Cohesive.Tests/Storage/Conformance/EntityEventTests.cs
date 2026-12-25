@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Postgres;
 using Cohesive.Execution;
+using Cohesive.Model.Expressions;
 using Cohesive.Storage;
 using Cohesive.Relations.Authoring;
 using Cohesive.Tests.Postgres;
@@ -461,6 +462,25 @@ public sealed class EntityEventTests
             Assert.Equal(rows, await restart.ReadEventsAsync(history, "a"));
             var recovered = await restart.Repository(Entity).TryGetEntity<Item>(Context, "x", new(partitionKey: "a"));
             Assert.Equal(13, recovered!.Units);
+
+            // Original units are 5, 8 and 13. Reading the reporting default as a
+            // historical write would yield 12 at the final position.
+            var plan = Expr.Gt(Expr.Field("Units"), Expr.Const(12)).Differentiate();
+            var points = await restart.ReadProjectionHistoryAsync(fresh, "a", "x", plan, 3);
+            Assert.Equal([1L, 2L, 3L], points.Select(p => p.Position));
+            Assert.Equal([false, false, true], points.Select(p => p.Value.GetBoolean()));
+            Assert.IsType<ObservationChange.Replace>(points[0].Change);
+            Assert.IsType<ObservationChange.Unchanged>(points[1].Change);
+            Assert.Equal(points[2].Value, ObservationValue.Changes.Apply(points[1].Value, points[2].Change));
+            Assert.Empty(await restart.ReadProjectionHistoryAsync(fresh, "b", "x", plan));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => restart.ReadProjectionHistoryAsync(fresh, "a", "x", plan, 2));
+            Assert.Throws<InvalidOperationException>(() => { _ = restart.ReadProjectionHistoryAsync(original, "a", "x", plan); });
+            var invalid = Expr.Div(Expr.Const(1), Expr.Sub(Expr.Field("Units"), Expr.Const(8))).Differentiate();
+            await Assert.ThrowsAsync<PortableExpressionEvaluationException>(() =>
+                restart.ReadProjectionHistoryAsync(fresh, "a", "x", invalid));
+            await Execute($"BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM {table}__events WHERE position=2; COMMIT");
+            await Assert.ThrowsAsync<EntityStreamIntegrityException>(() =>
+                restart.ReadProjectionHistoryAsync(fresh, "a", "x", plan));
         }
         finally
         {

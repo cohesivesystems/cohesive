@@ -62,6 +62,10 @@ public sealed record IngestionPublicationReceipt(string PublicationId, string Co
 public sealed record IngestionLedgerAdvance(IngestionLedgerAddress Address, ExecutionDefinitionReference Definition,
     long ExpectedRevision, IngestionPosition Position, IngestionPublicationReceipt Publication)
 {
+    /// <summary>Explicit control entry. Publication identifies the migration, not a delivered page.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestionCommandChange? Migration { get; init; }
+
     /// <summary>Ordered record isolation policy, absent on consumers without isolation.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IngestionIsolationPolicy? Isolation { get; init; }

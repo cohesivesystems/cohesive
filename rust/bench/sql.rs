@@ -80,6 +80,7 @@ fn demand() -> Select {
 
 fn edit() -> Mutation {
     Mutation::Update {
+        returning: vec![],
         table: Table::new("loads").in_schema("main").alias("t"),
         set: vec![
             ("lane".into(), param("lane")),

@@ -4,4 +4,4 @@ open scoped Cohesive.ExpressionSyntax
 
 def main : IO Unit :=
   (Benchmark.partitioned "fulfillment/by-scope-sku"
-    (.pair (.field (path% partition)) (.field (path% sku)))).exportVerified
+    (fun item => { scope := item.partition, sku := item.sku })).exportVerified
