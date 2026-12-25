@@ -1,6 +1,7 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Identity;
 using Cohesive.Model.Serialization;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
@@ -43,6 +44,7 @@ public sealed class ServiceEphemeralProcessBinding : ServiceBinding
 
     /// <summary>Prepared canonical execution; contains no invocation state.</summary>
     public EphemeralProcessExecutor Executor { get; }
+    internal bool RequiresActor { get; init; }
     /// <summary>Host-associated authority; logical tenant is supplied by invocation admission.</summary>
     public string Authority { get; }
     /// <summary>Optional exact deterministic classifier of the successful public output.</summary>
@@ -88,6 +90,9 @@ public sealed partial class ServiceRuntime
                 operation.Process, binding.AtomicScope).ConfigureAwait(false);
             if (invocation is null)
                 return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "The caller is not authorized to invoke this operation.");
+            if (binding.RequiresActor && (!input.TryGetField(FieldPath.FromField(nameof(IActorCommand.Actor)), out var actor)
+                || actor.Kind != ObservationValueKind.String || actor.GetString() != context.GetIdentityContextOrDefault()?.Actor.Id))
+                return Reject(ApiResultKind.Forbidden, "services.authorization.actorMismatch", "Expected the authenticated actor.");
             evidence.Record("authorityAdmitted");
             var materialized = PortableValue.Concrete(binding.Executor.Plan.Definition.Input, input);
             if (!PortableExecutionValidator.Validate(materialized, binding.Executor.Plan.ValidationContext.ShapeGraph).IsValid)
@@ -124,6 +129,15 @@ public sealed partial class ServiceRuntime
                 if (rejection is not null) return rejection;
             }
             return new(kind, execution, decision.Diagnostics, evidence.Complete(kind));
+        }
+        catch (EphemeralProcessExecutionException exception) when (binding.AtomicScope is not null
+            && exception.InnerException is Cohesive.Identity.MembershipUnavailableException)
+        {
+            throw new Cohesive.Identity.MembershipUnavailableException(exception.InnerException);
+        }
+        catch (Cohesive.Identity.MembershipDeniedException) when (binding.AtomicScope is not null)
+        {
+            return Reject(ApiResultKind.Forbidden, "services.authorization.denied", "Current membership denied admission.");
         }
         catch (EphemeralProcessExecutionException exception) when (binding.AtomicScope is not null
             && exception.InnerException is UnauthorizedAccessException)

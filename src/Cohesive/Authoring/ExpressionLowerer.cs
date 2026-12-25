@@ -1916,7 +1916,7 @@ public sealed class ExpressionLowerer
         return actual == field ? field : null;
     }
 
-    static bool TryVerifyDirectConstructorProjection(
+    internal static bool TryVerifyDirectConstructorProjection(
         ConstructorInfo constructor,
         ImmutableArray<PropertyInfo> members,
         out string reason)

@@ -3,13 +3,22 @@
 Author typed source through the domain's authoring API. Lowering produces canonical domain documents;
 these documents are derived artifacts and must not be edited. Inspect source references to locate the owner.
 
+Use `learn(example: "Subjects")` for just the service binding or `learn(example: "AddCohesiveServices")`
+for the registration. Example names are case-insensitive. A topic preview lists its available snippets.
+An optional topic must match the example. Use search and full-guide requests separately.
+
+Use `workspace(kind: "transition")` to see only transitions. Match the exported kind exactly.
+Follow `nextOffset` with the same kind. The page total counts matches, while capability counts
+still cover the entire export. An absent kind returns an empty page.
+
 Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
 The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
-For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
-entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+For an HTTP provider, use `learn(example: "Request")` for typed outcomes and
+`learn(example: "BindIdempotentJson")` for transport. For durable delivery from an entity,
+use `learn(example: "RequestEffect")` for the declaration and `learn(example: "DeliverFrom")`
+for worker binding. Request the full `entity-delivery` guide to run a lost-reply demo.
 An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `workspace` to discover exported scope and retain its snapshotId. Use `resolve` to find identities and

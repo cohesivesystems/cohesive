@@ -78,15 +78,90 @@ internal sealed class SdkLookup
         return new([.. page.Select(Describe)], matches.Length,
             offset < matches.Length - page.Length ? offset + page.Length : null, current.Libraries.Count,
             [.. Related(page, name).Select(Describe)],
-            offset == 0 && page.Any(hit => SuggestService(hit.Library.Pin.Id, hit.Member)) ? SdkCatalog.ServiceHint : null);
+            offset == 0 ? Guidance(current, owner, name, page) : null);
+    }
+
+    static readonly Lazy<string> Rollback = new(() =>
+        "Atomic rollback: if Confirm refuses, Transition aborts both writes. Check IsTransitionRejected before RequireResult(). " +
+        "TryTransition exposes refusal as data. Returning normally commits the earlier reservation. " +
+        "See cohesive learn atomic-service for a TryTransition example. Runnable PostgreSQL test: AtomicRollbackTests.\n" +
+        SdkCatalog.Excerpt(SdkCatalog.Read("AtomicRollback.cs"), "Rollback"));
+
+    static string? Guidance(Catalog catalog, string? owner, string name, (Library Library, ISymbol Member)[] page)
+    {
+        const string source = "For q.Source(domainEntity), add using Cohesive.Transitions.Authoring; " +
+            "to bring the DomainEntity<T> overload into scope.";
+        if (page.Any(hit => hit.Library.Pin.Id == "Cohesive.Transitions" &&
+            hit.Member is IMethodSymbol { Name: "Source", ContainingType.Name: "DomainModelDsl" }))
+            return source;
+        const string post = "Run cohesive learn atomic-post for a compact Process.Atomic example with " +
+            "ProcessQuery.Match, PrepareAtomic and MapAtomicPost. " + source;
+        if (page.Any(hit => (hit.Library.Pin.Id, hit.Member.Name) is
+            ("Cohesive.Processes", "Atomic" or "Process" or "ProcessContext") or
+            ("Cohesive.Adapters.Postgres.Services", "PrepareAtomic") or
+            ("Cohesive.Adapters.AspNet", "MapAtomicPost" or "AtomicHttpResponses")))
+            return post;
+
+        if ((owner is null or "ProcessQuery" or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessQuery"
+                or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "processquery" or "query" or "exactlyone" or "match" or "cardinality") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessQuery") is { } query &&
+                HasMethod(query, "Match")))
+            return post + " ProcessQuery.Match distinguishes missing and ambiguous rows. ExactlyOne aborts on either. " +
+                "Use an unpaged filtered array query without OrderBy or Take. Check before writing. " +
+                "Declare StockMatch = ProcessQuery.Match(matches, new(\"1\"), maximumBytes: 4096). " +
+                "PostgreSQL example from AtomicLambdaTests:\n" +
+                SdkCatalog.Excerpt(SdkCatalog.Read("AtomicMatch.cs"), "Match");
+
+        var service = page.Select(hit => ServiceGuidance(hit.Library.Pin.Id, hit.Member)).FirstOrDefault(hint => hint is not null);
+        // Concept searches can have zero hits. Keep the metadata counts exact and verify both APIs first.
+        if ((owner is null or "ProcessContext" or "Cohesive.Processes.Authoring.ProcessContext") &&
+            (name.ToLowerInvariant() is "abort" or "abortatomic" or "rollback" or "trytransition" or "transition") &&
+            catalog.Libraries.Any(l => l.Pin.Id == "Cohesive.Processes" &&
+                catalog.Compilation.GetAssemblyOrModuleSymbol(l.Metadata) is IAssemblySymbol assembly &&
+                assembly.GetTypeByMetadataName("Cohesive.Processes.Authoring.ProcessContext") is { } context &&
+                HasMethod(context, "Transition") && HasMethod(context, "TryTransition")))
+            return service is null ? Rollback.Value : service + "\n" + Rollback.Value;
+
+        return service;
+
+        static bool HasMethod(INamedTypeSymbol type, string method) =>
+            type.GetMembers(method).Any(m => m is IMethodSymbol { DeclaredAccessibility: Accessibility.Public });
     }
 
     // Suggest the service only on verified hits, never on arbitrary query text or later pages.
+    static string? ServiceGuidance(string package, ISymbol member)
+    {
+        if ((package, member.Name) is
+            ("Cohesive.Adapters.AspNet", "UseStartupReadiness" or "StartupReadPolicy" or "AllowDuringStartup") or
+            ("Cohesive.Adapters.Postgres", "IsPostgresPartitionReady") or
+            ("Cohesive.Adapters.Postgres.Integrations", "IsSchemaValidated" or "RetryTransientStartup"))
+            return $"See cohesive snippet UseStartupReadiness. {SdkCatalog.FindExample("UseStartupReadiness").Guidance}";
+        if (package == "Cohesive.Processes" && member.ContainingType?.Name == "ProcessContext"
+            && member.Name is "Transition" or "TryTransition" or "PointRead")
+            return $"{SdkCatalog.ServiceHint} {SdkCatalog.FindExample(member.Name).Guidance}";
+        if ((package, member.ContainingType?.Name, member.Name) is
+            ("Cohesive.Adapters.AspNet", "ServiceApiDependencyInjection", "AddCohesiveServices") or
+            ("Cohesive.Adapters.Postgres", _, "PostgresPersistenceRegistration" or "PostgresPersistenceBindings") or
+            ("Cohesive.Adapters.Postgres", "PostgresPersistenceBindings", "Bind" or "Entity") or
+            ("Cohesive.Adapters.Postgres", "PostgresPartitionServiceExtensions", "AddPostgresPartition") or
+            ("Cohesive.Adapters.Postgres", "PostgresPartitionInitialization", "Ensure") or
+            ("Cohesive.Adapters.Postgres", "PostgresPersistenceRegistration", "InitializePartitionAsync" or "ValidatePartitionRowAsync") or
+            ("Cohesive.Processes", "ProcessContext", "RequireValue"))
+            return $"See cohesive snippet AddPostgresPartition (atomic-service). {SdkCatalog.FindExample("AddPostgresPartition").Guidance}";
+        return SuggestService(package, member) ? SdkCatalog.ServiceHint : null;
+    }
+
     static bool SuggestService(string package, ISymbol member) => (package, member.Name) switch
     {
         ("Cohesive.Integrations", "BindIdempotentJson" or "RequestEffect") => true,
         ("Cohesive.Adapters.Postgres.Integrations", "DeliverFrom") => true,
         ("Cohesive.Transitions", "Requires" or "CreatesFrom") => true,
+        ("Cohesive.Adapters.Postgres.Services", "PostgresMembershipDirectory") => true,
+        ("Cohesive.Api.Execution", "ParticipantGrant" or "IActorCommand" or "IdentityServiceInvocationAuthorization") => true,
+        ("Cohesive.Api.Execution", "Get" or "GetMany" or "Post" or "PostAs") => member.ContainingType?.Name == "ServiceSubjectBuilder",
         ("Cohesive.Adapters.Postgres", "InTransactionAsync" or "PrepareTransition" or "PostgresLocalTransaction") => true,
         ("Cohesive.Adapters.Postgres", "ApplyAsync") => member.ContainingType?.Name == "PostgresLocalTransition",
         _ => false
@@ -118,6 +193,8 @@ internal sealed class SdkLookup
     static bool Sibling(string left, string right)
     {
         var (stem, longer) = left.Length <= right.Length ? (left, right) : (right, left);
+        if (longer.StartsWith("Try", StringComparison.Ordinal) && longer.AsSpan(3).SequenceEqual(stem))
+            return true;
         if (stem.Length == longer.Length || !longer.StartsWith(stem, StringComparison.Ordinal))
             return false;
         return char.IsUpper(longer[stem.Length]) || longer.AsSpan(stem.Length).SequenceEqual("s");

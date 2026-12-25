@@ -3,6 +3,7 @@ using Cohesive.Adapters.Postgres;
 using Cohesive.Relations.Authoring;
 using Npgsql;
 
+#region GroupBy
 var query = RelationQuery.Expression();
 var site = query.Parameter<int>("site");
 var meters = query.Source<Meter>().Where(m => m.Site == site.Value);
@@ -20,7 +21,9 @@ var qualified = channelTotals.LeftJoin(query.Source<ChannelRule>(),
     .Where(g => g.All(c => c.Covered))
     .Select(g => new QualifiedMeter(g.Key))
     .BuildArrayQuery(new("meter/qualified"), new("QualifiedMeters"), site);
+#endregion GroupBy
 
+#region ReadTable
 var tables = PostgresPersistenceBindings.Define(new("telemetry"), db =>
 {
     db.ReadTable<Meter>("meter", t => t.Identity(m => m.Id));
@@ -37,12 +40,15 @@ var tables = PostgresPersistenceBindings.Define(new("telemetry"), db =>
         .Column(r => r.Channel, channel)
         .Column(r => r.Maximum, new(numericDomain: new(9, 0, "numeric(9,0)", "channel_rule.maximum"))));
 });
+#endregion ReadTable
 
+#region ReadAsync
 await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("METER_DATABASE")
     ?? throw new InvalidOperationException("Set METER_DATABASE to the writer's database connection string."));
 var reader = tables.Bind(database, authority: "telemetry").Query(qualified, maximumRows: 100, maximumBytes: 65536);
 var rows = await reader.ReadAsync(int.Parse(args.Single()));
 Console.WriteLine(JsonSerializer.Serialize(rows.OrderBy(r => r.MeterId)));
+#endregion ReadAsync
 
 record Meter(int Id, int Site);
 record Reading(int Id, int MeterId, string Channel, decimal Units);

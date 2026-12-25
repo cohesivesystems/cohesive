@@ -6,6 +6,30 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresSqlConstructionTests
 {
     [Fact]
+    public void Shared_constants_use_expression_identity_and_statement_local_slots()
+    {
+        var shared = SqlExpression.SharedConstant("tenant");
+        var ordinary = SqlExpression.Constant("tenant");
+        var query = new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+            .Select(ordinary, "first")
+            .Select(shared, "second")
+            .Select(SqlExpression.SharedConstant("tenant"), "third")
+            .Select(shared, "repeat")
+            .Select(ordinary, "fourth")
+            .Select(SqlExpression.JoinPresence, "present")
+            .BuildQuery();
+        var template = query.ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.Equal(4, template.Parameters.Length);
+        Assert.Contains("$2 AS \"repeat\"", template.Text);
+        Assert.Contains("$4 AS \"fourth\"", template.Text);
+        Assert.DoesNotContain("tenant", template.Text);
+        var next = new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+            .Select(shared, "only").BuildQuery().ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.Single(next.Parameters);
+        Assert.Contains("$1 AS \"only\"", next.Text);
+    }
+
+    [Fact]
     public void Lookup_flattening_requires_a_marker_and_an_unfiltered_unique_right_source()
     {
         static SqlExpression Equal(SqlExpression left, SqlExpression right) =>
@@ -31,6 +55,102 @@ public sealed class PostgresSqlConstructionTests
         Assert.Null(Lookup(Children("p")).FlattenLookup(1));
         Assert.Null(Lookup(Children(), "parent").FlattenLookup(1));
         Assert.Null(Lookup(Children()).FlattenLookup(2));
+    }
+
+    static SqlSelectQuery MarkerLookup(SqlExpression predicate, bool filtered = false)
+    {
+        var children = new SqlSelectBuilder(new SqlQualifiedTable("children"), "c")
+            .Select(SqlExpression.Column("c", "owner"), "parent")
+            .Select(SqlExpression.Column("c", "value"), "payload")
+            .Select(SqlExpression.JoinPresence, "present");
+        if (filtered) children.Where(SqlExpression.IsNotNull(SqlExpression.Column("c", "value")));
+        return new SqlSelectBuilder(new SqlQualifiedTable("parents"), "p")
+            .Join(children.BuildQuery(), "lines", SqlJoinKind.Left, predicate)
+            .Select(SqlExpression.Column("p", "id"), "parent")
+            .Select(SqlExpression.Column("lines", "payload"), "item")
+            .Select(SqlExpression.Column("lines", "present"), "marker").BuildQuery();
+    }
+
+    [Fact]
+    public void Only_a_mandatory_ordinal_comparison_can_supply_the_leading_field()
+    {
+        var key = SqlExpression.Column("o", "id");
+        var tenant = SqlExpression.Column("o", "tenant");
+        var parameter = SqlExpression.RuntimeParameter("order");
+        var left = SqlExpression.Collate(key, "C");
+        var right = SqlExpression.Collate(parameter, "C");
+        var match = SqlExpression.Binary(SqlBinaryOperator.Equal, left, right);
+        var prefilter = SqlExpression.Binary(SqlBinaryOperator.Equal, key, parameter);
+        SqlSelectQuery Lookup(SqlExpression filter) =>
+            new SqlSelectBuilder(new SqlQualifiedTable("orders"), "o")
+                .Select(key, "key").Select(tenant, "partition").Where(filter).BuildQuery();
+        var query = Lookup(SqlExpression.Binary(SqlBinaryOperator.And, prefilter, match));
+        var reduced = query.WithoutBoundLeadingText("order", new("C"));
+        Assert.NotNull(reduced);
+        var template = reduced.ToCommandTemplate(PostgresSqlDialect.Instance);
+        Assert.DoesNotContain("AS \"key\"", template.Text);
+        Assert.Contains("AS \"partition\"", template.Text);
+        Assert.True(template.Parameters.SequenceEqual(query.ToCommandTemplate(PostgresSqlDialect.Instance).Parameters));
+        Assert.Null(query.WithoutBoundLeadingText("other", new("C")));
+        Assert.Null(query.WithoutBoundLeadingText("order", new("default")));
+        foreach (var filter in new[]
+        {
+            prefilter,
+            SqlExpression.Binary(SqlBinaryOperator.Or, match, prefilter),
+            SqlExpression.Binary(SqlBinaryOperator.IsNotDistinctFrom, left, right),
+            SqlExpression.Binary(SqlBinaryOperator.Equal, SqlExpression.Collate(tenant, "C"), right)
+        })
+            Assert.Null(Lookup(filter).WithoutBoundLeadingText("order", new("C")));
+    }
+
+    [Fact]
+    public void Folding_keeps_the_original_join_without_a_strict_right_key()
+    {
+        var parent = SqlExpression.Column("p", "id");
+        var child = SqlExpression.Column("lines", "parent");
+        var match = SqlExpression.Binary(SqlBinaryOperator.Equal, parent, child);
+        foreach (var query in new[]
+        {
+            MarkerLookup(match, filtered: true),
+            MarkerLookup(SqlExpression.Binary(SqlBinaryOperator.Equal, parent, parent)),
+            MarkerLookup(SqlExpression.Binary(SqlBinaryOperator.IsNotDistinctFrom, parent, child)),
+            MarkerLookup(SqlExpression.Binary(SqlBinaryOperator.Or, match, SqlExpression.IsNull(child)))
+        })
+            Assert.Same(query, query.FoldLookupJoins());
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Folded_marker_distinguishes_a_null_payload_from_a_missing_match()
+    {
+        var query = MarkerLookup(SqlExpression.Binary(SqlBinaryOperator.Equal,
+            SqlExpression.Column("lines", "parent"), SqlExpression.Column("p", "id")));
+        var folded = query.FoldLookupJoins();
+        Assert.NotSame(query, folded);
+        await using var db = new Npgsql.NpgsqlConnection(
+            Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"));
+        await db.OpenAsync();
+        await using var setup = new Npgsql.NpgsqlCommand("""
+            CREATE TEMP TABLE parents(id int);
+            CREATE TEMP TABLE children(owner int, value text);
+            INSERT INTO parents VALUES (1), (2);
+            INSERT INTO children VALUES (1, NULL), (NULL, 'unrelated');
+            """, db);
+        await setup.ExecuteNonQueryAsync();
+        foreach (var statement in new[] { query, folded })
+        {
+            var sql = statement.ToCommandTemplate(PostgresSqlDialect.Instance).Text;
+            await using var command = new Npgsql.NpgsqlCommand(sql + " ORDER BY 1", db);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1, reader.GetInt32(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.True(reader.GetBoolean(2));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(2, reader.GetInt32(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.True(reader.IsDBNull(2));
+            Assert.False(await reader.ReadAsync());
+        }
     }
 
     [Fact]

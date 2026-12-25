@@ -28,6 +28,28 @@ public sealed class TransitionProbeTests
             });
 
     [Fact]
+    public void OfflineAcceptanceIsIndependentOfBooleanOutcome()
+    {
+        var item = new DomainModelBuilder().Entity<Stock>("test/stock");
+        var take = item.Transition<Request, bool>(new("test/take"), new("1"), t => t
+            .Requires((s, r) => r.Quantity > 0 && r.Quantity <= s.Available, (_, _) => false)
+            .Set(s => s.Available, (s, r) => s.Available - r.Quantity)
+            .Return(false));
+        var probe = TransitionAssurance.Prepare(take);
+        var before = new Stock("widget", 2, 3, false);
+        var applied = probe.Execute(before, new(1, ""), new("apply"));
+        var rejected = probe.Execute(before, new(3, ""), new("reject"));
+        Assert.True(applied.IsAccepted);
+        Assert.Equal(TransitionDecisionKind.Applied, applied.Kind);
+        Assert.False(applied.Outcome);
+        Assert.Equal(1, applied.State.Available);
+        Assert.False(rejected.IsAccepted);
+        Assert.Equal(rejected.Decision.Kind, rejected.Kind);
+        Assert.False(rejected.Outcome);
+        Assert.Equal(before, rejected.State);
+    }
+
+    [Fact]
     public void Sequence_selection_carries_state_through_acceptance_and_rejection()
     {
         var probe = TransitionAssurance.ForSequences<Stock>()

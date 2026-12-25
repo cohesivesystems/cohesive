@@ -4,6 +4,7 @@ using Cohesive.Model;
 using Cohesive.Transitions.Model;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
+using Cohesive.Relations.IR;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.Realization;
 using Cohesive.Transitions.Authoring;
@@ -27,6 +28,22 @@ public sealed partial class PostgresPersistenceRegistration
     /// <summary>Exact immutable mappings from which this native runtime was bound.</summary>
     public PostgresPersistenceBindings Bindings => bindings;
 
+    /// <summary>Check entity mappings on the bound database without creating tables or running preparation callbacks.</summary>
+    /// <remarks>Explicit product schemas retain their full admission rules. Plain repository mappings own
+    /// their mapped columns, observation version and unique key only. Other app or worker columns may coexist.
+    /// Separately validate read tables and optional attachments.</remarks>
+    /// <exception cref="InvalidOperationException">No entity mappings were registered.</exception>
+    /// <exception cref="PostgresSchemaValidationException">The first incompatible table, column or key.</exception>
+    /// <exception cref="Npgsql.NpgsqlException">Catalog access failed.</exception>
+    public Task ValidateMappingsAsync(CancellationToken cancellationToken = default)
+    {
+        if (tables.Count == 0)
+            throw new InvalidOperationException("Register at least one entity to validate its mapping.");
+        return bindings.ProductSchema is { } owned
+            ? owned.ValidateAsync(runtime.DataSource, cancellationToken)
+            : new PostgresEntitySchema(tables, null).ValidateMappingsAsync(runtime.DataSource, cancellationToken);
+    }
+
     /// <summary>Creates a repository from the same entity attachment used by query preparation.</summary>
     /// <typeparam name="T">Canonical entity state type.</typeparam>
     /// <param name="entity">Exact entity handle registered on this persistence binding.</param>
@@ -45,7 +62,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new InvalidOperationException("Register this exact entity before creating its repository.");
-        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory),
+        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory)),
             selectEntityId, selectVersion);
     }
 
@@ -66,7 +83,21 @@ public sealed partial class PostgresPersistenceRegistration
         if (matches.Length != 1)
             throw new InvalidOperationException("Exactly one registered entity mapping must match the observation contract.");
         var attachment = matches[0];
-        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory);
+        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory));
+    }
+
+    /// <summary>Prepare a direct array ending in Take, using its canonical limit as the result row budget.</summary>
+    /// <exception cref="ArgumentException">The query has no terminal page. Supply an explicit maximumRows instead.</exception>
+    public PostgresQueryReader<TInput, TRow[]> Query<TInput, TRow>(RelationQuery<TInput, TRow[]> query,
+        long maximumBytes)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        if (!query.IsDirectRowArray ||
+            query.CompilationRequest.DefinitionDocument.Definition is not QueryDefinition
+                { Results: [RowsQueryResultDefinition result] } definition ||
+            definition.Body.Nodes.Single(node => node.Id == result.Input) is not PageQueryNode page)
+            throw new ArgumentException("End the direct array query with Take or specify maximumRows.", nameof(query));
+        return Query(query, page.Page.Limit, maximumBytes);
     }
 
     /// <summary>Validates and prepares a typed query using the existing static, placement and native compilers.</summary>
@@ -95,7 +126,7 @@ public sealed partial class PostgresPersistenceRegistration
     {
         ArgumentNullException.ThrowIfNull(query);
         var rows = new PostgresQueryRowsReader(bindings.Prepare(query.CompilationRequest), runtime, maximumRows, maximumBytes,
-            temporalSemantics);
+            temporalSemantics, query.ClassifiesMatches);
         return new(this, query, rows);
     }
 
@@ -362,7 +393,7 @@ public sealed class PostgresQueryReader<TInput, TResult> : IRelationQueryReader<
             else
             {
                 if (inferPresence && singleton.PresenceSources.Length == 0) PostgresProjectionEvents.Log.Declined("PresenceInferenceUnavailable");
-                if (flattenJoins && singleton.ParameterCount is null) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
+                if (flattenJoins && !singleton.Flattened) PostgresProjectionEvents.Log.Declined("FlatteningUnavailable");
             }
         }
         var writer = projection?.PrepareJson(singleton: singleton)

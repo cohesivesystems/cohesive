@@ -13,9 +13,11 @@ open scoped Cohesive.TransitionSyntax
 def Order := shape { status : enumeration OrderStatus }
 def Submit := shape { expected : enumeration OrderStatus }
 
-def submitOrder : SingleOperation Order Submit where
-  entity := "Order"
-  operation := "Submit"
+abbrev orderRoot : Binding Order := .external "Order"
+
+def submitOrder : Command orderRoot Submit where
+  id := "Submit"
+  revision := 1
   source := location%
   action := transition {
     require entity.status == cmd.expected else "stale";
@@ -23,10 +25,24 @@ def submitOrder : SingleOperation Order Submit where
     set status := .submitted;
     return "submitted"
   }
+
+def orders := entityModule orderRoot {
   invariant := .lit true
-  post := ⟨"/orders/{id}/submit", [("stale", 409), ("not-draft", 409), ("submitted", 200)]⟩
+  seeds := [("example", row{ status := OrderStatus.member "draft" })]
+  transitions := [submitOrder]
+}
+
+def submitOrderApp : Application where
+  id := "examples/orders"
+  revision := 1
+  partition := "local"
   repository := .atomicEntity
-  seeds := [("example", (OrderStatus.member "draft", ()))]
+  entities := [orders]
+  apis := [{ endpoints := [
+    .decision "submitOrder" "/orders/{id}/submit" submitOrder
+      [("stale", 409), ("not-draft", 409), ("submitted", 200)]] }]
+
+private def submitOrderModel := orders.model submitOrder submitOrderApp.repository
 
 /-- The guard order is observable. Only a matching draft may become submitted. -/
 theorem submit_contract (current expected : Case OrderStatus) :
@@ -42,6 +58,6 @@ def main (args : List String) : IO Unit := do
   if args == ["fixtures"] then
     for status in List.finRange OrderStatus.cases.length do
       for expected in List.finRange OrderStatus.cases.length do
-        IO.println (fixture submitOrder (⟨status⟩, ()) (⟨expected⟩, ())).compress
+        IO.println (submitOrderModel.fixture (⟨status⟩, ()) (⟨expected⟩, ())).compress
   else
-    exportVerified submitOrder
+    submitOrderApp.exportVerified

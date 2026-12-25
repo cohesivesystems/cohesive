@@ -10,6 +10,9 @@ namespace Cohesive.Processes.IR;
 /// <summary>Stable diagnostic codes emitted by <see cref="ProcessDefinitionValidator"/>.</summary>
 public static class ProcessDefinitionDiagnosticCodes
 {
+    /// <summary>Returning rejections requires an atomic scope and no commit receipt.</summary>
+    public const string InvalidRejectionPolicy = "processes.ir.invalidRejectionPolicy";
+
     /// <summary>A required Process IR member is missing.</summary>
     public const string RequiredMemberMissing = "processes.ir.requiredMemberMissing";
 
@@ -269,6 +272,43 @@ public static class ProcessDefinitionValidator
         ArgumentNullException.ThrowIfNull(definition);
         ArgumentNullException.ThrowIfNull(currentDefinition);
         return new ValidationContext(definition, context, currentDefinition).Validate(capture);
+    }
+
+    internal static bool TryGetBooleanConstant(Expr? expression, out bool value)
+    {
+        switch (expression)
+        {
+            case ConstantExpr constant when constant.Value.TryGetBoolean(out value):
+                return true;
+            case LiteralExpr literal when literal.Value.TryGetBoolean(out value):
+                return true;
+            case UnaryExpr { Operator: UnaryOperator.Not } unary
+                when TryGetBooleanConstant(unary.Operand, out var operand):
+                value = !operand;
+                return true;
+            case BinaryExpr { Operator: BinaryOperator.And } binary
+                when TryGetBooleanConstant(binary.Left, out var left):
+                if (!left)
+                {
+                    value = false;
+                    return true;
+                }
+                return TryGetBooleanConstant(binary.Right, out value);
+            case BinaryExpr { Operator: BinaryOperator.Or } binary
+                when TryGetBooleanConstant(binary.Left, out var left):
+                if (left)
+                {
+                    value = true;
+                    return true;
+                }
+                return TryGetBooleanConstant(binary.Right, out value);
+            case ConditionalExpr conditional
+                when TryGetBooleanConstant(conditional.Test, out var test):
+                return TryGetBooleanConstant(test ? conditional.IfTrue : conditional.IfFalse, out value);
+            default:
+                value = false;
+                return false;
+        }
     }
 
     sealed class ValidationContext(
@@ -535,6 +575,10 @@ public static class ProcessDefinitionValidator
 
         void ValidateInvocation(InvokeTransitionProcessNode invocation, string location)
         {
+            if (invocation.ReturnRejection && (definition.AtomicIsolation is null || invocation.Receipt is not null))
+                Error(ProcessDefinitionDiagnosticCodes.InvalidRejectionPolicy,
+                    "Returning a rejection requires an atomic Process without a receipt on this invocation.",
+                    Child(location, "returnRejection"));
             var link = ResolveDefinition(
                 invocation.Transition,
                 ProcessDefinitionLinkKind.Transition,
@@ -3142,7 +3186,20 @@ public static class ProcessDefinitionValidator
                 expectation,
                 ProcessExpressionLanguage.Capabilities,
                 diagnosticLocation: location));
-            diagnostics.AddRange(analysis.Validation.Diagnostics);
+            if (analysis.Validation.Diagnostics.IsEmpty)
+                return;
+
+            // Preserve canonical codes and evidence. A node ID alone rarely identifies a field in authored code.
+            var paths = analysis.FieldUses.Select(use => use.Requirement.Path.ToString()).Distinct(StringComparer.Ordinal);
+            var fields = string.Join(", ", paths);
+            var context = fields.Length == 0 ? owner.Value : $"{owner.Value} ({fields})";
+            foreach (var diagnostic in analysis.Validation.Diagnostics)
+            {
+                var hint = expectedBoolean && expression is FieldExpr && diagnostic.Code == ExprAnalysisDiagnosticCodes.ResultTypeMismatch
+                    ? " For an optional flag, compare with true explicitly (== true) if null should not match. After PointRead, guard the same Entity before accessing the flag or use Entity?.Flag ?? fallback. Null suppression alone does not guarantee presence."
+                    : "";
+                diagnostics.Add(diagnostic with { Message = $"{context}: {diagnostic.Message}{hint}" });
+            }
         }
 
         void ValidateRequestObligationFlow()
@@ -3332,43 +3389,6 @@ public static class ProcessDefinitionValidator
                 result.UnionWith(guaranteed);
             }
             return result;
-        }
-
-        static bool TryGetBooleanConstant(Expr? expression, out bool value)
-        {
-            switch (expression)
-            {
-                case ConstantExpr constant when constant.Value.TryGetBoolean(out value):
-                    return true;
-                case LiteralExpr literal when literal.Value.TryGetBoolean(out value):
-                    return true;
-                case UnaryExpr { Operator: UnaryOperator.Not } unary
-                    when TryGetBooleanConstant(unary.Operand, out var operand):
-                    value = !operand;
-                    return true;
-                case BinaryExpr { Operator: BinaryOperator.And } binary
-                    when TryGetBooleanConstant(binary.Left, out var left):
-                    if (!left)
-                    {
-                        value = false;
-                        return true;
-                    }
-                    return TryGetBooleanConstant(binary.Right, out value);
-                case BinaryExpr { Operator: BinaryOperator.Or } binary
-                    when TryGetBooleanConstant(binary.Left, out var left):
-                    if (left)
-                    {
-                        value = true;
-                        return true;
-                    }
-                    return TryGetBooleanConstant(binary.Right, out value);
-                case ConditionalExpr conditional
-                    when TryGetBooleanConstant(conditional.Test, out var test):
-                    return TryGetBooleanConstant(test ? conditional.IfTrue : conditional.IfFalse, out value);
-                default:
-                    value = false;
-                    return false;
-            }
         }
 
         static bool TryGetConstant(Expr? expression, out ObservationValue value)

@@ -22,12 +22,16 @@ abbrev Scalar.Val : Scalar → Type
   | .enumeration e => Case e
 
 mutual
-  /-- A scalar, an embedded record, or an ordered list of records. -/
+  /-- A scalar, a required or optional record, or an ordered list of records. -/
   inductive Contract where
     /-- A primitive leaf with no child fields. -/
     | scalar (k : Scalar)
+    /-- A projected scalar from a zero-or-one lookup. Absence is explicit JSON null. -/
+    | nullable (k : Scalar)
     /-- A required nested record with the given ordered fields. -/
     | object (fields : Shape)
+    /-- One whole record when present. A missing join partner contributes `none`. -/
+    | optional (fields : Shape)
     /-- An ordered sequence of records with a common element shape. Duplicates are retained. -/
     | collection (element : Shape)
   /-- Ordered schema data, independent of any particular record. -/
@@ -38,11 +42,15 @@ mutual
     | field (name : String) (type : Contract) (rest : Shape)
 end
 
+deriving instance DecidableEq for Contract, Shape
+
 mutual
   /-- Interpret the contract as a Lean type, recursively through records and collections. -/
   abbrev Value : Contract → Type
     | .scalar k => k.Val
+    | .nullable k => Option k.Val
     | .object s => Record s
+    | .optional s => Option (Record s)
     | .collection s => List (Record s)
   /-- A right-nested tuple in field order, terminated by `Unit`. Field names live in the shape. -/
   abbrev Record : Shape → Type
@@ -58,6 +66,12 @@ inductive Path : Shape → Contract → Type where
   | next : Path rest k → Path (.field name h rest) k
   /-- Read a required child object and continue selecting inside its shape. -/
   | down : Path s (.object child) → Path child k → Path s k
+
+/-- Keep field boundaries, including a literal dot inside a label. -/
+def Path.segments : Path s k → List String
+  | .here (name := n) => [n]
+  | .next p => p.segments
+  | .down p q => p.segments ++ q.segments
 
 /-- Read the selected value. A well-typed path into a record needs no runtime name lookup. -/
 def Path.read : Path s k → Record s → Value k
@@ -101,8 +115,8 @@ def Shape.WellFormed : Shape → Prop
   | .nil => True
   | .field n k tail => n ∉ tail.names ∧ tail.WellFormed ∧
     match k with
-    | .scalar _ => True
-    | .object child | .collection child => child.WellFormed
+    | .scalar _ | .nullable _ => True
+    | .object child | .optional child | .collection child => child.WellFormed
 
 /-- Two explicit bindings, used for entity/command and left/right join inputs. -/
 inductive Expr (l r : Shape) : Contract → Type where
@@ -114,6 +128,8 @@ inductive Expr (l r : Shape) : Contract → Type where
   | right : Path r k → Expr l r k
   /-- Compare two values of the same scalar type. -/
   | eq : Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r flag
+  /-- Multiply an integer by a positive constant unit conversion factor. -/
+  | scaleBy : Expr l r integer → Nat → Expr l r integer
   /-- Exact integer addition. Portable transitions must establish intermediate range safety. -/
   | add : Expr l r integer → Expr l r integer → Expr l r integer
   /-- Exact integer subtraction, including negative results. -/
@@ -128,8 +144,8 @@ inductive Expr (l r : Shape) : Contract → Type where
   | get : Path s k → Expr l r (.object s) → Expr l r k
   /-- Construct a new object by replacing one field in the supplied object expression. -/
   | put : Path s k → Expr l r k → Expr l r (.object s) → Expr l r (.object s)
-  /-- Evaluate the predicate and use only the selected Boolean branch. -/
-  | choose : Expr l r flag → Expr l r flag → Expr l r flag → Expr l r flag
+  /-- Evaluate the predicate and use only the selected scalar branch. -/
+  | choose : Expr l r flag → Expr l r (.scalar k) → Expr l r (.scalar k) → Expr l r (.scalar k)
   /-- Conjunction. A false first operand skips the second operand. -/
   | both : Expr l r flag → Expr l r flag → Expr l r flag
 
@@ -146,6 +162,7 @@ def Expr.eval (x : Record l) (y : Record r) : Expr l r k → Value k
   | .left f => f.read x
   | .right f => f.read y
   | .eq a b => Scalar.equal _ (a.eval x y) (b.eval x y)
+  | .scaleBy a n => (a.eval x y : Int) * n
   | .add a b => (a.eval x y : Int) + b.eval x y
   | .sub a b => (a.eval x y : Int) - b.eval x y
   | .le a b => decide ((a.eval x y : Int) ≤ b.eval x y)
@@ -169,6 +186,7 @@ def Expr.subst (whole : Expr l r (.object s))
   | .get p a => .get p (subst whole readLeft readRight a)
   | .put p v a => .put p (subst whole readLeft readRight v) (subst whole readLeft readRight a)
   | .eq a b => .eq (subst whole readLeft readRight a) (subst whole readLeft readRight b)
+  | .scaleBy a n => .scaleBy (subst whole readLeft readRight a) n
   | .add a b => .add (subst whole readLeft readRight a) (subst whole readLeft readRight b)
   | .sub a b => .sub (subst whole readLeft readRight a) (subst whole readLeft readRight b)
   | .le a b => .le (subst whole readLeft readRight a) (subst whole readLeft readRight b)

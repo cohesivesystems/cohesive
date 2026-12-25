@@ -116,7 +116,10 @@ public enum DurableOperationFailurePhase
     PostCallPreCommit = 3,
 
     /// <summary>The target may have committed but no durable acknowledgement exists.</summary>
-    PostCommitPreAcknowledgement = 4
+    PostCommitPreAcknowledgement = 4,
+
+    /// <summary>The host restored a pending Request whose earlier external effects are unknown.</summary>
+    HistoryLoss = 5
 }
 
 /// <summary>Evidence about whether the physical external consequence occurred.</summary>
@@ -191,11 +194,11 @@ public sealed record DurableOperationFailure
                 "A post-call failure cannot claim that the external operation never executed.",
                 nameof(effectEvidence));
         }
-        if (phase == DurableOperationFailurePhase.PostCommitPreAcknowledgement
+        if (phase is DurableOperationFailurePhase.HistoryLoss or DurableOperationFailurePhase.PostCommitPreAcknowledgement
             && effectEvidence != DurableOperationEffectEvidence.Ambiguous)
         {
             throw new ArgumentException(
-                "A post-commit failure without acknowledgement has an ambiguous external consequence.",
+                "A lost history or unacknowledged commit leaves the external consequence ambiguous.",
                 nameof(effectEvidence));
         }
 
@@ -612,7 +615,12 @@ public sealed record DurableOperationAttempt
             case DurableOperationAttemptStage.Resolved when completedAtUtc is null || failure is null:
                 throw new ArgumentException("A resolved attempt retains its prior completion and failure evidence.", nameof(stage));
         }
-        if (stage is DurableOperationAttemptStage.Failed or DurableOperationAttemptStage.Resolved
+        if (failure?.Phase == DurableOperationFailurePhase.HistoryLoss)
+        {
+            if (ordinal != 1 || dispatchedAtUtc is not null || completedAtUtc != claim.ClaimedAtUtc)
+                throw new ArgumentException("History loss requires an initial recovery claim without dispatch.", nameof(failure));
+        }
+        else if (stage is DurableOperationAttemptStage.Failed or DurableOperationAttemptStage.Resolved
             && dispatchedAtUtc is null
             && failure?.Phase != DurableOperationFailurePhase.PreCall)
         {
@@ -620,7 +628,7 @@ public sealed record DurableOperationAttempt
                 "Failure after the pre-call phase requires a persisted dispatch boundary.",
                 nameof(failure));
         }
-        if (stage == DurableOperationAttemptStage.Resolved && dispatchedAtUtc is null)
+        else if (stage == DurableOperationAttemptStage.Resolved && dispatchedAtUtc is null)
         {
             throw new ArgumentException(
                 "A resolved attempt requires its persisted dispatch boundary.",
@@ -1113,6 +1121,17 @@ public sealed record DurableOperationState
             }
             priorReconciliationTime = reconciliation.ObservedAtUtc;
             latestReconciliationByAttempt[reconciliation.AttemptId] = reconciliation.ObservedAtUtc;
+        }
+        if (normalizedAttempts is [{ Failure.Phase: DurableOperationFailurePhase.HistoryLoss } first, ..])
+        {
+            if (binding.ReconciliationTarget is null)
+                throw new ArgumentException("History loss requires a reconciliation target.", nameof(binding));
+            if ((normalizedAttempts.Length > 1 || recoveryRequirement == DurableOperationRecoveryRequirement.Retry)
+                && normalizedReconciliations.LastOrDefault(item => item.AttemptId == first.Claim.AttemptId)
+                    ?.Observation is not DurableOperationConfirmedNotExecuted)
+            {
+                throw new ArgumentException("Dispatch after history loss requires proof of non-execution.", nameof(reconciliations));
+            }
         }
         var latestPriorReconciliation = createdAtUtc;
         foreach (var attempt in normalizedAttempts)
