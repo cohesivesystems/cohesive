@@ -118,7 +118,7 @@ internal static class VenueCapture
             cmd.Parameters.AddWithValue(venue);
             await using var row = await cmd.ExecuteReaderAsync(ct);
             return await row.ReadAsync(ct)
-                ? new PublicationEdit<string>(row.GetString(0), row.GetDateTime(1), row.GetString(2))
+                ? new PublicationEdit<string>(row.GetString(0), row.GetFieldValue<DateTimeOffset>(1), row.GetString(2))
                 : null;
         }
 
