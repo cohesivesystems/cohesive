@@ -9,9 +9,9 @@ def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
   revision := 2
   placements := [
-    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store InventoryItem (.postgres database) (partitionBy := fun item => item.sku),
     store Reservation (.postgres database)
-      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
+      (partitionBy := fun r => { kind := "line", scope := r.partition, id := r.id })]
   processes := .postgres database
   admission := { capacity := 1000 } }
 

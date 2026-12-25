@@ -1,4 +1,4 @@
-import Cohesive.Relations.Catalog
+import Cohesive.Relations.Pagination
 import Cohesive.Relations.Enrichment
 
 namespace Cohesive.Catalog
@@ -11,6 +11,10 @@ inductive QueryError where
   | empty : String → QueryError
   /-- A scalar subquery returned zero or multiple rows. -/
   | cardinality : String → Nat → QueryError
+  /-- Invalid page declaration or non-unique order. -/
+  | invalidPage : String → QueryError
+  /-- The ordered prefix is ambiguous or the key list is invalid. -/
+  | invalidWindow : String → QueryError
   deriving Repr, DecidableEq
 
 /-- Group keys are scalar expressions. Composite keys use several named fields. -/
@@ -116,12 +120,42 @@ private def Observe.apply (name : String) (rows : List (Record s)) :
   | .collect => .ok rows
   | .existsRow => .ok (!rows.isEmpty)
 
+/-- The partition is an equality key. Order keys name a strict prefix.
+A missing order computes the total over the entire partition. -/
+def checkWindow (byKey order : List (PageKey r .nil)) : Except String Unit := do
+  let keys := orderColumns (byKey ++ order)
+  let fields := keys.map (·.field)
+  if fields.eraseDups != fields || keys.any (·.boundary?.isSome) ||
+      byKey.any (fun k => match k with | .number _ d _ | .string _ d _ => d == .desc) then
+    throw "expected distinct window fields without cursor boundaries"
+
+private def sumRows (name : String) (rows : List (Record r)) (value : Path r integer)
+    (byKey order : List (PageKey r .nil)) :
+    Except QueryError (List (Record (.field name integer r))) := do
+  (checkWindow byKey order).mapError QueryError.invalidWindow
+  rows.mapM fun x => do
+    let peers := rows.filter fun y => compareKeys x (.inl y) byKey == .eq
+    if !order.isEmpty && (peers.filter fun y => compareKeys x (.inl y) order == .eq).length != 1 then
+      throw (.invalidWindow name)
+    let frame := if order.isEmpty then peers else
+      peers.filter fun y => compareKeys y (.inl x) order == .lt
+    return (← checked name (frame.foldl (fun n y => n + (value.read y : Int)) 0), x)
+
 /-- Logical query over one catalog. Parameters and result rows have independent
 shapes. Explicit argument projections close every correlated subquery. -/
 inductive Plan (db : Catalog) : Shape → Shape → Type where
   /-- Read only rows in the invocation partition from an exact catalog entry. -/
   | scan (root : Entity s) (slot : Slot root db.entries := by resolveCatalogSlot) :
       Plan db params s.shape
+  /-- Sort by a total key and select an offset or exclusive continuation window. -/
+  | page : Plan db a r → Page (PageKey r a) → Plan db a r
+  /-- Extend each row with a full-partition or strictly preceding sum in input order. -/
+  | sumOver (name : String) (input : Plan db a r) (value : Path r integer)
+      (byKey order : List (PageKey r .nil)) (fresh : name ∉ r.names := by decide) :
+      Plan db a (.field name integer r)
+  /-- Project each matching pair, optionally supplying a left-only projection on a miss. -/
+  | join (left : Plan db a l) (right : Plan db a r) (test : Expr l r flag)
+      (matched : Project l r out) (fallback : Option (Project l .nil out)) : Plan db a out
   /-- Retain matching rows, preserving order and multiplicity. -/
   | filter : Plan db a r → Expr r a flag → Plan db a r
   /-- Compute named result fields from the current row and parameters. -/
@@ -150,6 +184,17 @@ def Plan.eval {db : Catalog} (q : Plan db params result) (snapshot : db.Snapshot
   match q with
   | .scan root slot => .ok <| (slot.path.read snapshot.rows).filter fun x =>
       root.partition.read x == partition
+  | .page input p => do
+    (p.apply (← input.eval snapshot partition args) args).mapError QueryError.invalidPage
+  | .sumOver name input value byKey order _ => do
+    sumRows name (← input.eval snapshot partition args) value byKey order
+  | .join left right test matched fallback => do
+    let xs ← left.eval snapshot partition args
+    let ys ← right.eval snapshot partition args
+    return xs.flatMap fun x =>
+      match test.matchingRows ys x with
+      | [] => fallback.toList.map fun f => f.eval x ()
+      | hits => hits.map fun y => matched.eval x y
   | .filter input pred => do
     return (← input.eval snapshot partition args).filter fun x => pred.eval x args
   | .project input proj => do

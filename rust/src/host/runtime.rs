@@ -318,7 +318,10 @@ impl Live {
                     .lookup(op.root, &id)?
                     .ok_or_else(|| problem(ProblemCode::UnknownEntity))?;
                 let row = entry.read().map_err(|_| unavailable(UNAVAILABLE))?;
-                Ok((Status::OK, json!(q.project(&row))))
+                Ok((
+                    Status::OK,
+                    json!(q.project(&row).map_err(|_| unavailable(UNAVAILABLE))?),
+                ))
             }
             Action::Command(plan) => {
                 let projection = http
@@ -358,7 +361,10 @@ impl Live {
                         let Action::Query(read) = &self.app.ops[query].action else {
                             unreachable!("linked projection")
                         };
-                        json!(read.project(&decision.after))
+                        json!(
+                            read.project(&decision.after)
+                                .map_err(|_| unavailable(UNAVAILABLE))?
+                        )
                     }
                     Projection::Row(_) => json!(Rejection {
                         code: decision.outcome().into()
@@ -457,12 +463,7 @@ async fn request(
             Ok(value) => Some(value),
             Err(e) => return reply(detail(ProblemCode::MalformedRequest, e.to_string())),
         },
-        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => {
-            return reply(problem(ProblemCode::BodyTooLarge));
-        }
-        Err(_) => {
-            return reply(problem(ProblemCode::UnreadableBody));
-        }
+        Err(e) => return reply(problem(http::body_problem(e))),
     };
     reply(
         live.dispatch(

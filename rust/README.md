@@ -4,7 +4,109 @@
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
 or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
-adds a custom HTTP adapter and PostgreSQL process-step receipts.
+uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
+See the [Rust engineering notes](QUALITY.md) for build profiles, command
+handling and reproducible performance checks.
+To inspect or run a [pure row computation](../lean/design/Interactions.md#run-a-computation-without-a-channel)
+without a database, export it with `cohesive computation ENTRY FILE` and
+use `cohesive-runtime computation FILE explain` or pipe one row to
+`cohesive-runtime computation FILE eval`. For a [keyed scan](../lean/design/Interactions.md#accumulate-state-by-key)
+use `cohesive-runtime computation FILE step` with an input and the previous
+checkpoint for its key. Durable flows keep that checkpoint in PostgreSQL.
+For [event-time windows](../lean/design/Interactions.md#window-a-scan-by-event-time)
+use `cohesive-runtime computation FILE timeline` with an array of distinct
+inputs and explicit watermark advances. The [PostgreSQL host](RECOVERY.md#advance-an-event-time-watermark)
+commits progress and state eviction atomically for each subscriber.
+
+For a [multiparty conversation](RECOVERY.md#run-a-durable-conversation),
+compile a Lean deployment with `cohesive protocol ENTRY FILE`. The Rust
+host serializes competing decisions and reconstructs each participant’s
+available actions and messages on SQLite or PostgreSQL.
+[Independent participants](RECOVERY.md#run-a-participant-over-http) can stage
+a send offline and synchronize through a role-scoped HTTP exchange.
+An [application-owned participant](RECOVERY.md#commit-an-offer-and-schedule-review)
+can commit its inbox, private command decisions and workflow admissions
+in one local PostgreSQL transaction.
+
+For an ordered collection with optional lookups, compile a
+[rooted mapping](../lean/design/Storage.md#map-one-finite-snapshot) with
+`cohesive mapping ENTRY FILE`. The command `cohesive-runtime mapping FILE`
+reads one complete JSON snapshot per line. For [paged PostgreSQL publication](../lean/design/Storage.md#publish-a-rooted-projection-in-postgresql),
+use `mapping-backfill` to prepare, rebuild and read a named view.
+Inspect [recovery progress](../lean/design/Storage.md#inspect-and-resume-an-interrupted-build)
+with `mapping-backfill FILE status NAME`. Reissue `build NAME SIZE` on
+stable inputs to resume a private generation from its committed cursor.
+The [provider schedule](../lean/design/Storage.md#batching-and-concurrent-reads)
+batches ready tables and can overlap independent MongoDB reads with
+`concurrentReads`. Inspect `rounds` with `mapping-backfill FILE explain`.
+For [incremental maintenance](../lean/design/Storage.md#refresh-a-published-rooted-projection),
+`mapping-backfill FILE impact` explains a logical change from stdin and
+`mapping-backfill FILE apply NAME SIZE` refreshes the affected owners atomically.
+For [optional lookup changes](../lean/design/Storage.md#reverse-lookup-changes)
+the published index also tracks requests for missing targets. Run `init`
+and rebuild legacy lookup views before sending changes.
+[Dependency placement](../lean/design/Storage.md#choosing-how-to-find-owners)
+can group requests by root or use indexed PostgreSQL references when
+the operator guarantees reliable delivery of both owner images. Inspect
+candidate queries with `explain` and pinned source inputs with `status`.
+The `databases` feature supports [PostgreSQL lookups](../lean/design/Storage.md#combine-postgresql-and-mongodb-lookups)
+on roots and children. Null references produce no request or dependency.
+Build with `--features mongodb` to [enrich a child collection](../lean/design/Storage.md#enrich-a-child-collection-from-mongodb)
+from a separate MongoDB database during a PostgreSQL rebuild or refresh.
+For [chained lookups](../lean/design/Storage.md#follow-optional-paths-across-stores),
+only matched rows supply downstream keys. The host keeps every requesting root
+for refresh, including requests for missing targets.
+For [live SQLite mappings](../lean/design/Storage.md#filter-a-lookup-across-sqlite-databases),
+use `mapping-explain FILE` to inspect snapshot boundaries and local evaluation,
+then `mapping-live FILE` to send one argument object per line. The latter
+requires the databases feature. With that feature, use `mapping-serve FILE`
+to [serve the declared GET](../lean/design/Storage.md#publish-a-paged-get)
+over the same read-only drivers. For [single-row edits](../lean/design/Storage.md#update-one-existing-row)
+use a separate `mapping-update` artifact and a writable file binding. [Cursor GETs](../lean/design/Storage.md#cursor-gets)
+require a signing key. See [relational pagination](../lean/design/Storage.md#relational-pagination)
+for ordered windows and placement limits. For live PostgreSQL data, see
+[ranked picking](../lean/design/Storage.md#read-a-ranked-page-from-live-tables).
+
+To compute a complete relation or ordered prefix per typed key without an HTTP
+route, use [keyed materializations](../lean/design/Storage.md#materialize-a-relation-per-key).
+With the databases feature, run `cohesive keyed Examples/Keyed.lean /tmp/open-lines.cohesive`
+from `lean/`. Use `KeyedEvaluator::bind` for a standalone artifact or
+`PostgresDeployment::bind_keyed` for a deployment. Both accept evidence from
+the snapshot provider. The existing `PageSchedule` can drive either evaluator.
+For a deployment with [several publications](../lean/design/Storage.md#typed-keys-and-multiple-publications),
+use `bind_materialization(id, revision, observed, online)` on the same deployment
+for each result. Call `project_key(partition, json!({"site":"X", "rank":7}), rows)`
+with the exact named arguments. A `PageSource<serde_json::Value>` and its
+`PageWriter` can pass that object through the shared scheduler. The default
+key type remains `String` for existing adapters.
+
+Run the adapter conformance test after `lake build` in `lean/` with
+`cargo test --locked --features databases --test keyed -- --ignored` in `rust/`.
+
+To repeat the [worker restart test](src/host/postgres/cutover.rs), use a
+fresh **disposable** PostgreSQL 17 database and Elasticsearch 9.0.3 instance.
+It creates tables and three indexes, restarts without a router, holds one
+publication lease across a move, checks independent progress and disables
+one capture trigger to verify restart refusal. Set `KEYED_POSTGRES` to the database
+URL and `KEYED_ELASTIC_PORT` to the loopback port. From `rust/` run
+
+```sh
+export KEYED_WORKER="$(mktemp)"
+(cd ../lean && lake env lean Tests/Keyed.lean) |
+  jq -c 'select(.infrastructure.keyedPublications != null)' > "$KEYED_WORKER"
+cargo test --locked --features databases --lib live_keyed_worker -- --ignored
+```
+
+With `--features databases`, both `cohesive` and `cohesive-runtime` accept
+`seed DEPLOYMENT FILE`, [`import DEPLOYMENT FILE`](examples/fulfillment/README.md#write-to-an-installed-store),
+[`recommend-indexes DEPLOYMENT [OBSERVATIONS]`](../lean/design/Storage.md#review-missing-indexes-before-deployment),
+`prepare-indexes DEPLOYMENT`, `inspect-infra DEPLOYMENT` and `serve DEPLOYMENT`.
+Index recommendations use the compiled deployment offline. Provisioning and
+live schema inspection remain separate commands.
+See the [fresh-store example](examples/fulfillment/README.md#run-the-service)
+for resource names and the offline setup gate.
+
+See [transactional query materialization](PUBLICATION.md) for a persisted GET backed by a PostgreSQL trigger and the operator repair command.
 
 ## Runtime layout
 
@@ -90,6 +192,9 @@ producer. Source locations refer to the export declaration.
   Input decoding and intermediate rows still materialize in memory. Use
   bounded local fixtures. The memory runner provides no byte limit, HTTP
   route or browser query binding.
+
+For adapter authors, see [SQL construction](SQL.md) for typed statements,
+dialect checks and parameter binding.
 
 See [Inspect query placement](PLACEMENT.md) to compare the same artifact
 under memory, PostgreSQL and bounded mixed policies before reading any rows.
@@ -342,6 +447,15 @@ The host rejects
 HTTP and volatile JSON Lines serving for this profile.
 
 ### Scheduled process journal
+
+The [PostgreSQL schedule adapter](SCHEDULE.md) adds shared work discovery,
+expiring worker leases and deadline polling to this same shipping profile.
+[Effect handlers](SCHEDULE.md#generate-handler-interfaces) share a worker
+API across scheduled requests, publications, compensation and opt-in
+PostgreSQL delivery of named transition events. Generate handlers with
+`cohesive effect-types rust|typescript FILE`.
+
+The following commands use the local Unix journal.
 
 On Unix, `cohesive schedule ENTRY FILE.cohesive` and
 `cohesive-runtime resume FILE.cohesive DIR INSTANCE` provide a separate
@@ -893,6 +1007,83 @@ const candidate = local.preview(snapshot, command);
 const committed = await app.invoke(location.origin, "ready", command);
 ```
 
+For repeated local previews, pin the before-state once and send only commands.
+
+```ts
+const handle = local.pin(snapshot);
+try {
+  const full = handle.preview(command);
+  const { changes, ...decision } = handle.previewDelta(command);
+  const rebuilt = { ...decision, after: { ...snapshot, ...changes } };
+} finally {
+  handle.dispose();
+}
+```
+
+Both calls evaluate against the same immutable row, including after a successful
+decision. Keep the original typed state unchanged when rebuilding. The delta
+contains only changed top-level values and preserves outcome, emissions and
+reference keys. A rejection has empty changes. To preview a different version,
+pin the new state and dispose the old handle. Dropping a JS handle alone leaves
+the row allocated until the instance is collected. Disposal is idempotent in
+TypeScript. It releases the row for reuse without shrinking Wasm linear memory.
+One instance accepts up to 1,024 live handles and 64 MiB total of encoded
+snapshot input. These limits bound retained inputs. Actual heap usage
+also includes row storage, the model, its layout and the mailbox.
+
+The delta path stages only the writes selected by the transition. Guards,
+assignments, branches and emissions read the original snapshot. Once expression
+evaluation finishes, the interpreter swaps the writes into the exclusively
+borrowed row to validate the candidate and resolve its references. It restores
+the old values in reverse order before returning, including on validation or
+encoding errors. Repeated assignments that restore the original value produce
+no change. This saves copies of untouched fields, but a transition writing
+most fields may spend more on the write log than a full copy. Full previews
+and native commits still materialize the candidate row.
+
+Each handle closes over one revision-checked instance. At the raw ABI level
+`pin_v1` reads a JSON state and returns an instance-local numeric ID.
+`resident_v1(id)` and `delta_v1(id)` read a JSON command. `dispose_v1(id)`
+takes no payload. Never transfer IDs between instances. Successful reloads
+invalidate all IDs, while failed loads leave them usable. After a trap,
+discard the instance and all its handles.
+
+### Generated preview codec
+
+JSON is the default. Opt into binary deltas when repeatedly previewing
+the same loaded model.
+
+```ts
+const local = await app.load(wasm, artifact, { binary: true });
+```
+
+The first `previewDelta` requests a versioned layout from `codec_v1()`.
+[Lean](../lean/Cohesive/Portable/RuntimeWire.lean) defines the layout,
+scalar encodings and delta contract. Rust derives one layout per admitted
+plan and shares it across handles. TypeScript checks the revision, protocol
+version, names, kinds and ordinal tables before compiling the readers and
+writers. No dynamic source evaluation or application-specific Wasm is
+required. Never persist these bytes or forward them to another model.
+
+For supported commands, `binary_delta_v1(id)` takes only field values.
+Guests with resident JSON but no binary exports, unsupported shapes such
+as nested collections or named event families, omitted defaults and structural
+errors use JSON. This preserves each event's identity, revision and payload.
+A corrupt binary reply fails the call. It is never retried as JSON.
+Pinning, validation, full previews and HTTP still use JSON. With a guest
+predating `pin_v1`, keep using `local.preview(snapshot, command)`.
+
+The v1 codec uses little-endian numbers, one-byte flags, u16 enum positions,
+UTF-8 strings prefixed by u32 byte counts and exactly representable safe
+integers in eight-byte binary64 slots. The reply starts with a rejection
+or acceptance byte (0 or 1), u16 outcome and u16 change count. Each change
+contains an ascending u16 field position and value. A u32 event count
+precedes text or ordered record values. An emitted empty record occupies one
+zero byte so the payload bounds the event count. Nonempty reference contracts use a
+final JSON address map. Tag 2 carries JSON validation issues. Negative
+lengths still indicate UTF-8 diagnostics. The sparse evaluator and input
+rules are shared with the JSON path.
+
 The static preview only runs locally. To use `invoke` in a browser, route the
 declared POST and optional GET paths to the native host on the same origin and forward the
 `x-cohesive-revision` header both ways. The host checks a supplied revision
@@ -923,7 +1114,7 @@ crosses the boundary as bytes so JavaScript never reconstructs the signed
 integer literals or the bytes covered by the hash.
 
 [wasm.rs](src/wasm.rs) exposes a synchronous, instance-owned byte buffer and
-three versioned calls for loading, validation and preview. The wrapper copies a request before each call and consumes
+versioned calls for loading, validation, preview and snapshot management. The wrapper copies a request before each call and consumes
 the result immediately. It refreshes views after potential memory growth.
 Use a worker for large or frequent synchronous previews. No external Wasm
 binding library, Lean installation or server is required in the browser.
@@ -965,8 +1156,9 @@ the preview page and proxies real commands to the native host.
   retry guarantee is implied. A durable requirement fails preparation.
 * [Receipt-backed commands](src/host/storage.rs) require an explicit
   operation occurrence. `MemoryCommands` supports direct commands for the
-  lifetime of one store. `PostgresApplication` also supports durable receipts
-  and finite serial workflows. A required [workflow lifetime](RECOVERY.md)
+  lifetime of one store. `PostgresApplication` also supports durable receipts,
+  [bounded iteration](RECOVERY.md#bounded-iteration), [scheduled retries](RECOVERY.md#scheduled-task-retries)
+  and [bounded parallel task groups](RECOVERY.md#bounded-task-groups). A required [workflow lifetime](RECOVERY.md)
   also needs a qualified deployment with a dispatcher. See [storage and retries](examples/fulfillment/README.md#storage-and-retries).
   The compiler can build and inspect these artifacts independently of the
   development host, which refuses to serve them.

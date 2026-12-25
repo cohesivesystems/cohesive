@@ -26,6 +26,14 @@ pub(super) fn reject(code: RejectionCode, node: &str, reason: impl Into<String>)
     }
 }
 
+pub(super) fn unsupported_page(path: &str) -> Issue {
+    reject(
+        RejectionCode::Pagination,
+        path,
+        "ordered pages require a complete local snapshot or a certified total database order",
+    )
+}
+
 impl Limits {
     pub(super) fn validate(&self) -> Check<()> {
         if [
@@ -129,8 +137,11 @@ impl QueryPlan {
                 ));
             }
         }
+        let mut requirements = self.demands();
         let mut rejected = Vec::new();
         let mut stages = Vec::new();
+        let mut page_index = None;
+        let mut page_inputs = BTreeMap::new();
         let mut select = || -> Admission<Strategy> {
             if matches!(deployment.policy, Policy::Memory) {
                 if !bindings.is_empty() {
@@ -147,6 +158,27 @@ impl QueryPlan {
                     },
                 ));
                 return Ok(Strategy::Memory);
+            }
+            if let Node::Page(input, page) = &self.plan {
+                let (dialect, stage) = sql::page::compile(
+                    self,
+                    &bindings,
+                    input,
+                    page,
+                    &mut page_index,
+                    &mut page_inputs,
+                )?;
+                stages.push(stage);
+                return Ok(Strategy::Statement(dialect));
+            }
+            // Pushing a limit through another operator could hide ties or errors.
+            if let Some(page) = requirements.iter().find(|r| {
+                matches!(
+                    r.demand,
+                    crate::plan::codec::placement::Demand::OrderedPage { .. }
+                )
+            }) {
+                return Err(unsupported_page(&page.node));
             }
             if let Some(plan) = aggregate::Plan::resolve(self, &bindings)? {
                 let (dialect, stage) = plan.compile(self)?;
@@ -202,7 +234,6 @@ impl QueryPlan {
             .iter()
             .map(|(id, b)| (id.clone(), b.adapter.methods()))
             .collect();
-        let mut requirements = self.demands();
         // A statement covers its whole subtree. The local mixed join consumes
         // two remote subtrees. Keep the logical occurrence path on every stage.
         for node in &mut requirements {
@@ -230,6 +261,8 @@ impl QueryPlan {
             location,
             decision,
             stages,
+            page_index,
+            page_inputs: (!page_inputs.is_empty()).then_some(page_inputs),
             rejected,
             physical: String::new(),
         };

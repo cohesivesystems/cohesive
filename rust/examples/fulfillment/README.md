@@ -33,8 +33,8 @@ def entityApi : Api where
     .post "draft" "/orders" draft,
     .get "order" "/orders/{id}" orderSummary,
     .get "stock" "/inventory/{id}" stockSummary,
-    .action "submit" "/orders/{id}/submit" submit (.fixed ())
-      (respond { submitted => 200, notDraft => 409 }) orderSummary .code ]
+    .post "submit" "/orders/{id}/submit" (.action submit (.fixed ()) orderSummary)
+      (respond { submitted => 200, notDraft => 409 }) ]
 ```
 
 The [linker](../../../lean/Cohesive/Portable/Link.lean) checks exact
@@ -114,7 +114,7 @@ directly would lose the distinction between absence and an empty order.
   grouping belongs in the relation.
 * The [reference response limits](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/src/Fulfillment.Application/ReadResults.cs)
   apply independently to each final response. More than 1,000 items or
-  1,000,000 bytes of [compact web JSON](../../src/host/postgres/http/encoding.rs)
+  1,000,000 bytes of [compact web JSON](../../src/host/encoding.rs)
   gives 422 `ReadResultTooLarge`. The row limit counts
   all emitted collection elements, including any additional `[*]` maps.
   These are materialized response limits.
@@ -138,6 +138,30 @@ const lines = await views.availability(origin, orderId)
 An empty 404 resolves to `undefined`. A failed projection throws
 `ViewHttpError` with its status and code. Each call observes a fresh
 snapshot, so a concurrent update may change the result between requests.
+
+## Cancel an unshipped remainder
+
+The [separate deployment](../../../lean/Examples/Remainder.lean) exercises
+[synchronous HTTP transactions](../../../lean/design/Transactions.md#synchronous-http-transactions)
+on a partial-release fixture. It binds `POST /orders/{id}/cancel-remainder`
+and `GET /orders/{id}/reservation-balance` to one balance query. The command
+credits only unshipped units. Reservation keys are independent of order IDs.
+Both routes run in the generic host. This fixture seeds its own database
+and does not migrate the benchmark checkpoint.
+
+Run from the repository root with PostgreSQL 17 Alpine available in Docker.
+
+```sh
+(cd lean && lake build)
+cargo build --manifest-path rust/Cargo.toml --features databases --locked --bins
+docker pull postgres:17-alpine
+python3 -B rust/examples/fulfillment/remainder.py --bin rust/target/debug
+```
+
+The test injects a failed result projection and a deferred PostgreSQL
+constraint error. Both must leave the original order, stock, reservation
+and receipts intact. It also races shipping against cancellation, races
+duplicate cancellations and repeats the command after killing the host.
 
 ## Workflow admission and polling
 
@@ -246,8 +270,8 @@ cohesive build Examples/BenchmarkApplication.lean application.cohesive
 cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive
 ```
 
-The fulfillment binary requires a `postgres-serial/4` deployment. Rebuild
-bundles with `bash rust/package.sh` and initialize fresh disposable stores.
+The generic database host requires a `postgres-serial/15` deployment. Rebuild
+bundles with `bash rust/package.sh` to include the write mode in each mapping.
 This profile carries [ordered partition components](../../../lean/design/Storage.md#executable-partitions).
 The durable example stores inventory by SKU and reservations by a tuple of
 literal tag, scope and ID while keeping the same PostgreSQL journal.
@@ -311,7 +335,7 @@ checks both deployments against the same public suite in separate databases.
 
 Look for two `serialized-commands` witnesses under `deployment.witnesses`
 and the `transactionLocks` permission check under `decisions` in
-`--inspect-infra`. An optimistic deployment produces
+`inspect-infra`. An optimistic deployment produces
 `serializedCommandsUnavailable`. The [Lean theorem](../../../lean/Cohesive/Assurance.lean)
 requires evidence on the named resource. A Cosmos conditional write cannot
 discharge this obligation.
@@ -336,10 +360,230 @@ There is no FIFO guarantee. Losing the session prevents a detached calculation
 from committing through it. The calculation itself can still run, so
 `.exclusiveTurns` across failover remains unsupported.
 
+## Declare the import
+
+[LocalInfra.lean](../../../lean/Examples/Shared/LocalInfra.lean) describes the input separately from storage placement.
+
+Use `dataImport` to name the document arrays and initialize the roots of
+a fresh store. A plain `seed` copies every non-scope field. The reservations
+fixture omits the compensation marker, so its projection sets it explicitly.
+
+```lean
+open Cohesive Cohesive.Storage
+open scoped Cohesive.RelationSyntax
+
+abbrev ReservationInput := shape {
+  id : text, orderId : text, sku : text, quantity : integer }
+
+def fulfillmentImport := dataImport {
+  sources {
+    orders : collection (importShape Order)
+    inventory : collection (importShape InventoryItem)
+    reservations : collection ReservationInput
+  }
+
+  seed Order from orders
+  seed InventoryItem from inventory
+  seed Reservation from reservations as line {
+    id := line.id
+    orderId := line.orderId
+    sku := line.sku
+    quantity := line.quantity
+    released := false
+  }
+}
+```
+
+Set `imports := fulfillmentImport` in the infrastructure declaration.
+The [alternate HTTP test](workflow_http.py) uses a different document.
+Both seeds read the same raw product records. Inventory uses the nested
+counts and a reservation resolves an external product reference to a SKU.
+
+```lean
+abbrev Balance := shape { onHand : integer, held : integer }
+abbrev Product := shape { code : text, externalId : text, stock : object Balance }
+abbrev ImportedLine := shape { id : text, orderId : text, product : text, quantity : integer }
+
+def jobImport := dataImport {
+  sources {
+    sales : collection (importShape Order)
+    products : collection Product
+    lines : collection ImportedLine
+  }
+
+  seed Order from sales
+
+  seed InventoryItem from products as p {
+    sku := p.code
+    available := p.stock.onHand - p.stock.held
+  }
+
+  seed Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := lookup p in products
+      where line.product == p.externalId
+      expect exactlyOne
+      select p.code
+    quantity := line.quantity
+    released := false
+  }
+}
+```
+
+For a product with five units on hand and two held, inventory starts at
+three. A missing product or a second matching product rejects the document.
+A catalog can also declare lookup-only arrays. For a field with an explicit
+default, the [Lean fixture](../../../lean/Tests/ImportCodecs.lean) uses
+
+```lean
+quantity := lookup r in rates where r.code == item.code
+  expect atMostOne select item.units + r.extra otherwise item.units
+```
+
+The fallback runs only on zero matches. Even identical duplicate matches
+fail. See [relational imports](../../../lean/design/Storage.md#relational-imports)
+for layout rules and lookup costs.
+
+Use `[]` for an empty collection. Omit the entire declaration to disable
+file import. All source fields are required, even if a projection ignores
+them. Extra input members fail validation. The identity must read a source
+field directly, including a nested path. The partition always comes
+from the application. A projection supplies each remaining field exactly
+once in entity order. Scalar expressions support enum cases, checked integer
+addition and subtraction, comparisons and short-circuit Boolean expressions.
+Each evaluated intermediate must fit a signed 64-bit integer.
+
+[Lean](../../../lean/Cohesive/Storage.lean) checks the target contracts, keys
+and coverage and emits a complete mapping in root and field order.
+[Rust](../../src/plan/import.rs) checks the mapping at admission and validates
+each whole-row write against the admitted schema, refinements and invariant.
+Duplicate members, unexpected columns and duplicate whole-row identities fail before storage
+writes. Seeds must resolve references inside the document. Forward
+references work.
+
+This follows the C# [seed service](../../../src/Cohesive.Storage/Seeding/GenericRepositorySeedDataService.cs)
+and [repository writer](../../../src/Cohesive.Storage/Seeding/RepositorySeedWriter.cs)
+for named targets and validation before writes. Imports read the whole
+document into memory. During seed, PostgreSQL creates its tables in a
+transaction. Cosmos writes can
+survive a later failure, including a failed PostgreSQL commit. Discard **all**
+partial stores before retrying. There is no distributed commit.
+
+The deployment digest covers the mapping. The storage pin tracks the running
+model and placement. Changing a mapping alone never writes to a running store.
+Use the exact connection names from the deployment in `COHESIVE_RESOURCE_<name>`.
+Like the [Aspire First host](../../../eng/examples/aspire-first/PostgresCosmosWorker/Program.cs),
+the runner supplies connection values separately. The coordinator takes a
+PostgreSQL URL. Each Cosmos resource takes the port of its loopback gateway.
+The [mixed example](../REALIZATION.md#two-storage-authorities) uses both.
+
+## Write to an installed store
+
+[Import.lean](../../../lean/Examples/Import.lean) targets the same application
+and PostgreSQL installation as the benchmark. It accepts a partial set of
+roots. Run this against an installed store containing order `O`.
+
+```lean
+def delivery := dataImport {
+  sources {
+    stock : collection (importShape InventoryItem)
+    lines : collection ReservationInput
+  }
+
+  upsert InventoryItem from stock
+  insert Reservation from lines as line {
+    id := line.id
+    orderId := line.orderId
+    sku := line.sku
+    quantity := line.quantity
+    released := false
+  }
+}
+```
+
+From the packaged SDK directory with the same `COHESIVE_RESOURCE_primary`
+as the original deployment, run
+
+```sh
+cohesive deployment Examples/Import.lean delivery.cohesive
+echo '{"stock":[{"sku":"A","available":7}],"lines":[{"id":"R","orderId":"O","sku":"A","quantity":1}]}' > delivery.json
+COHESIVE_SETUP=1 cohesive-runtime import delivery.cohesive delivery.json
+```
+
+This sets stock A to seven and inserts R. If R already exists or O is
+missing, neither row changes. Use an empty `lines` array for counts alone.
+The command never provisions tables. The seed command rejects these
+mappings. Both commands require the explicit setup gate.
+
+An upsert replaces a whole row without a caller version check. A repeat
+with identical state leaves the version unchanged. A later retry can
+overwrite intervening work, so reconcile after an uncertain commit.
+This operation blocks other entity writes during publication. It bypasses
+transitions and emits no events or receipts. See the
+[write policies](../../../lean/design/Storage.md#write-policies) and
+[import regression suite](imports.py) for concurrency and rollback details.
+
+The default scope is the entire document. Use [transaction scopes](../../../lean/design/Transactions.md)
+to opt into row, batch or partition commits and choose an isolation level.
+Earlier units remain committed if a later unit fails.
+
+## Commit a subset of workflow steps
+
+[Scoped fulfillment](../../../lean/Examples/Scoped.lean) commits stock first,
+then creates the line and submits the order together. On a domain decline,
+the handler releases stock after the second transaction rolls back. See
+[interruption rules](../../../lean/design/Transactions.md#claims-and-interrupted-execution)
+before resubmitting.
+
+[Durable saga](../../../lean/Examples/Shared/Saga.lean) commits the reservation and
+line separately. A declined submission releases the line before returning
+stock. A refused line release stops compensation and preserves the stock
+reservation for intervention. The [journal](../../RECOVERY.md#atomic-blocks-and-sagas)
+resumes at the first unpublished block. For the
+[mixed deployment](../../../lean/Examples/MixedSaga.lean), the journal can
+[recover a stock correction](../../RECOVERY.md#independent-saga-participants)
+whose reply was lost after Cosmos committed it.
+
+From the repository root, run
+`python3 rust/examples/fulfillment/scopes.py --bin rust/target/debug` with
+Docker available and the database binaries built.
+
+## Invoke a transition for each row
+
+[Invoke.lean](../../../lean/Examples/Invoke.lean) reuses the fulfillment
+command. The source line supplies a SKU, an occurrence ID and the quantity.
+
+```lean
+def stockRequests := dataImport {
+  sources { lines : collection ReservationInput }
+  invoke takeStock from lines as line on line.sku occurrence line.id {
+    quantity := line.quantity
+  }
+}
+```
+
+With the benchmark application already installed and stock for SKU A,
+run from the Lean directory with the same primary database setting.
+
+```sh
+cohesive deployment Examples/Invoke.lean requests.cohesive
+echo '{"lines":[{"id":"request-1","orderId":"O","sku":"A","quantity":1}]}' > requests.json
+COHESIVE_SETUP=1 cohesive-runtime import requests.cohesive requests.json
+```
+
+This reserves stock only. The source schema requires `orderId`, but the
+stock command does not use it or create a reservation row. Use a fresh ID
+for each intended change. Repeating a committed request returns its stored
+decision internally without deducting stock again. A changed quantity
+under that ID or a refusal for insufficient stock aborts the document.
+See [transition imports](../../../lean/design/Storage.md#transition-imports)
+for execution order, receipt retention and transaction limits.
+
 ## Run the service
 
 Extract `rust/target/cohesive-fulfillment.tar.gz` on the build platform.
-Set `COHESIVE_POSTGRES_URL` to a dedicated empty UTF-8 PostgreSQL 17 database.
+Set `COHESIVE_RESOURCE_primary` to a dedicated empty UTF-8 PostgreSQL 17 database.
 The setup user needs permission to create the `cohesive` schema. The serving
 role needs schema usage, table reads, entity inserts and updates, receipt
 inserts, invocation inserts and outcome updates, and sequence access. The SQLx profile requires verified
@@ -347,9 +591,9 @@ TLS except for explicit `sslmode=disable` with a loopback IP.
 
 ```sh
 echo '{"orders":[],"inventory":[{"sku":"widget","available":5}],"reservations":[]}' > seed.json
-FULFILLMENT_SETUP=1 ./fulfillment benchmark.cohesive --seed seed.json
-./fulfillment benchmark.cohesive --inspect-infra
-COHESIVE_ADDR=127.0.0.1:8080 ./fulfillment benchmark.cohesive
+COHESIVE_SETUP=1 ./cohesive-runtime seed benchmark.cohesive seed.json
+./cohesive-runtime inspect-infra benchmark.cohesive
+COHESIVE_ADDR=127.0.0.1:8080 ./cohesive-runtime serve benchmark.cohesive
 ```
 
 Setup validates rows and reservation references before publication. Repeating
@@ -357,9 +601,8 @@ setup fails. The host verifies the artifact digest, partition and schema
 format, the required primary keys, and logged tables and synchronization for
 the durable profile. Use a fresh database for format 3 and the `postgres-receipts/2`
 qualification profile. There is no automatic migration of rows or receipts.
-The [local API](../../../lean/Examples/Benchmark.lean) supplies the `order`,
-`stock` and `reservation` method names used by the [seed importer](seed.rs).
-HTTP workflow dispatch is independent of these aliases. See the
+The [alternate HTTP test](workflow_http.py) seeds with renamed inputs and
+a renamed coordinator after removing all JSON Lines endpoints. See the
 [scope and storage design](../../../lean/design/WorkflowHttp.md#application-scope-and-storage-realization).
 
 There is no HTTP setup path. This local host supplies one fixed partition and
@@ -389,15 +632,30 @@ curl -sS "$base/orders/$ORDER_ID/details"
   reference. The serial process interpreter identifies each step by its
   compiled task slot within a durable invocation. It excludes loops, forks,
   waits and child calls because those require richer occurrence identities.
-* Key lookups run in PostgreSQL. Catalog queries read one ordered statement
-  snapshot per invocation and execute filters, joins and collection in Rust.
-  This JSONB adapter has no SQL pushdown. It rejects snapshots over 20,000
-  source rows and retains the interpreter work limit. These limits can fail
-  small results over large datasets. They are separate from the public limits
-  of 1,000 reservations and 1,000,000 encoded bytes per view.
+* Key lookups run in PostgreSQL. [Catalog acquisition](../../src/host/postgres/catalog.rs)
+  reads an ordered statement snapshot on the caller's transaction when present.
+  The host can push mandatory text equalities into that statement. The
+  [bound query](../../src/plan/query/lookup.rs) must prove a direct filter
+  for every source. For example, if an order ID equals the request argument
+  and the child receives that same ID, both scans can use the argument.
+  A different correlation field, a repeated source, a join or a remote
+  participant keeps the full snapshot path for that query.
+* PostgreSQL matches an identity by root, route and key. Other fields use
+  escaped JSONB property names and exact text comparison under C collation.
+  [Declared equality indexes](../../../lean/design/Storage.md#secondary-equality-indexes)
+  are provisioned and verified separately. An unindexed predicate may scan the table. All branches share one snapshot even under read committed.
+  Rust checks the acquired routes, keys, shapes and invariants and reruns
+  the original operators, including filters, grouping and scalar cardinality.
+  Rows excluded by acquisition are outside these checks. A selective read
+  cannot detect corruption elsewhere in the store.
+* Acquisition rejects more than 20,000 candidate rows across sources after
+  pushdown, probing one extra row without publishing a prefix. Full snapshots
+  retain the same limit over the complete sources. The interpreter work
+  limit applies to the acquired bags. Public view limits of 1,000 reservations
+  and 1,000,000 encoded bytes remain separate.
 * The [Lean application](../../../lean/Examples/Benchmark.lean) owns entity routes,
   workflow admission and polling, and both view projections.
-  [main.rs](main.rs) mounts the shared router. There is no public JSON Lines listener.
+  [The generic CLI](../../src/bin/shared/database.rs) mounts the shared router. There is no public JSON Lines listener.
 * In the default deployment [the dispatcher](../../src/host/postgres/admission.rs) uses the declared capacity of 1,000 admitted request identities and
   results for this host lifetime. A single worker survives caller disconnects.
   Duplicate input returns the same operation even after failure or at capacity.
@@ -407,7 +665,7 @@ curl -sS "$base/orders/$ORDER_ID/details"
 
 ## Inspect the storage binding
 
-`--inspect-infra` opens the same database as the serving host. It issues only
+`inspect-infra` opens the same database as the serving host. It issues only
 inspection queries, starts no workers and exits before binding a port. It prints
 a JSON report with the expected model digest, partition, profile revision and
 one decision per storage requirement. The [storage witnesses](../REALIZATION.md#inspect-the-storage-proof)
@@ -483,7 +741,7 @@ invocation IDs. Do not infer cross-restart HTTP deduplication from step replay.
 ## Qualification still open
 
 The public run exercises HTTP behavior. It does not register a scored condition.
-Only offline fixture import remains domain-specific in the Rust example.
+The generic host gets its fixture mappings from the Lean deployment.
 Follow-up work includes generated entity bindings, a pinned SDK and image digest,
 an isolated editable application outside the SDK source tree and qualification
 with the evaluation maintainers. Keep benchmark materials outside that workspace.

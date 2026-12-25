@@ -52,6 +52,75 @@ fn semantic_changes_distinguish_ids_tokens_order_and_data_named_source() {
 }
 
 #[test]
+fn transaction_isolation_requires_capability_and_changes_semantic_identity() {
+    let mut p = sample();
+    let original = semantic(&p);
+    p["model"]["workflows"][0][1]["atomicIsolation"] = json!("snapshot");
+    assert!(
+        package_application(&p.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    p["requires"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("atomic-workflows"));
+    let snapshot = semantic(&p);
+    assert_ne!(original, snapshot);
+    p["model"]["workflows"][0][1]["atomicIsolation"] = json!("serializable");
+    assert_ne!(snapshot, semantic(&p));
+    p["model"]["workflows"][0][1]["atomicIsolation"] = Value::Null;
+    assert!(package_application(&p.to_string()).is_err());
+}
+
+#[test]
+fn lexical_scope_capabilities_follow_control_edges_only() {
+    let mut p = sample();
+    let entry = &mut p["model"]["workflows"][0][1]["entry"];
+    *entry = json!({"choice":[{"lit":true},{"return":"ok"},
+        {"atomic":["snapshot","advance",{"return":"ok"}]}]});
+    assert!(
+        package_application(&p.to_string())
+            .unwrap_err()
+            .contains("capability mismatch")
+    );
+    p["requires"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!("atomic-workflows"));
+    let before = semantic(&p);
+    p["model"]["workflows"][0][1]["entry"]["choice"][2]["atomic"][0] = json!("serializable");
+    assert_ne!(before, semantic(&p));
+    let mut tags = BTreeSet::new();
+    workflow_requirements(
+        &json!({"choice":[{"lit":{"atomic":1,"saga":1}},{"return":"ok"},{"fail":"ok"}]}),
+        &mut tags,
+    );
+    assert!(tags.is_empty());
+    workflow_requirements(
+        &json!({"choice":[{"lit":true},{"return":"ok"},{"saga":[]}]}),
+        &mut tags,
+    );
+    assert_eq!(
+        tags,
+        BTreeSet::from([Capability::AtomicWorkflows, Capability::SagaCompensation])
+    );
+}
+
+#[test]
+fn cardinality_capability_follows_handlers_but_not_literals_or_simple_returns() {
+    let mut tags = BTreeSet::new();
+    let mut entry = json!({"fetch":["rows",{},{"matchOne":"literal"},
+        {"one":["rows","empty","many",{"return":"ok"}]}]});
+    workflow_requirements(&entry, &mut tags);
+    assert!(tags.is_empty());
+    entry["fetch"][3] =
+        json!({"matchOne":["rows",{"fail":"empty"},{"return":"many"},{"return":"ok"}]});
+    workflow_requirements(&entry, &mut tags);
+    assert_eq!(tags, BTreeSet::from([Capability::CardinalityHandlers]));
+}
+
+#[test]
 fn durable_workflows_require_an_exact_manifest_and_change_the_semantic_pin() {
     let mut p = sample();
     let original = semantic(&p);

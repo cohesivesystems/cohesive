@@ -242,8 +242,9 @@ public sealed partial class ServiceSubjectRegistrationTests
     {
         public IEntityRepository Repository(ValueContract observation) => storage.Repository(observation);
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
-            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization) =>
-            storage.BindAtomic(model, scope, operation, authorization);
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+            ParticipantGrant? participant = null) =>
+            storage.BindAtomic(model, scope, operation, authorization, participant);
         public IRelationQueryReader<TInput, TResult> Query<TInput, TResult>(RelationQuery<TInput, TResult> query,
             int maximumRows, long maximumBytes, RelationQueryConsistency consistency)
         {
@@ -280,14 +281,14 @@ public sealed partial class ServiceSubjectRegistrationTests
     }
 
     static async Task<WebApplication> HostCollection(NpgsqlDataSource db, ShopStorage storage,
-        ServiceSubjectGroup<Admission> group, string grant)
+        ServiceSubjectGroup<Admission> group, string grant, IServiceInvocationAuthorization? access = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Services.AddRequestOperationContext();
         builder.Services.AddFixedRequestIdentity(Identity(grant));
         builder.Services.AddKeyedSingleton("shop", db);
         builder.Services.AddCohesiveServices(ModelActivator.Create<ShopApplication>(services => services
-            .AddSingleton(new ShopApi(group)).AddSingleton(storage)));
+            .AddSingleton(new ShopApi(group, access)).AddSingleton(storage)));
         var app = builder.Build();
         try
         {
@@ -503,6 +504,8 @@ public sealed partial class ServiceSubjectRegistrationTests
             Service.Define(new("shop/flag"), new("1"), model.Provenance).Operation("check").Run(model.Definition));
         Assert.Contains("Reserved", error.Message);
         Assert.Contains("compare with true", error.Message);
+        Assert.Contains("== true", error.Message);
+        Assert.Contains("guard the same Entity", error.Message);
         Assert.Contains("expr.result.typeMismatch", error.Message);
         Assert.All(error.Validation.Diagnostics, diagnostic => Assert.NotNull(diagnostic.Location));
     }

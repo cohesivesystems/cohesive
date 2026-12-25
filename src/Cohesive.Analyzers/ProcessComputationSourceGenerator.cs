@@ -748,6 +748,13 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         var strippedReturn = Strip(returnedOperation);
                         if (IsUnreachableMarker(strippedReturn))
                         {
+                            if (!EndsProcess(flows.LastOrDefault()))
+                            {
+                                return Failure(returned,
+                                    "this path can reach process.Unreachable. The marker is erased. " +
+                                    "Return a result or fail the Process here. Use the marker only after all paths terminate.",
+                                    out block);
+                            }
                             terminalObserved = true;
                             break;
                         }
@@ -821,10 +828,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                             return false;
                         }
                         flows.Add(expressionFlow);
-                        terminalObserved = expressionFlow is ActionFlow
-                        {
-                            Kind: ActionKind.Succeed or ActionKind.Terminate or ActionKind.ContinueAt
-                        };
+                        terminalObserved = IsTerminalAction(expressionFlow);
                         break;
 
                     case BlockSyntax nested:
@@ -924,12 +928,13 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             var declarator = declaration.Declaration.Variables[0];
             if (declarator.Initializer is null
                 || semanticModel.GetDeclaredSymbol(declarator) is not ILocalSymbol local
-                || semanticModel.GetOperation(declarator.Initializer.Value) is not { } operation)
+                || semanticModel.GetOperation(declarator.Initializer) is not IVariableInitializerOperation initializer)
             {
                 return StatementFailure(declaration, "a local declaration requires an analyzable initializer");
             }
 
-            operation = Strip(operation);
+            // Roslyn has no operation for a trailing ! itself. Preserve the operand for guard checks.
+            var operation = Strip(initializer.Value);
             if (operation is IInvocationOperation factory)
             {
                 if (ScopeReceiver(factory) is { } parent)
@@ -1052,8 +1057,20 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 && !SymbolEqualityComparer.Default.Equals(local.Type, awaited.Type))
                 return StatementFailure(declaration, "retain the typed Transition result before selecting Outcome or Receipt");
 
+            // Normalize both spellings before assigning node IDs so the policy and the
+            // TryTransition shorthand produce the same durable execution definition.
+            if (kind == AwaitKind.Transition && Argument(invocation, "onRejection") is { } rejectionPolicy)
+            {
+                var mode = rejectionPolicy.Value.ConstantValue;
+                var name = mode.HasValue ? rejectionPolicy.Parameter?.Type.GetMembers().OfType<IFieldSymbol>()
+                    .FirstOrDefault(field => field.HasConstantValue && Equals(field.ConstantValue, mode.Value))?.Name : null;
+                if (name is not ("Abort" or "ReturnOutcome"))
+                    return StatementFailure(rejectionPolicy.Syntax, "onRejection must be a constant TransitionRejection.Abort or TransitionRejection.ReturnOutcome");
+                if (name == "ReturnOutcome") kind = AwaitKind.TryTransition;
+            }
+
             var authored = new AwaitFlow(
-                NextIdentity(kind == AwaitKind.Read ? "read" : invocation.TargetMethod.Name.ToLowerInvariant(), structuralPath, local.Name),
+                NextIdentity(kind.ToString().ToLowerInvariant(), structuralPath, local.Name),
                 local,
                 kind,
                 invocation,
@@ -1178,7 +1195,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     flow = new UnwindFlow(NextIdentity("compensate", structuralPath), SourceLocation(statement), statement);
                     return true;
                 }
-                if (scoped.TargetMethod.Name != "Effect" || !structuralPath.IsEmpty || Argument(scoped, "compensate") != null)
+                if (scoped.TargetMethod.Name is not ("Effect" or "Finish") || !structuralPath.IsEmpty || Argument(scoped, "compensate") != null)
                     return StatementFailure(statement, "bind a compensable receipt or finish with an unpaired scoped effect");
                 flow = new FinalEffectFlow(NextIdentity("effect", structuralPath), scoped, SourceLocation(statement), statement);
                 return true;
@@ -2105,6 +2122,28 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
             return true;
         }
+
+        static bool IsTerminalAction(FlowStatement statement) =>
+            statement is ActionFlow { Kind: ActionKind.Succeed or ActionKind.Terminate or ActionKind.ContinueAt };
+
+        // Roslyn cannot see the exits in Process handlers. Check the parsed, exhaustive
+        // alternatives before dropping a definite-return marker, including nested branches.
+        static bool EndsProcess(FlowStatement? tail) => tail switch
+        {
+            ReturnFlow => true,
+            ActionFlow action => IsTerminalAction(action),
+            IfFlow conditional => Ends(conditional.WhenTrue) && Ends(conditional.WhenFalse),
+            MatchFlow match => (match.Exhaustive || Ends(match.Fallback))
+                && match.Arms.All(static arm => Ends(arm.Body)),
+            ExplicitDecisionFlow decision => (decision.Fallback is null || Ends(decision.Fallback.Body))
+                && decision.Arms.All(static arm => Ends(arm.Body)),
+            RequestFlow request => request.Outcomes.All(static outcome => Ends(outcome.Body)),
+            AwaitMatchFlow wait => wait.Clauses.All(static clause => Ends(clause.Body)),
+            _ => false
+        };
+
+        static bool Ends(FlowBlock? block) =>
+            block is { Statements.IsEmpty: false } && EndsProcess(block.Statements[block.Statements.Length - 1]);
 
         bool IsUnreachableMarker(SyntaxNode expression)
         {
@@ -4019,7 +4058,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     break;
                 }
 
-                if (scope.Cancelled != null && step is FinalEffectFlow or AwaitMatchFlow
+                if (scope.Cancelled != null && step is FinalEffectFlow { Invocation.TargetMethod.Name: "Effect" } or AwaitMatchFlow
                     or ActionFlow { Kind: ActionKind.Timer or ActionKind.DurableCut }
                     or AwaitFlow { Kind: AwaitKind.PointRead or AwaitKind.Read or AwaitKind.Query })
                     return StatementFailure(step.Syntax, "a cancellable scope supports only paired Request effects and local decisions");
@@ -4133,7 +4172,8 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     return false;
                 correction = $", {receipt}, {undo}";
             }
-            builderStatements.Add($"var {step.Identity.Variable}_effect = __scope.Effect({step.Identity.Variable}, {protocol}, {payload}, {refused}{correction});");
+            var operation = invocation.TargetMethod.Name == "Finish" ? "Finish" : "Effect";
+            builderStatements.Add($"var {step.Identity.Variable}_effect = __scope.{operation}({step.Identity.Variable}, {protocol}, {payload}, {refused}{correction});");
             return true;
         }
 
@@ -5485,7 +5525,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 loweredArms.Add((arm, armEntry));
             }
 
-            var exhaustive = match.Value.Type?.TypeKind == TypeKind.Enum && match.Fallback is null;
+            var exhaustive = match.Exhaustive;
             string? fallbackEntry = successor;
             if (match.Fallback is not null
                 && (!TryLowerBlock(match.Fallback, successor, out fallbackEntry) || fallbackEntry is null))
@@ -5906,6 +5946,54 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             this.projectedParameters = projectedParameters;
         }
 
+        // Refine only immutable point-read results. Keep the original binding and require the
+        // receiver, never its leaf. Serialized nullable members must retain their own contract.
+        bool IsReadEntity(IOperation receiver)
+        {
+            if (receiver is ILocalReferenceOperation local && pureLocals.ContainsKey(local.Local))
+                TryResolvePureAlias(receiver, out receiver);
+            return receiver is IPropertyReferenceOperation
+            {
+                Property: { Name: "Entity", ContainingType: { Name: "EntityPointReadResult", Arity: 1 } type },
+                Instance: { } instance
+            } && type.ContainingNamespace.ToDisplayString() == "Cohesive.Processes.Authoring"
+              && TryResolveReadLocal(instance);
+        }
+
+        bool TryResolveReadLocal(IOperation instance)
+        {
+            TryResolvePureAlias(instance, out var result);
+            return result is ILocalReferenceOperation local && outputs.ContainsKey(local.Local);
+        }
+
+        bool IsGuarded(IOperation value)
+        {
+            if (value.SemanticModel?.GetTypeInfo(value.Syntax).Nullability.FlowState != NullableFlowState.NotNull)
+                return false;
+
+            // A suppression can also sit on an alias initializer. It is not a guard.
+            while (true)
+            {
+                var syntax = value.Syntax;
+                while (syntax.Parent is ParenthesizedExpressionSyntax parent) syntax = parent;
+                if (syntax.IsKind(SyntaxKind.SuppressNullableWarningExpression)
+                    || syntax.Parent?.IsKind(SyntaxKind.SuppressNullableWarningExpression) == true)
+                    return false;
+                if (value is not ILocalReferenceOperation local || !pureLocals.TryGetValue(local.Local, out var initializer))
+                    return true;
+                value = Strip(initializer);
+            }
+        }
+
+        static string Conditional(string condition, string whenTrue, string whenFalse, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.ConditionalExpr(test: {condition}, ifTrue: {whenTrue}, ifFalse: {whenFalse}, returnType: {ReturnType(type)})";
+
+        static string Require(string value, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{value}], {ReturnType(type)})";
+
+        static string Select(string source, string selector, ITypeSymbol? type) =>
+            $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.SelectMember, [{source}, {selector}], {ReturnType(type)})";
+
         public bool TryEmit(IOperation operation, out string expression, out string failure, bool explicitRequire = false)
         {
             operation = Strip(operation);
@@ -5914,16 +6002,18 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 return TryEmit(tupleElement, out expression, out failure);
             }
 
-            if (operation is IInvocationOperation required
-                && required.TargetMethod.Name == "RequireValue"
-                && required.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext")
+            static bool IsRequireValue(IInvocationOperation call) =>
+                call.TargetMethod.Name == "RequireValue"
+                && call.TargetMethod.ContainingType.ToDisplayString() == "Cohesive.Processes.Authoring.ProcessContext";
+
+            if (operation is IInvocationOperation required && IsRequireValue(required))
             {
                 if (!TryEmit(required.Arguments[0].Value, out var value, out failure, explicitRequire: true))
                 {
                     expression = string.Empty;
                     return false;
                 }
-                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.RequireValue, [{value}], {ReturnType(required.Type)})";
+                expression = Require(value, required.Type);
                 return true;
             }
 
@@ -5940,29 +6030,57 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     out failure);
             }
 
-            // Indexed projections use the canonical scoped selector, evaluating only the selected element.
-            var indexed = operation;
-            List<string> indexedPath = [];
+            // Resolve immutable aliases before selecting serialized fields on the receiver.
+            var receiver = operation;
+            List<string> pathParts = [];
             while (true)
             {
-                if (TryResolvePureAlias(indexed, out var indexedAlias))
+                // Roslyn already tracks early exits, selected conditional arms and the right
+                // operand of &&/||. Query the use site before following a local to its initializer.
+                if (pathParts.Count > 0 && IsReadEntity(receiver) && IsGuarded(receiver))
                 {
-                    indexed = Strip(indexedAlias);
+                    if (!TryEmit(receiver, out var guarded, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    expression = Select(Require(guarded, receiver.Type), Selector(), operation.Type);
+                    return true;
+                }
+                if (TryResolvePureAlias(receiver, out var receiverAlias))
+                {
+                    receiver = Strip(receiverAlias);
                     continue;
                 }
-                if (indexed is not IPropertyReferenceOperation { Instance: not null } member) break;
-                indexedPath.Add(SerializedName(member.Property) ?? member.Property.Name);
-                indexed = Strip(member.Instance);
+                if (receiver is not IPropertyReferenceOperation { Instance: not null } member) break;
+                pathParts.Add(SerializedName(member.Property) ?? member.Property.Name);
+                receiver = Strip(member.Instance);
             }
-            if (indexed is IArrayElementReferenceOperation { Indices.Length: 1 } element)
+            string Selector()
+            {
+                pathParts.Reverse();
+                return pathParts.Count == 0 ? "new global::Cohesive.Model.CurrentItemExpr()"
+                    : "global::Cohesive.Model.Expr.Field(new global::Cohesive.Model.FieldPath([global::Cohesive.Model.FieldPathSegment.ForField(\"item\"), " + string.Join(", ", pathParts.Select(part => $"global::Cohesive.Model.FieldPathSegment.ForField({Literal(part)})")) + "]))";
+            }
+
+            if (pathParts.Count > 0 && receiver is IInvocationOperation call && IsRequireValue(call))
+            {
+                // Requiring the full path instead would incorrectly reject a nullable leaf.
+                if (!TryEmit(call, out var source, out failure))
+                {
+                    expression = string.Empty;
+                    return false;
+                }
+                expression = Select(source, Selector(), operation.Type);
+                return true;
+            }
+
+            if (receiver is IArrayElementReferenceOperation { Indices.Length: 1 } element)
             {
                 if (!TryEmit(element.ArrayReference, out var array, out failure)
                     || !TryEmit(element.Indices[0], out var index, out failure))
                 { expression = string.Empty; return false; }
-                indexedPath.Reverse();
-                var selector = indexedPath.Count == 0 ? "new global::Cohesive.Model.CurrentItemExpr()"
-                    : "global::Cohesive.Model.Expr.Field(new global::Cohesive.Model.FieldPath([global::Cohesive.Model.FieldPathSegment.ForField(\"item\"), " + string.Join(", ", indexedPath.Select(part => $"global::Cohesive.Model.FieldPathSegment.ForField({Literal(part)})")) + "]))";
-                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.ElementAt, [{array}, {index}, {selector}], {ReturnType(operation.Type)})";
+                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.ElementAt, [{array}, {index}, {Selector()}], {ReturnType(operation.Type)})";
                 failure = string.Empty;
                 return true;
             }
@@ -6061,6 +6179,38 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 case IBinaryOperation binary:
                     return TryEmitBinary(binary, out expression, out failure);
 
+                case IIsPatternOperation pattern when IsReadEntity(pattern.Value)
+                    && pattern.Pattern is IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null } }
+                        or INegatedPatternOperation { Pattern: IConstantPatternOperation { Value.ConstantValue: { HasValue: true, Value: null } } }:
+                    if (!TryEmit(pattern.Value, out var tested, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    var comparison = pattern.Pattern is INegatedPatternOperation ? "Ne" : "Eq";
+                    expression = $"global::Cohesive.Model.Expr.{comparison}({tested}, global::Cohesive.Model.Expr.Null())";
+                    return true;
+
+                case ICoalesceOperation { Value: IConditionalAccessOperation pointAccess } coalesce
+                    when IsReadEntity(pointAccess.Operation)
+                        && pointAccess.WhenNotNull is IPropertyReferenceOperation
+                        {
+                            Instance: IConditionalAccessInstanceOperation,
+                            Type: { IsValueType: true, OriginalDefinition.SpecialType: not SpecialType.System_Nullable_T }
+                        } leaf && SymbolEqualityComparer.Default.Equals(leaf.Type, coalesce.Type):
+                    // For a non-nullable value member only the missing row chooses the fallback.
+                    if (!TryEmit(pointAccess.Operation, out var entity, out failure)
+                        || !TryEmit(coalesce.WhenNull, out var fallback, out failure))
+                    {
+                        expression = string.Empty;
+                        return false;
+                    }
+                    pathParts.Add(SerializedName(leaf.Property) ?? leaf.Property.Name);
+                    var selected = Select(Require(entity, pointAccess.Operation.Type), Selector(), leaf.Type);
+                    var absent = $"global::Cohesive.Model.Expr.Eq({entity}, global::Cohesive.Model.Expr.Null())";
+                    expression = Conditional(absent, fallback, selected, coalesce.Type);
+                    return true;
+
                 case IConditionalOperation conditional:
                     if (conditional.WhenFalse is null)
                     {
@@ -6074,8 +6224,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         expression = string.Empty;
                         return false;
                     }
-                    expression =
-                        $"new global::Cohesive.Model.ConditionalExpr(test: {condition}, ifTrue: {whenTrue}, ifFalse: {whenFalse}, returnType: {ReturnType(conditional.Type)})";
+                    expression = Conditional(condition, whenTrue, whenFalse, conditional.Type);
                     return true;
 
                 case IObjectCreationOperation creation:
@@ -6087,6 +6236,14 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 case IInvocationOperation invocation:
                     return TryEmitInvocation(invocation, out expression, out failure);
             }
+
+            if (operation is IInvalidOperation
+                && operation.Syntax is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Outcome" } access
+                && operation.ChildOperations.FirstOrDefault() is ILocalReferenceOperation booleanResult
+                && booleanResult.Type?.SpecialType == SpecialType.System_Boolean
+                && outputs.ContainsKey(booleanResult.Local))
+                return Failure($"'{access.Expression}' is already a Boolean. Test it directly without .Outcome. "
+                    + "Transition and TryTransition return the declared outcome itself", out expression, out failure);
 
             return Failure(
                 $"'{operation.Kind}' ({operation.Syntax}) is outside the fixed portable expression closure",
@@ -6809,8 +6966,13 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
             return true;
         }
 
-        static string ReturnType(ITypeSymbol? type) =>
-            $"__typeMapper.Map(clrType: typeof({FormatType(type ?? throw new InvalidOperationException("A portable expression requires a CLR result type."))}), nullability: null)";
+        static string ReturnType(ITypeSymbol? type)
+        {
+            if (type is null)
+                throw new InvalidOperationException("A portable expression requires a CLR result type.");
+            // typeof cannot contain a nullable reference annotation. Value types keep Nullable<T>.
+            return $"__typeMapper.Map(clrType: typeof({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}), nullability: null)";
+        }
 
         static bool Failure(string reason, out string expression, out string failure)
         {
@@ -7061,7 +7223,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         FlowBlock? Fallback,
         SourceReference Source,
         SyntaxNode Syntax)
-        : FlowStatement(Identity, Source, Syntax);
+        : FlowStatement(Identity, Source, Syntax)
+    {
+        public bool Exhaustive => Value.Type?.TypeKind == TypeKind.Enum && Fallback is null;
+    }
 
     sealed record DecisionArmFlow(
         FlowIdentity Identity,

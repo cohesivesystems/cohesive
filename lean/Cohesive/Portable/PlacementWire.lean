@@ -1,4 +1,4 @@
-import Cohesive.Portable.IR
+import Cohesive.Relations.Pagination
 import Cohesive.Portable.DiagnosticWire
 
 /-!
@@ -102,6 +102,39 @@ structure Ordinal where
   nullable : Bool
   deriving ToJson, FromJson
 
+/-- Deployment evidence for pushing ordered pages into a native statement.
+All names are logical source fields. An index alone never proves uniqueness. -/
+structure PageAccess where
+  /-- Fields jointly unique within a partition. An empty list makes no uniqueness claim. -/
+  uniqueWithinPartition : List String
+  /-- Text fields constrained to ASCII, so binary order agrees with UTF-16 ordinal. -/
+  asciiFields : List String
+  /-- Actual ordered index prefixes with the adapter's binary text collation.
+  Each tuple lists fields in physical order with their forward directions. -/
+  orderedIndexes : List (List (String × Catalog.Direction))
+  deriving ToJson, FromJson
+
+/-- A candidate derived from the same physical keys that produce the statement.
+The manifest records the query, deployment and source revision. -/
+structure PageIndex where
+  /-- Binding owning the proposed index. -/
+  source : String
+  /-- Logical equality prefix followed by ordering fields. -/
+  keys : List (String × Catalog.Direction)
+  /-- Quoted, dialect-specific index terms including physical column names. -/
+  keySql : String
+  /-- A declared index supplies the requested prefix and any required ordering. -/
+  covered : Bool
+  deriving ToJson, FromJson
+
+/-- Indexes for acquiring inputs cannot establish the order of computed measures. -/
+inductive PageInput where
+  /-- Probe a scoped right table for each left occurrence. -/
+  | joinLookup (index : PageIndex)
+  /-- Restrict the driving scan and cluster the contributing rows by group key. -/
+  | groupInput (index : PageIndex)
+  deriving ToJson, FromJson
+
 /-- Native SQL mapping. Absence of the partition driver grant means denial. -/
 structure Table where
   /-- SQL namespace. -/
@@ -110,6 +143,8 @@ structure Table where
   columns : List Column
   /-- Stable order and presence evidence. -/
   ordinal : Ordinal
+  /-- Required on page drivers and on joins whose lookup must preserve cardinality. -/
+  pageAccess? : Option PageAccess := none
   /-- Optional tighter bound on aggregate input occurrences. -/
   maxAggregateRows? : Option Size := none
   /-- Explicit permission for a partition-only driver. -/
@@ -205,6 +240,8 @@ inductive Method where
   | aggregateJoin
   /-- Measures evaluated per outer occurrence. -/
   | correlatedAggregate
+  /-- Scoped, ordered windows with an optional exclusive continuation. -/
+  | orderedPage
   /-- Multiple ordered key lookups in one partition. -/
   | partitionBatch
   deriving ToJson, FromJson
@@ -225,6 +262,8 @@ inductive Feature where
   | integerOrder
   /-- Left-to-right conjunction. -/
   | shortCircuitAnd
+  /-- Checked integer scaling. -/
+  | checkedScale
   /-- Checked integer addition. -/
   | checkedAdd
   /-- Checked integer subtraction. -/
@@ -370,6 +409,12 @@ inductive Demand where
   | filter («requires» : List Feature)
   /-- Projected expressions. -/
   | project («requires» : List Feature)
+  /-- Ordered sum or full partition total. -/
+  | windowSum (ordered : Bool)
+  /-- Pair projection with optional fallback. -/
+  | projectedJoin (fallback : Bool) («requires» : List Feature)
+  /-- Unique ordered window. A boundary seeks strictly past the given tuple. -/
+  | orderedPage (limit offset : Nat) (keyset : Bool)
   /-- Global measures. -/
   | globalAggregate («requires» : List Feature)
   /-- Groups in first occurrence order. -/
@@ -423,6 +468,8 @@ inductive RejectionCode where
   | aggregateUnavailable
   /-- The lookup cannot lower a grouped input. -/
   | aggregation
+  /-- No certified lowering preserves the requested ordering and uniqueness. -/
+  | pagination
   /-- The reader cannot perform the bounded batch. -/
   | batchUnavailable
   /-- The binding has no execution domain or relation. -/
@@ -530,6 +577,10 @@ structure Manifest where
   decision : Decision
   /-- Evaluation order. -/
   stages : List Stage
+  /-- Ordered index advice for a directly mapped page, including a missing access path. -/
+  pageIndex? : Option PageIndex := none
+  /-- Supporting access paths keyed by scan occurrence, independent of final order. -/
+  pageInputs? : Option (ById PageInput) := none
   /-- Reasons for unavailable alternatives. -/
   rejected : List Rejection
   /-- SHA-256 over the canonical object excluding this field. -/

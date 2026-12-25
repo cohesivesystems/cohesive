@@ -95,19 +95,45 @@ pub(crate) type Object = serde_json::Map<String, serde_json::Value>;
 /// Positional values owned by one shape. Never carry slot numbers across revisions.
 pub(crate) type Row = Vec<Value>;
 
+/// Shape capabilities are local to the boundary admitting the layout.
+#[derive(Clone, Copy)]
+pub(super) enum Layout {
+    Flat,
+    Command,
+    #[cfg(feature = "databases")]
+    Import,
+}
+
 impl Shape {
     pub(super) fn validate(&self, enums: &Catalog, allow_lists: bool) -> Check<()> {
+        self.check_layout(
+            enums,
+            if allow_lists {
+                Layout::Command
+            } else {
+                Layout::Flat
+            },
+        )
+    }
+
+    pub(super) fn check_layout(&self, enums: &Catalog, layout: Layout) -> Check<()> {
         for (i, (name, kind)) in self.0.iter().enumerate() {
             if let Kind::Enum(id) = kind
                 && !enums.contains_key(id)
             {
                 return Err(format!("{name}: unknown enum '{id}'"));
             }
-            if let Kind::Collection(item) = kind {
-                if !allow_lists {
+            match (kind, layout) {
+                (Kind::Collection(item), Layout::Command) => item.validate(enums, false)?,
+                (Kind::Collection(_), _) => {
                     return Err(format!("{name}: collection outside root command (v3+)"));
                 }
-                item.validate(enums, false)?;
+                #[cfg(feature = "databases")]
+                (Kind::Object(child), Layout::Import) => child.check_layout(enums, layout)?,
+                (Kind::Object(_) | Kind::Optional(_), _) => {
+                    return Err(format!("{name}: unexpected record"));
+                }
+                _ => {}
             }
             if name.is_empty() || self.0[..i].iter().any(|(n, _)| n == name) {
                 return Err(format!("empty or duplicate field '{name}'"));
@@ -142,6 +168,13 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
         Ok(())
     } else {
         Err(format!("expected {expected:?}, got {actual:?}"))
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Target {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 }
 

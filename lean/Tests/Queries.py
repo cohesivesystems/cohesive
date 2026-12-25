@@ -40,14 +40,19 @@ def execute(path, partition, requests, error=None):
 def compare(path, suite):
     model = json.loads(suite["model"])
     name = model["query"]["id"]
-    if name == "fulfillment/order-coverage":
-        run("cohesive", "query", "Examples/Queries.lean", path)
+    examples = {"fulfillment/order-coverage": "Queries.lean",
+                "fulfillment/stock-page": "StockPage.lean",
+                "fulfillment/demand-page": "DemandPage.lean",
+                "fulfillment/reservation-page": "ReservationPage.lean"}
+    if name in examples:
+        source = examples[name]
+        run("cohesive", "query", "Examples/" + source, path)
         built = json.loads(path.read_text())["model"]
-        assert built.pop("source").startswith("Queries.lean:")
+        assert built.pop("source").startswith(source + ":")
         model.pop("source")
         assert built == model
         original = path.read_bytes()
-        run("cohesive", "query", "Examples/Queries.lean", path)
+        run("cohesive", "query", "Examples/" + source, path)
         assert path.read_bytes() == original
     else:
         package(path, suite["model"])
@@ -62,6 +67,34 @@ def compare(path, suite):
 
 
 def rejected(path, suites):
+    for change, message in [
+        (lambda q, p: q["requires"].remove("pagination"), "capability profile"),
+        (lambda q, p: p.update(limit=0), "page bounds"),
+        (lambda q, p: p.update(offset=1), "no offset"),
+        (lambda q, p: p.update(orderBy=[]), "page keys"),
+        (lambda q, p: p["orderBy"][1].pop("boundary"), "incomplete page boundary"),
+        (lambda q, p: p["orderBy"][1].update(boundary=["minimum"]), "page boundary type"),
+        (lambda q, p: p["orderBy"][1].update(field=["quantity"]), "distinct integer"),
+    ]:
+        query = json.loads(suites["nextPage"]["model"])
+        change(query, query["plan"]["page"][1])
+        package(path, json.dumps(query))
+        execute(path, "west", [], message)
+
+    for change, message in [
+        (lambda q, w: q["requires"].remove("relational-windows"), "capability profile"),
+        (lambda q, w: q["requires"].remove("projected-joins"), "capability profile"),
+        (lambda q, w: w[2].append("bad"), "non-required"),
+        (lambda q, w: w[3][0].update(direction="desc"), "partition direction"),
+        (lambda q, w: w[4][1].update(field=["sku"]), "repeated window key"),
+        (lambda q, w: w[4][0].update(boundary=["minimum"]), "window key"),
+        (lambda q, w: w[1]["join"][4].pop(), "join fallback"),
+    ]:
+        query = json.loads(suites["strictPrefix"]["model"])
+        change(query, query["plan"]["sumOver"])
+        package(path, json.dumps(query))
+        execute(path, "west", [], message)
+
     raw = suites["active"]["model"]
     package(path, raw)
     path.write_text(path.read_text().replace('"active"', '"different"'))

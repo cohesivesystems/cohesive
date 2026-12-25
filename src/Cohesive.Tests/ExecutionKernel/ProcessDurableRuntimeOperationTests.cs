@@ -11,6 +11,92 @@ public sealed class ProcessDurableRuntimeOperationTests
     static readonly TimeSpan WorkerLease = TimeSpan.FromMinutes(5);
 
     [Fact]
+    public async Task LostHistoryRequiresReconciliationAcrossWorkerReplacement()
+    {
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/durable-runtime-operation/history-loss",
+            semanticVariant: "history-loss",
+            durableOperationRetry: RequestRetrySemantics.ReconcileBeforeRetry);
+        var store = await InitializeStoreAsync(fixture, "history-loss");
+        var instance = fixture.Control.ProcessInstanceId;
+        var operation = fixture.Request.Context.EmissionId;
+        var context = Context(ProcessDurabilityTestFixture.CheckpointedAtUtc.AddMinutes(1));
+        var host = Runtime(store, new RejectingAdapterResolver());
+
+        var marked = await host.RequireInitialReconciliationAsync(context, fixture.Plan, instance, operation);
+        Assert.True(marked.Disposition == ProcessDurableRuntimeDisposition.Applied, FormatDiagnostics(marked.Diagnostics));
+        Assert.Equal(DurableOperationStatus.ReconciliationRequired, marked.Operation?.Status);
+        var attempt = Assert.Single(marked.Operation!.Attempts);
+        Assert.Null(attempt.DispatchedAtUtc);
+        Assert.Equal(DurableOperationFailurePhase.HistoryLoss, attempt.Failure?.Phase);
+        Assert.Equal(DurableOperationEffectEvidence.Ambiguous, attempt.Failure?.EffectEvidence);
+        var again = await host.RequireInitialReconciliationAsync(context, fixture.Plan, instance, operation);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Replayed, again.Disposition);
+        Assert.Equal(marked.Snapshot?.Revision, again.Snapshot?.Revision);
+
+        var unsupported = new CallerCancellationAdapter(fixture.Request.Contract);
+        var blocked = await Runtime(store, unsupported).AdvanceOperationAsync(context, fixture.Plan, instance, operation);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Incompatible, blocked.Disposition);
+        Assert.False(unsupported.Entered.IsCompleted);
+        var adapter = new BlockingReconciledOutcomeAdapter(fixture.Request.Contract);
+        adapter.Complete();
+        var replacement = new ProcessDurableRuntime(store, RejectingHost.Instance,
+            new("worker/replacement", WorkerLease), operationAdapterResolver: new SingleAdapterResolver(adapter));
+        var later = Context(context.UtcNow.Add(WorkerLease).AddSeconds(1));
+        var resolved = await replacement.AdvanceOperationAsync(later, fixture.Plan, instance, operation);
+        Assert.True(resolved.Operation?.Status == DurableOperationStatus.Dispositioned, FormatDiagnostics(resolved.Diagnostics));
+        Assert.Equal(0, adapter.ExecutionCalls);
+        Assert.Equal(1, adapter.ReconciliationCalls);
+        Assert.Equal(attempt.Claim.AttemptId, Assert.Single(resolved.Operation!.Reconciliations).AttemptId);
+        Assert.Null(Assert.Single(resolved.Operation.Attempts).DispatchedAtUtc);
+        var rejected = await replacement.RequireInitialReconciliationAsync(later, fixture.Plan, instance, operation);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Rejected, rejected.Disposition);
+    }
+
+    [Fact]
+    public void LostHistoryCannotBeRestoredAsAnUnprovenRetry()
+    {
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/durable-runtime-operation/history-restore",
+            semanticVariant: "history-restore",
+            durableOperationRetry: RequestRetrySemantics.ReconcileBeforeRetry);
+        var state = Executor(fixture).RequireInitialReconciliation(fixture.DurableOperation,
+            new("lost-claim"), "worker", ProcessDurabilityTestFixture.CheckpointedAtUtc.AddMinutes(1));
+        Assert.Throws<ArgumentException>(() => new DurableOperationState(
+            state.SchemaVersion, state.Request, state.Binding, state.CreatedAtUtc, state.Attempts,
+            recoveryRequirement: DurableOperationRecoveryRequirement.Retry));
+        Assert.Throws<ArgumentException>(() => new DurableOperationFailure(
+            DurableOperationFailurePhase.HistoryLoss, DurableOperationEffectEvidence.NotExecuted,
+            DurableOperationFailureDisposition.Retryable, DurableOperationFailureCodes.HistoryLoss));
+    }
+
+    [Theory]
+    [InlineData(true, DurableOperationStatus.RetryEligible)]
+    [InlineData(false, DurableOperationStatus.EscalationRequired)]
+    public async Task LostHistoryOnlyAllowsRetryAfterProofOfNonExecution(bool absent, DurableOperationStatus expected)
+    {
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/durable-runtime-operation/history-proof",
+            semanticVariant: "history-proof",
+            durableOperationRetry: RequestRetrySemantics.ReconcileBeforeRetry);
+        var store = await InitializeStoreAsync(fixture, "history-proof");
+        var instance = fixture.Control.ProcessInstanceId;
+        var operation = fixture.Request.Context.EmissionId;
+        var context = Context(ProcessDurabilityTestFixture.CheckpointedAtUtc.AddMinutes(1));
+        var proof = new AmbiguousThenNotExecutedAdapter(store, instance, fixture.Request.Contract);
+        var unresolved = new ReconciliationProbeAdapter(fixture.Request.Contract);
+        IDurableOperationAdapter adapter = absent ? proof : unresolved;
+        var runtime = Runtime(store, adapter);
+        var marked = await runtime.RequireInitialReconciliationAsync(context, fixture.Plan, instance, operation);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Applied, marked.Disposition);
+        var result = await runtime.AdvanceOperationAsync(context, fixture.Plan, instance, operation);
+        Assert.Equal(expected, result.Operation?.Status);
+        Assert.Equal(0, proof.ExecutionCalls + unresolved.ExecutionCalls);
+        Assert.Equal(1, proof.ReconciliationCalls + unresolved.ReconciliationCalls);
+        Assert.Single(result.Operation!.Reconciliations);
+    }
+
+    [Fact]
     public async Task Ek06_RequestOriginAndDispatchMarkerCommitBeforeExternalAdapterExecution()
     {
         var fixture = ProcessDurabilityTestFixture.Create(
@@ -306,6 +392,58 @@ public sealed class ProcessDurableRuntimeOperationTests
         var operation = Assert.IsType<DurableOperationState>(result.Operation);
         Assert.Equal(DurableOperationStatus.EscalationRequired, operation.Status);
         Assert.IsType<DurableOperationUnresolved>(Assert.Single(operation.Reconciliations).Observation);
+        Assert.Equal(1, adapter.ReconciliationCalls);
+    }
+
+    [Fact]
+    public async Task EscalationResumesOnceAndFencesStaleOrConflictingDecisions()
+    {
+        var fixture = ProcessDurabilityTestFixture.Create(
+            definitionId: "process/durable-runtime-operation/operator",
+            semanticVariant: "operator",
+            durableOperationRetry: RequestRetrySemantics.ReconcileBeforeRetry);
+        var checkpoint = ProcessDurabilityTestFixture.CopyCheckpoint(
+            fixture.Checkpoint,
+            durableOperations: [CreateReconciliationRequiredOperation(fixture)]);
+        // Persist the lookup and decision, then interrupt the reply admission commit.
+        var crash = ProcessStoreCrashScript.Once(ProcessStoreMutationKind.AggregateCommit,
+            ProcessStoreCrashPhase.BeforeAtomicCommit, occurrence: 3);
+        var store = new InMemoryProcessDurableStore(crash.ShouldCrash);
+        await InitializeStoreAsync(store, checkpoint, "operator");
+        var adapter = new ThrowingReconciliationAdapter(fixture.Request.Contract);
+        var context = Context(ProcessDurabilityTestFixture.CheckpointedAtUtc.AddMinutes(1));
+        var instance = checkpoint.ContinuationIdentity.ProcessInstanceId;
+        var blocked = await Runtime(store, adapter).AdvanceOperationAsync(
+            context, fixture.Plan, instance, fixture.Request.Context.EmissionId);
+        var identity = DurableOperationReferenceExecutor.GetRecoveryIntent(blocked.Operation!)!.Identity;
+        var stale = new DurableOperationRecoveryIdentity(identity.OperationId, identity.SourceAttemptId,
+            new(identity.SourceFence.Value + 1), identity.Requirement);
+        var ticket = ProcessDurabilityTestFixture.StringValue("ticket/42");
+        Task<ProcessDurableOperationResult> Decide(DurableOperationRecoveryIdentity key, string value) =>
+            Runtime(store, adapter, maxAmbiguousStoreMutationAttempts: 1).ResolveEscalationAsync(context, fixture.Plan, instance, key,
+                new RequestResultOutcome(new("result"), ProcessDurabilityTestFixture.StringValue(value)), ticket);
+
+        var rejected = await Decide(stale, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.StaleFence, rejected.Disposition);
+        Assert.Equal(blocked.Snapshot!.Revision, (await store.LoadAsync(context, instance))!.Revision);
+        var interrupted = await Decide(identity, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.CommitOutcomeUnknown, interrupted.Disposition);
+        Assert.True(crash.IsComplete);
+        var cut = (await store.LoadAsync(context, instance))!.Checkpoint;
+        Assert.Equal(DurableOperationStatus.Acknowledged, Assert.Single(cut.DurableOperations).Status);
+        var replyId = ProcessDurableRuntimeIdentities.OperationReply(identity.OperationId);
+        Assert.DoesNotContain(cut.Inbox, entry => entry.EmissionId == replyId);
+        var resolved = await Decide(identity, "confirmed");
+        Assert.Equal(ProcessDurableRuntimeDisposition.Applied, resolved.Disposition);
+        Assert.Equal(DurableOperationStatus.Dispositioned, resolved.Operation!.Status);
+        Assert.Equal(ticket, resolved.Operation.Acknowledgement!.AdapterEvidence);
+        Assert.Equal(identity, resolved.Operation.Acknowledgement.RecoveryIdentity);
+        Assert.Single(resolved.Operation.Reconciliations);
+        Assert.Equal(ProcessDurableRuntimeDisposition.Replayed, (await Decide(identity, "confirmed")).Disposition);
+        Assert.Equal(ProcessDurableRuntimeDisposition.IdentityConflict, (await Decide(identity, "other")).Disposition);
+        var stored = await store.LoadAsync(context, instance);
+        Assert.Equal(resolved.Snapshot!.Revision, stored!.Revision);
+        Assert.Single(stored.Checkpoint.Inbox, entry => entry.EmissionId == replyId);
         Assert.Equal(1, adapter.ReconciliationCalls);
     }
 

@@ -44,10 +44,14 @@ inductive ProblemCode where
   | workflowBinding
   /-- The operation could not evaluate a safe transition. -/
   | executionFailed
+  /-- An external value is outside its declared range or the database rewrote a correction. -/
+  | correctionMismatch
   /-- The current row could not be acquired or stored. -/
   | repositoryUnavailable
   /-- An adapter failed independently of the logical query result. -/
   | queryUnavailable
+  /-- The stored result cannot satisfy its declared freshness bound. -/
+  | materializationStale
   deriving ToJson, FromJson, DecidableEq
 
 /-- HTTP and JSON Lines share the same status for each invocation problem.
@@ -60,8 +64,8 @@ def ProblemCode.status : ProblemCode → Nat
   | .revisionMismatch => 412
   | .bodyTooLarge => 413
   | .invalidQueryArguments | .workflowBinding => 422
-  | .executionFailed => 500
-  | .repositoryUnavailable | .queryUnavailable => 503
+  | .executionFailed | .correctionMismatch => 500
+  | .repositoryUnavailable | .queryUnavailable | .materializationStale => 503
 
 /-- Safe default when the adapter has no more specific public explanation. -/
 def ProblemCode.message : ProblemCode → String
@@ -80,8 +84,10 @@ def ProblemCode.message : ProblemCode → String
   | .invalidQueryArguments => "invalid query arguments"
   | .workflowBinding => "invalid workflow binding"
   | .executionFailed => "execution failed"
+  | .correctionMismatch => "stored value violates the correction contract"
   | .repositoryUnavailable => "repository unavailable"
   | .queryUnavailable => "database query unavailable"
+  | .materializationStale => "materialized result exceeds the freshness bound"
 
 /-- Public explanation of an invocation failure. Provider details stay private. -/
 structure Problem where

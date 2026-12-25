@@ -10,6 +10,8 @@ public interface IPreparedAtomicProcess<TInput, TResult>
 {
     /// <summary>Bound process document.</summary>
     ExecutionDefinitionDocument Document { get; }
+    /// <summary>Authority and partition enforced by the bound executor.</summary>
+    InteractionAuthorityScope Scope { get; }
     /// <summary>Cooperative terminal budget.</summary>
     TimeSpan Timeout { get; }
     /// <summary>Run one attempt under the request identity.</summary>

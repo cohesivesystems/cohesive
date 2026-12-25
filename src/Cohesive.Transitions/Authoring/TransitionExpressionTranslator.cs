@@ -16,6 +16,10 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
     readonly ClrMemberPathResolver? memberPathResolver;
     ParameterExpression? currentStateParameter;
     ParameterExpression? currentSnapshotParameter;
+    object? localOwner;
+    TransitionAuthoringScope? localScope;
+    ParameterExpression? eventBefore;
+    ParameterExpression? eventAfter;
 
     public TransitionExpressionTranslator(
         EntityDefinition entityDefinition,
@@ -98,7 +102,21 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
         return true;
     }
 
-    public Expr Translate(LambdaExpression lambda)
+    internal Expr TranslateEvent(LambdaExpression source, object owner, TransitionAuthoringScope? scope)
+    {
+        eventBefore = source.Parameters[0];
+        eventAfter = source.Parameters[1];
+        try
+        {
+            return Translate(Expression.Lambda(source.Body, Expression.Parameter(typeof(TEntity)), source.Parameters[2]), owner, scope);
+        }
+        finally
+        {
+            eventBefore = eventAfter = null;
+        }
+    }
+
+    public Expr Translate(LambdaExpression lambda, object? owner = null, TransitionAuthoringScope? scope = null)
     {
         ArgumentNullException.ThrowIfNull(lambda);
         ParameterExpression entityParameter;
@@ -148,6 +166,10 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
                 throw new TransitionExpressionTranslationException("Transition expressions must declare either two lambda parameters (entity or entity snapshot, and transition parameters) or three (entity, entity state, and transition parameters).");
         }
 
+        var previousOwner = localOwner;
+        var previousScope = localScope;
+        localOwner = owner;
+        localScope = scope;
         var previousStateParameter = currentStateParameter;
         var previousSnapshotParameter = currentSnapshotParameter;
         currentStateParameter = stateParameter;
@@ -162,6 +184,8 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
         }
         finally
         {
+            localOwner = previousOwner;
+            localScope = previousScope;
             currentStateParameter = previousStateParameter;
             currentSnapshotParameter = previousSnapshotParameter;
         }
@@ -274,6 +298,18 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
 
     Expr TranslateMember(MemberExpression member, ParameterExpression entityParameter, ParameterExpression parametersParameter, Type? constantTypeHint = null)
     {
+        if (localOwner is not null && localScope is not null &&
+            member.Member.Name == nameof(TransitionLocal<int>.Value) &&
+            member.Expression is { } handle && typeof(ITransitionLocal).IsAssignableFrom(handle.Type))
+        {
+            if (ReadHandle(handle) is not ITransitionLocal local)
+                throw new TransitionExpressionTranslationException("Use a local returned directly by Let.");
+            return local.Read(localOwner, localScope);
+        }
+        if (eventBefore is not null && TryResolvePocoPath(member, eventBefore, out var before))
+            return Expr.Field(TransitionBindingIds.Before, before);
+        if (eventAfter is not null && TryResolvePocoPath(member, eventAfter, out var after))
+            return Expr.Field(TransitionBindingIds.After, after);
         if (TryResolveEntityFieldReference(member, entityParameter, out var field))
             return new FieldExpr(CreateFieldPath(field));
 
@@ -1071,6 +1107,15 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
                 $"Custom CLR operator '{declaringType.Name}.{method.Name}' has no portable Transition interpretation.");
         }
     }
+
+    // Only follow closure fields to a symbolic handle. Never run a captured getter or delegate.
+    static object? ReadHandle(Expression expression) => expression switch
+    {
+        ConstantExpression constant => constant.Value,
+        MemberExpression { Member: FieldInfo field, Expression: { } parent }
+            when ReadHandle(parent) is { } target => field.GetValue(target),
+        _ => null
+    };
 
     static bool TryTranslateCapturedConstant(Expression expression, out object? value)
     {

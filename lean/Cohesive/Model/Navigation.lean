@@ -9,6 +9,19 @@ a write target for an absent record or flattens collections.
 -/
 namespace Cohesive
 
+/-- A text identity on the referring side of a relationship. A null value
+has no target, while a present key can refer to a missing row. -/
+inductive TextReference (s : Shape) where
+  /-- Every source row supplies a key. -/
+  | required (path : Path s text)
+  /-- A source row can explicitly omit the association. -/
+  | nullable (path : Path s (.nullable .text))
+
+/-- Preserve absence without inventing a sentinel key. -/
+def TextReference.read : TextReference s → Record s → Option String
+  | .required p, row => some (p.read row)
+  | .nullable p, row => p.read row
+
 /-- Shape of a scalar selection, including each change of cardinality. -/
 inductive SelectionType where
   /-- The final scalar, including its exact enum when applicable. -/

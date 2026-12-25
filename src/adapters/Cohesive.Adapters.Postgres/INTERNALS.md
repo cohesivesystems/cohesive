@@ -28,6 +28,41 @@ provide partial semantic reconstruction: memory and canonical serialization cost
 aggregate. The ordered root manifest is also rewritten on a changed aggregate, although it is substantially smaller
 than the retained evidence it references.
 
+A store indexes at most 16 readers by process instance. This allows interleaved reads from eight active
+workers with space for turnover. FIFO eviction avoids recency updates on hits. Only reader selection
+uses the shared lock. A caller can finish with an evicted reader, but cannot replace its successor.
+Each reader holds one previously verified document and its private bytes by weak reference. A cache miss
+or collection only requires a fresh decode. The store retains at most 16 identifiers, with no strong
+references to the decoded documents in the cache. Instance identity is checked before publication.
+On an exact aggregate match it can reuse the entire immutable decode. Across revisions it can recognize
+an unchanged ordered commit history or one insertion. The reader walks both top-level receipt arrays
+under the checkpoint depth limit, comparing entire object slices byte for byte. It checks separator
+positions because a JSON reader alone would accept noncanonical whitespace. A changed receipt, deletion
+or another insertion sends the entire aggregate through the usual strict decoder.
+
+For a match, only previously verified objects and their commas are omitted from a temporary JSON buffer.
+The strict decoder and canonical writer check every remaining byte, including the current checkpoint,
+envelope and any insertion. The aggregate constructor then checks the merged history, including ordinal
+identity order, uniqueness and agreement with the current instance. The temporary buffer never reaches
+the store or caller. Only complete documents from verified reads can become reuse candidates. Collection
+or concurrent replacement may cost a full decode. Reading, hashing and comparing still scale with total bytes.
+
+Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
+uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded
+search window, excluding the first quarter of the maximum span from fallback candidates to bound rescanning.
+Short final pages remain legal. A new write can therefore choose different boundaries for the same canonical
+bytes. Readers follow the stored manifest, including old cuts, and never depend on reproducing those boundaries.
+
+On newly created page tables, bootstrap prefers LZ4 for the content column when PostgreSQL advertises it in
+`pg_settings`. Set `PreferLz4PageCompression = false` to inherit the server default, for example if a logical
+dump must restore on a server without LZ4. No session or database setting changes. Existing tables keep their
+column policy, even on repeated bootstrap. PostgreSQL transparently decompresses pages before integrity checks.
+
+The adapter sorts unique page fingerprints in ordinal order, looks up retained keys once, and submits missing
+pages in groups of at most 16 using the same Npgsql transaction. This bounds submitted content to 1 MiB per group
+at the default page limit. Each insert retains its authority-scoped conflict handling. The adapter awaits all
+groups before publishing the root. A later page failure rolls back earlier groups, including during legacy import.
+
 Mutations run against the reference in-memory interpretation, insert missing pages, and compare-and-swap the root in
 one transaction. A failed root comparison rolls back newly inserted pages and retries from the committed aggregate.
 Concurrent mutations for one instance serialize through its root revision; unrelated instances do not share an
@@ -766,6 +801,35 @@ scan: only its demanded fields are bound, and acquired inputs still use the pers
 identity and partition fields, the semantic observation-version column, and a batch limit. Construction rejects a
 missing, extra, duplicated, or type-incompatible field binding, so the supplied `EntityDefinition` remains the sole
 semantic field authority.
+
+Each mapped repository keeps up to 16 idle commands per fixed SQL template. The limit bounds retention,
+not concurrency. Overlapping executions take independent commands, and excess commands are disposed.
+Ordinary reads use data-source commands with the configured connection reset policy. Local row locks
+and writes borrow the caller's connection and transaction. After a successful execution the reader
+closes, parameter values are cleared, borrowed connections and transactions are detached, and the
+command drops connector-specific preparation state. Failures discard the command. Each reuse still
+validates text and binds every positional input. No results, credentials or row locks are cached by this mechanism.
+
+A PostgreSQL atomic Process session can reuse its last successful, authorized `FOR UPDATE`
+point read for the next transition on the exact registered entity, partition and identity. For example,
+checking that an order is absent leaves the inventory row locked for debit. Missing rows are never
+reused. Every transition consumes or discards the snapshot before any possible write, including
+creation on another table whose triggers might change the locked row. Authorization runs again
+and the write still checks the original `xmin`. The slot belongs to one serialized transaction
+attempt. Caller-managed local transactions keep reading their own state afresh.
+
+The atomic session forwards single-consumer `ValueTask` results for point reads and transitions.
+The participant keeps its operation lease across authorization and PostgreSQL awaits. The reducer
+awaits each result once before it can issue another command. The runtime can reuse completed
+state machines without retaining a second task per operation.
+
+For a dedicated Linux worker, benchmark the
+[.NET inline socket completion setting](https://learn.microsoft.com/en-us/dotnet/core/runtime-config/networking#socket-inline-completions)
+by starting a separate process with `DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1`.
+This can avoid a thread pool dispatch on the path from each PostgreSQL reply to the next command.
+It also lets application code run on socket event threads. Slow callbacks or heavy computation
+can delay unrelated sockets. Compare tail latency and throughput under the intended concurrency
+with the default process configuration. The adapter leaves this process-wide setting to the host.
 
 Reads may be partition-scoped; an unscoped identity that occurs in more than one partition is rejected as ambiguous.
 Writes validate the complete observation through the entity definition and require the mapped identity field to equal

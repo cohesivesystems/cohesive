@@ -1,5 +1,9 @@
 using Cohesive.Adapters.AspNet.Services;
 using Cohesive.Api.Services;
+using Cohesive.Api.Execution.Services;
+using Cohesive.Host.Services;
+using Cohesive.Identity;
+using Cohesive.Integrations;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -227,6 +231,69 @@ public sealed class AtomicLambdaTests
         {
             await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS {table}; DROP FUNCTION IF EXISTS {table}_abort(); DROP SEQUENCE IF EXISTS {table}_attempt;");
             await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task StreamAppendAndInventoryCreditShareAtomicScope()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var stock = "stock_" + Guid.NewGuid().ToString("N");
+        var lines = "lines_" + Guid.NewGuid().ToString("N");
+        var commands = new OrderCommands();
+        var placements = PostgresPersistenceBindings.Define(new("shop"), b =>
+        {
+            b.TransitionReceipts(new("public", stock + "_receipts", "local"));
+            b.Entity(Stocks, PostgresEntityRepositoryMapping.For(Stocks).Table("public", stock)
+                .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build());
+            b.Entity(EntityRuntime.For(commands.Lines).EventSourced(), PostgresEntityRepositoryMapping.For(commands.Lines).Table("public", lines)
+                .Identity(o => o.Id, "id").Partition(o => o.Tenant, "tenant").Column(o => o.Sku, "sku")
+                .Column(o => o.Remaining, "remaining").Column(o => o.Cancelled, "cancelled").Build());
+        });
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {stock}(id text, tenant text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                CREATE TABLE {lines}(id text, tenant text, sku text, remaining integer, cancelled integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {stock} VALUES ('sku','local',7,0), ('blocked','local',-1,0);
+                INSERT INTO {lines} VALUES ('one','local','sku',2,0,0), ('two','local','blocked',2,0,0), ('done','local','sku',0,0,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            var storage = await placements.BindAsync(db, "shop");
+            var command = storage.PrepareAtomic(commands.CancelRemainder, new InteractionAuthorityScope("shop", "local"),
+                (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(5), receipts: AtomicReceiptPolicy.StateOnly);
+            async Task Expect(string id, Admission expected)
+            {
+                var result = await command.ExecuteAsync(OperationContext.Create(), id);
+                Assert.False(result.IsTransitionRejected);
+                Assert.Equal(expected, result.RequireResult());
+            }
+            await Task.WhenAll(Expect("one", Admission.Accepted), Expect("one", Admission.Accepted));
+            var refusal = await command.ExecuteAsync(OperationContext.Create(), "two");
+            Assert.True(refusal.IsTransitionRejected);
+            Assert.Throws<InvalidOperationException>(() => refusal.RequireResult());
+            var worker = new PrincipalRef("jobs", PrincipalKind.ServiceAccount);
+            var scope = new ScopeRef("local", "shop", PartitionKey: "local");
+            var identity = new IdentityContext(worker,
+                EffectiveScope: new([scope], ScopeSelectionMode.Single, ScopeSelectionSource.System),
+                Grants: [new(worker, scope, ["cancel"], "tests")]);
+            var publication = command.BindSource(identity, "shop", "cancel", "job",
+                    (string id) => "cancel", (_, id) => id)
+                .AsPublication([Admission.Accepted], [Admission.Missing, Admission.Conflict]);
+            Assert.Equal(PublicationDecision.TransitionRejected, await publication.PublishAsync("batch", "two", default));
+            Assert.Equal(PublicationDecision.Accepted, await publication.PublishAsync("batch", "one", default));
+            await using var counts = db.CreateCommand($"""
+                SELECT string_agg(subject || '/' || position, ',' ORDER BY subject, position)
+                FROM {lines}__events
+                """);
+            Assert.Equal("done/1,one/1,one/2,two/1", await counts.ExecuteScalarAsync());
+            await using var balance = db.CreateCommand($"SELECT units FROM {stock} WHERE id='sku'");
+            Assert.Equal(9, await balance.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {lines}, {stock}, {lines}__events; DROP FUNCTION IF EXISTS {lines}__events()");
+            await drop.ExecuteNonQueryAsync();
         }
     }
 

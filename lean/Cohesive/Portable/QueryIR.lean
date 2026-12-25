@@ -39,6 +39,14 @@ dropping the Lean catalog slot and path witnesses. -/
 inductive Node : Shape → Shape → Type where
   /-- Read one exact source in the invocation partition. -/
   | scan (source : Ref) : Node a r
+  /-- Ordered window with paths relative to input and invocation. -/
+  | page (input : Node a r) (spec : Catalog.Page (Catalog.PageColumn (List String))) : Node a r
+  /-- Exact sum on a partition, excluding the current row when an order is supplied. -/
+  | sumOver (name : String) (input : Node a r) (value : List String)
+      (byKey order : List (Catalog.PageColumn (List String))) : Node a (.field name integer r)
+  /-- Projected pairs with an optional same-shape fallback for unmatched left rows. -/
+  | join (left : Node a l) (right : Node a r) (test : Term .flag)
+      (matched : Projection Column out) (fallback : Option (Projection Column out)) : Node a out
   /-- A filter after grouping sees the grouped row. -/
   | filter (input : Node a r) (test : Term .flag) : Node a r
   /-- Compute one output row per input occurrence. -/
@@ -74,7 +82,7 @@ abbrev Document := IR.Document Definition
 
 private def sameColumn : {k : Contract} → Column k → Column k → Bool
   | .scalar _, a, b => a == b
-  | .object _, a, b | .optional _, a, b | .collection _, a, b => a == b
+  | .object _, a, b | .nullable _, a, b | .optional _, a, b | .collection _, a, b => a == b
 
 private def sameKey : {k : Contract} → Key k → Key k → Bool
   | _, .scalar a, .scalar b => a == b
@@ -92,18 +100,20 @@ private def sameMeasure : {k : Contract} → Measure k → Measure k → Bool
 
 -- Compare intermediate labels and types too. A later projection can hide a
 -- changed grouping key, argument contract or optional field from the result.
-private def sameFields (eq : ∀ {k}, f k → f k → Bool) :
-    Projection f a → Projection f b → Bool
-  | .nil, .nil => true
-  | .cons (name := n) (k := k) x xs, .cons (name := m) (k := l) y ys =>
-    n == m && (if h : l = k then eq x (h ▸ y) else false) && sameFields eq xs ys
-  | _, _ => false
-
 private def sameMode : Catalog.Observe s k → Catalog.Observe t j → Bool
   | .scalar, .scalar | .collect, .collect | .existsRow, .existsRow => true
   | _, _ => false
 
 private def same : {a r b s : Shape} → Node a r → Node b s → Bool
+  | _, _, _, _, .sumOver n x f k o, .sumOver m y g j p =>
+    n == m && f == g && k == j && o == p && same x y
+  | _, _, _, _, .join l r p a b, .join x y q c d =>
+    p == q && sameFields sameColumn a c && same l x && same r y &&
+      match b, d with
+      | none, none => true
+      | some u, some v => sameFields sameColumn u v
+      | _, _ => false
+  | _, _, _, _, .page x p, .page y q => p == q && same x y
   | _, _, _, _, .scan x, .scan y => x == y
   | _, _, _, _, .filter x p, .filter y q => p == q && same x y
   | _, _, _, _, .project x xs, .project y ys => sameFields sameColumn xs ys && same x y
@@ -114,6 +124,13 @@ private def same : {a r b s : Shape} → Node a r → Node b s → Bool
   | _, _, _, _, .bind n x y a u, .bind m l r b v =>
     n == m && sameMode u v && sameFields sameColumn a b && same x l && same y r
   | _, _, _, _, _, _ => false
+
+/-- Fold operator requirements across both branches, including correlated children. -/
+def Node.anyOperator (test : ∀ {a r}, Node a r → Bool) (node : Node a r) : Bool :=
+  test node || match node with
+    | .scan .. => false
+    | .sumOver _ x .. | .filter x _ | .page x _ | .project x _ | .group x _ _ => x.anyOperator test
+    | .join x y .. | .leftJoin _ x y _ _ _ | .bind _ x y _ _ => x.anyOperator test || y.anyOperator test
 
 instance : BEq Definition where
   beq a b := a.params == b.params && a.result == b.result && a.sources == b.sources &&

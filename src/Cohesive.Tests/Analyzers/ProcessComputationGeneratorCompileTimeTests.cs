@@ -944,6 +944,35 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
     }
 
     [Theory]
+    [InlineData("return process.Unreachable<string>();")]
+    [InlineData("if (input) return process.Unreachable<string>(); return \"ok\";")]
+    [InlineData("if (input) { if (!input) { return process.Unreachable<string>(); } } return \"ok\";")]
+    [InlineData("if (input) return \"ok\"; return process.Unreachable<string>();")]
+    [InlineData("switch (input) { case true: return \"ok\"; default: break; } return process.Unreachable<string>();")]
+    public void Reachable_marker_is_rejected_at_the_return(string body)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            namespace Sample;
+            [GenerateProcessDefinition(nameof(Run))]
+            public static partial class Example
+            {
+                private static async ProcessTask<string> Run(ProcessContext process, bool input)
+                {
+                    {{body}}
+                }
+            }
+            """;
+        var run = RunGenerator(CreateCompilation(source), out _);
+        var diagnostic = Assert.Single(run.Results.SelectMany(x => x.Diagnostics));
+        Assert.Equal("COHPC003", diagnostic.Id);
+        Assert.Contains("path can reach process.Unreachable", diagnostic.GetMessage());
+        Assert.Equal("return process.Unreachable<string>();",
+            diagnostic.Location.SourceTree!.GetText().ToString(diagnostic.Location.SourceSpan));
+        Assert.Empty(run.Results.SelectMany(x => x.GeneratedSources));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void Enum_switch_requires_every_declared_outcome(bool complete)
@@ -2726,6 +2755,100 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
                 || diagnostic.Id == "CS1503");
     }
 
+    [Theory]
+    [InlineData("(TransitionRejection)99")]
+    [InlineData("Mode")]
+    public void RejectionPolicyMustBeKnownAtBuildTime(string policy)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<string, bool>
+            {
+                static Transition<Item, string, bool> Approve => null!;
+                static TransitionRejection Mode => TransitionRejection.Abort;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
+                {
+                    var approved = await process.Transition(Approve, input, input, onRejection: {{policy}});
+                    return approved;
+                }
+            }
+            public sealed record Item(string Id);
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        Assert.Contains("onRejection must be a constant", Assert.Single(result.Diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public void RequiredLocalPreservesNestedWirePathAndExplicitTypedRefusal()
+    {
+        var source = """
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+            using System.Text.Json.Serialization;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<Request, bool>
+            {
+                static Transition<Item, bool, bool> Approve => null!;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, Request input)
+                {
+                    var policy = process.RequireValue(input.Policy);
+                    var approved = await process.Transition(Approve, input.Id, policy.Rules.Paused,
+                        onRejection: TransitionRejection.ReturnOutcome);
+                    return approved;
+                }
+            }
+            public sealed record Request(string Id, Policy? Policy);
+            public sealed record Policy(Rules Rules);
+            public sealed record Rules([property: JsonPropertyName("paused_flag")] bool Paused);
+            public sealed record Item(string Id);
+            """;
+        var compilation = CreateCompilation(source).AddReferences(
+            MetadataReference.CreateFromFile(typeof(System.Text.Json.Serialization.JsonPropertyNameAttribute).Assembly.Location));
+        var result = RunGenerator(compilation, out var compiled);
+        Assert.Empty(result.Diagnostics);
+        Assert.DoesNotContain(compiled.GetDiagnostics(), d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        var code = Assert.Single(result.Results.SelectMany(r => r.GeneratedSources)).SourceText.ToString();
+        Assert.Contains("ExprFunctionNames.SelectMember", code);
+        Assert.Contains("ExprFunctionNames.RequireValue", code);
+        Assert.Contains("ForField(\"Rules\")", code);
+        Assert.Contains("ForField(\"paused_flag\")", code);
+        Assert.Contains("returnRejection: true", code);
+    }
+
+    [Fact]
+    public void BooleanTransitionResultDoesNotHaveAnOutcomeWrapper()
+    {
+        var source = """
+            using Cohesive.Processes.Authoring;
+            using Cohesive.Transitions.Authoring;
+            using Cohesive.Processes.IR;
+
+            [Process("test/decision", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
+            public sealed partial class Decision : ProcessModel<string, bool>
+            {
+                static Transition<Item, string, bool> Approve => null!;
+                protected override async ProcessTask<bool> Execute(ProcessContext process, string input)
+                {
+                    var approved = await process.TryTransition(Approve, input, input);
+                    if (!approved.Outcome) return false;
+                    return true;
+                }
+            }
+            public sealed record Item(string Id);
+            """;
+        var result = RunGenerator(CreateCompilation(source), out _);
+        var error = Assert.Single(result.Diagnostics);
+        Assert.Equal("COHPC004", error.Id);
+        Assert.Contains("already a Boolean", error.GetMessage());
+        Assert.Contains("without .Outcome", error.GetMessage());
+    }
+
     [Fact]
     public void Generator_LowersTypedTransitionHandleToItsExactReference()
     {
@@ -3174,9 +3297,9 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
             static diagnostic => diagnostic.Id == "COHPC003");
 
         Assert.All(runResult.Results, static result => Assert.Null(result.Exception));
-        Assert.Contains("neither returns the occurrence value nor terminates", diagnostic.GetMessage());
+        Assert.Contains("path can reach process.Unreachable", diagnostic.GetMessage());
         Assert.Contains(
-            "case Rejected(var failure)",
+            "return process.Unreachable<Observation>();",
             diagnostic.Location.SourceTree!.GetText().GetSubText(diagnostic.Location.SourceSpan).ToString());
     }
 

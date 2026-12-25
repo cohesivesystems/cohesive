@@ -34,6 +34,44 @@ def dotted : Navigation (shape { «unit.cost» : integer }) (.scalar .integer) :
   path% «unit.cost»
 example : (IR.Selector.lower dotted).leaf = ["unit.cost"] := rfl
 
+-- All three navigation markers, including literal dots in labels, reuse path%.
+example : ((fun r => r.details.items[*].stock?.quantity) :
+    Navigation Root (.many (.nullable (.scalar .integer)))) = amounts := rfl
+example : ((fun r => r.details.items[*].stock!.quantity) :
+    Navigation Root (.many (.scalar .integer))) = required := rfl
+example : ((fun i => i.stock?.quantity) : Navigation Item (.nullable (.scalar .integer))) =
+    (path% stock?.quantity : Navigation Item (.nullable (.scalar .integer))) := rfl
+example : ((fun r => r.«unit.cost») :
+    Navigation (shape { «unit.cost» : integer }) (.scalar .integer)) = dotted := rfl
+example : ((fun r => r.details.items) : Path Root (collection Item)) =
+    (path% details.items : Path Root (collection Item)) := rfl
+
+-- Ordinary Lean lambdas still elaborate in the same scope.
+example : [1, 2].map (fun n => n + 1) = [2, 3] := rfl
+
+/-- error: expected a field of 'd' -/
+#guard_msgs in
+example : Path Detail integer := fun d => other.quantity
+
+/-- error: unknown field 'missing' -/
+#guard_msgs in
+example : Path Detail integer := fun d => d.missing
+
+/-- error: ambiguous field 'id' -/
+#guard_msgs in
+example : Path (.field "id" text (.field "id" text .nil)) text := fun r => r.id
+
+/-- error: field 'quantity' has type integer, expected text -/
+#guard_msgs in
+example : Path Detail text := fun d => d.quantity
+
+example : True := by
+  fail_if_success
+    let _ : Path Item integer := fun i => i.stock!.quantity
+  fail_if_success
+    let _ : Navigation Root (.scalar .integer) := fun r => r.details.items[*].stock!.quantity
+  trivial
+
 -- The same projection values work with ordinary records outside HTTP.
 def visible : RecordProjection Item :=
   projection fun x => { amount := x.stock?.quantity }

@@ -224,7 +224,8 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
         public bool SupportsCurrentMembership => true;
 
         public IAtomicProcessBinding BindAtomic<TInput, TResult>(ProcessModel<TInput, TResult> model,
-            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization)
+            InteractionAuthorityScope scope, ServiceProcessOperation operation, IServiceInvocationAuthorization authorization,
+            ParticipantGrant? participant = null)
         {
             // Direct callers can supply a different model after offline admission. Verify the entire
             // dependency set before allowing one native provider to own its transaction.
@@ -234,7 +235,7 @@ public sealed class ServiceStorageComposition : IServiceStorageComposition
                 throw Failure("services.binding.atomicityUnsupported", $"Command '{operation.Id}' requires one transactional provider.");
             if (authorization is IdentityServiceInvocationAuthorization { Directory: not null } && !atomic.SupportsCurrentMembership)
                 throw Failure("services.binding.membershipUnsupported", $"Command '{operation.Id}' cannot enlist its membership authority.");
-            return atomic.BindAtomic(model, scope, operation, authorization);
+            return atomic.BindAtomic(model, scope, operation, authorization, participant);
         }
 
         public IEntityRepository Repository(ValueContract observation) => owner.repositories.TryGetValue(observation, out var index)

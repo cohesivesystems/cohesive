@@ -56,7 +56,12 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service", full: true)` for the
+Use `learn(example: "PostAs")` once for the binding. `IActorCommand`, `ParticipantGrant` and
+`PostgresMembershipDirectory` are aliases for the same snippet. Use `learn(example: "ApproveCard")`
+for the Process and replay path. The CLI equivalents are `cohesive snippet PostAs` and
+`cohesive snippet ApproveCard`.
+
+For the complete host use `learn(topic: "atomic-service", full: true)` for the
 [library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
 atomically. Use `learn(example: "TryTransition")` to see how the Process acknowledges a repeated suspension
 and `learn(example: "GetMany")` for a protected list scoped to the caller’s campus. Set `LIBRARY_DB` to a disposable
@@ -335,6 +340,16 @@ keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
 console project. This supplies the shared framework dependencies that such a feed
 can omit. The example runs with the published adapter package alone when its full
 NuGet dependency closure is available.
+
+## Explain an exported definition
+
+Call `explain(id: "orders/cancel", expectedSnapshot)` after resolving an exact ID.
+This uses the same reader as [the CLI](../../Cohesive.Sdk.Cli/README.md#read-an-exported-application).
+The 2,048-byte default applies to the compact JSON page, excluding JSON-RPC framing.
+Pass `offset: nextOffset` with the same snapshot for more facts, or raise `bytes` up to
+16,384 for an oversized fact. Use `inspect` for omitted details and re-export stale
+inputs. Unavailable sources and incomplete reference coverage are explicit. A summary
+cannot establish what unexported handlers, database bindings or running services do.
 
 ### Trace an atomic POST
 

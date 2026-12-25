@@ -191,6 +191,21 @@ public sealed record FulfillmentResult(FulfillmentStatus Status, FulfillmentOutc
 /// <summary>Quantity-only inventory intent; the binding selects the authoritative SKU.</summary>
 /// <param name="Quantity">Positive units to reserve or release.</param>
 public sealed record StockQuantity(int Quantity);
+/// <summary>The reserve transition cannot release stock.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ReserveOutcome>))]
+public enum ReserveOutcome
+{
+    /// <summary>Stock was decremented.</summary>
+    Reserved,
+    /// <summary>Quantity must be positive.</summary>
+    InvalidQuantity,
+    /// <summary>Available stock cannot satisfy the request.</summary>
+    InsufficientStock
+}
+/// <summary>The result of trying to reserve stock.</summary>
+/// <param name="Outcome">Decision made against the inventory row.</param>
+public sealed record ReserveResult(ReserveOutcome Outcome);
+
 /// <summary>Closed stock mutation outcome.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<StockOutcome>))]
 public enum StockOutcome
@@ -245,7 +260,7 @@ public sealed class ReservationTransitions
 public sealed class InventoryTransitions
 {
     /// <summary>Checks stock and decrements it atomically with the operation receipt.</summary>
-    public Transition<InventoryItem, StockQuantity, StockResult> Reserve { get; }
+    public Transition<InventoryItem, StockQuantity, ReserveResult> Reserve { get; }
     /// <summary>Compensates a previously accepted reservation in this process.</summary>
     public Transition<InventoryItem, StockQuantity, StockResult> Release { get; }
 
@@ -253,14 +268,14 @@ public sealed class InventoryTransitions
     /// <param name="inventory">Canonical inventory entity authority.</param>
     public InventoryTransitions(DomainEntity<InventoryItem> inventory)
     {
-        Reserve = inventory.Transition<StockQuantity, StockResult>(
-            id: new("fulfillment/reserve"), revision: new("2"), transition => transition
+        Reserve = inventory.Transition<StockQuantity, ReserveResult>(
+            id: new("fulfillment/reserve"), revision: new("3"), transition => transition
                 .Requires((item, input) => input.Quantity > 0,
-                    (_, _) => new StockResult(StockOutcome.InvalidQuantity))
+                    (_, _) => new ReserveResult(ReserveOutcome.InvalidQuantity))
                 .Requires((item, input) => item.Available >= input.Quantity,
-                    (_, _) => new StockResult(StockOutcome.InsufficientStock))
+                    (_, _) => new ReserveResult(ReserveOutcome.InsufficientStock))
                 .Set(new("stock/update"), item => item.Available, (item, input) => item.Available - input.Quantity)
-                .Return(new StockResult(StockOutcome.Reserved)));
+                .Return(new ReserveResult(ReserveOutcome.Reserved)));
 
         Release = inventory.Transition<StockQuantity, StockResult>(
             id: new("fulfillment/release"), revision: new("2"), transition => transition
@@ -273,7 +288,7 @@ public sealed class InventoryTransitions
 
 /// <summary>Canonical multi-entity sequence. This syntax is compiled into Process IR, never executed as C#.</summary>
 /// <param name="domain">Entity and transition authority used by the process.</param>
-[Process(id: "fulfillment/submit", revision: "8")]
+[Process(id: "fulfillment/submit", revision: "9")]
 public sealed partial class FulfillmentProcess(FulfillmentDomain domain) : ProcessModel<FulfillOrder, FulfillmentResult>
 {
     /// <inheritdoc />
@@ -297,14 +312,12 @@ public sealed partial class FulfillmentProcess(FulfillmentDomain domain) : Proce
         var reserved = await process.Transition(domain.InventoryTransitions.Reserve, input.Sku, new StockQuantity(input.Quantity));
         switch (reserved.Outcome)
         {
-            case StockOutcome.InvalidQuantity:
+            case ReserveOutcome.InvalidQuantity:
                 return new FulfillmentResult(FulfillmentStatus.Rejected, FulfillmentOutcome.InvalidQuantity);
-            case StockOutcome.InsufficientStock:
+            case ReserveOutcome.InsufficientStock:
                 return new FulfillmentResult(FulfillmentStatus.Rejected, FulfillmentOutcome.InsufficientStock);
-            case StockOutcome.Reserved:
+            case ReserveOutcome.Reserved:
                 break;
-            case StockOutcome.Released:
-                return process.Unreachable<FulfillmentResult>();
         }
         var submitted = await process.Transition(domain.OrderTransitions.Submit, input.OrderId);
         if (submitted.Outcome == SubmissionOutcome.Submitted)

@@ -1,6 +1,6 @@
 import Cohesive.Portable
 
-/-! Executable codec vectors, including wire widths and inferred-only layouts.
+/-! Executable codec vectors, including wire widths and inferred query layouts.
 The Rust tests consume this output without a Lean runtime dependency. -/
 open Cohesive Cohesive.Portable
 open Lean (Json toJson)
@@ -33,7 +33,7 @@ def main : IO Unit := do
   let root : Wire.Entity := ⟨"order", 3, [("id", .text), ("scope", .text), ("sku", .text)], "id", "scope"⟩
   let target : Wire.Entity := ⟨"stock", 7, ("scope", .text) :: item, "sku", "scope"⟩
   let domain : Wire.Domain := ⟨[root, target], [⟨"sku", target.id, target.revision⟩]⟩
-  let read : Wire.Read := ⟨"order/item", 4, root.id, root.revision, [("item", "sku")]⟩
+  let read : Wire.Read := ⟨"order/item", 4, root.id, root.revision, [("item", "sku")], none⟩
   IO.println (Json.mkObj [("enums", Wire.enumCatalog enums), ("command", toJson command),
     ("inferred", toJson inferred), ("checks", toJson checks), ("domain", toJson domain),
     ("read", toJson read)]).compress

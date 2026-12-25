@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
+using Cohesive.Model;
 using Cohesive.Model.Serialization;
 
 namespace Cohesive.Processes.Execution;
@@ -161,6 +162,26 @@ public sealed record ProcessOperationResult
 
     /// <summary>Whether the operation completed with a typed value.</summary>
     public bool IsSuccessful => Value is not null && Failure is null;
+
+    /// <summary>Reads a concrete operation result through the prepared plain JSON projection.</summary>
+    /// <typeparam name="T">Expected CLR payload type.</typeparam>
+    /// <returns>The disclosed domain value. Mutable results are independent across calls.</returns>
+    /// <remarks>Uses the same plain JSON contract as <see cref="ObservationValue.Deserialize{T}"/>.
+    /// This projects already authorized evidence. It does not validate the operation contract,
+    /// resolve a receipt, or establish that the enclosing transaction committed.</remarks>
+    /// <exception cref="InvalidOperationException">The operation failed, has no concrete value,
+    /// or the payload has no plain JSON representation.</exception>
+    /// <exception cref="System.Text.Json.JsonException">Conversion failed or produced null.</exception>
+    /// <exception cref="NotSupportedException">The requested CLR contract is unsupported.</exception>
+    public T RequireValue<T>()
+    {
+        if (Value?.Value is not { } payload)
+            throw new InvalidOperationException("The operation returned no concrete value.");
+
+        // The shared materializer caches the decoder by type, never the mutable result.
+        var read = ObservationMaterializer.PrepareJsonValue<T>();
+        return read(payload) ?? throw new System.Text.Json.JsonException("The operation value decoded to null.");
+    }
 
     /// <summary>Determines whether the result is one closed success or failure outcome.</summary>
     /// <returns>

@@ -35,7 +35,14 @@ private def domain (d : IR.EntityDefinition) : Lower Domain := do
 /-- Bind projected columns against the exact source revision. -/
 def readDefinition (q : IR.ReadDefinition) : Except String Read := do
   let .declared root .. := q.owner.subject | throw "expected declared point read target"
-  return ⟨q.target.id, q.target.revision, root.id, root.revision, q.columns⟩
+  let values := scalarColumns .entity q.columns
+  -- Preserve existing pins when a query only renames source fields.
+  let direct := values.filterMap fun
+    | (name, .entity field) => some (name, field)
+    | _ => none
+  let compact := direct.length == values.length
+  return ⟨q.target.id, q.target.revision, root.id, root.revision,
+    if compact then direct else [], if compact then none else some values⟩
 
 /-- Encode the creation contract with its vacant identity slot intact. -/
 def initializer (c : IR.Initializer) : IR.Ref × RowValue :=

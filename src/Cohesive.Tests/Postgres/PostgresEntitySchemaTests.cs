@@ -1,5 +1,6 @@
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Sql;
+using Cohesive.Adapters.Postgres.Integrations;
 using Cohesive.Model;
 using Cohesive.Transitions.Authoring;
 
@@ -9,6 +10,39 @@ public sealed class PostgresEntitySchemaTests
 {
     public sealed record Parent(string Id, string Partition, string Note);
     public sealed record Child(string Id, string Partition, string ParentId, int Quantity);
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task Delivery_columns_survive_reopen_and_reject_drift()
+    {
+        await using var db = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = $"requests_{Guid.NewGuid():N}";
+        var parent = new DomainModelBuilder().Entity<Parent>("schema/parent");
+        var mapping = PostgresEntityRepositoryMapping.For(parent).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Partition, "tenant").Column(x => x.Note, "note").Build();
+        var bindings = PostgresPersistenceBindings.Define(new("db"), b => b.Entity(parent, mapping)
+            .Schema(PostgresSchemaInitialization.CreateIfMissing, schema =>
+                schema.Delivery(parent, new() { DueColumn = "retry_at", PersistParkReason = true })));
+        try
+        {
+            await bindings.PrepareSchemaAsync(db);
+            await using (var insert = db.CreateCommand($"""
+                INSERT INTO {table}(id, tenant, note, observation_version) VALUES ('x','a','data',1)
+                RETURNING retry_at <= now() AND delivery_attempts = 0 AND delivery_key IS NULL AND delivery_park_reason IS NULL
+                """))
+                Assert.True((bool)(await insert.ExecuteScalarAsync())!);
+            await bindings.PrepareSchemaAsync(db);
+            await using (var alter = db.CreateCommand($"ALTER TABLE {table} ALTER COLUMN retry_at DROP DEFAULT"))
+                await alter.ExecuteNonQueryAsync();
+            var drift = await Assert.ThrowsAsync<PostgresSchemaValidationException>(() => bindings.PrepareSchemaAsync(db));
+            Assert.Equal(PostgresSchemaDiagnosticCodes.DefaultMismatch, drift.Code);
+            Assert.Equal("retry_at", drift.Column);
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task Declared_index_requires_the_exact_live_access_path()

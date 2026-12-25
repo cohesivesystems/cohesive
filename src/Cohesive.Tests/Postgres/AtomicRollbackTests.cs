@@ -53,17 +53,21 @@ public sealed class AtomicRollbackTests
                 INSERT INTO {orders} VALUES ('already','local',true,0);
                 """);
             await setup.ExecuteNonQueryAsync();
+            var audit = await storage.InstallAuditAsync(EntityAudit.For(Stocks).Field(s => s.Units, "Stock"));
             await using var balance = db.CreateCommand($"SELECT units FROM {stock}");
             var refusal = await strict.ExecuteAsync(OperationContext.Create(), "already");
             Assert.True(refusal.IsTransitionRejected);
             Assert.Equal(2, await balance.ExecuteScalarAsync());
+            Assert.Empty((await audit.ReadAsync("local", "sku"))!.Changes);
             var result = await handled.ExecuteAsync(OperationContext.Create(), "already");
             Assert.False(result.RequireResult());
             Assert.Equal(1, await balance.ExecuteScalarAsync());
+            Assert.Equal("Stock 2 → 1", Assert.Single((await audit.ReadAsync("local", "sku"))!.Changes).Summary);
         }
         finally
         {
-            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS {stock}, {orders}");
+            await using var cleanup = db.CreateCommand(
+                $"DROP TABLE IF EXISTS {stock}, {orders}, {stock}__audit; DROP FUNCTION IF EXISTS {stock}__audit();");
             await cleanup.ExecuteNonQueryAsync();
         }
     }

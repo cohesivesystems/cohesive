@@ -1,4 +1,4 @@
-//! One PostgreSQL step owns at most one command transaction. A serialized command
+//! A step owns its command transaction or borrows an enclosing transaction. A serialized command
 //! takes the subject lock *before* its first observation. Read committed
 //! gives the next statement a fresh snapshot after waiting. Never combine
 //! lock acquisition with the receipt lookup in one statement.
@@ -33,22 +33,50 @@ pub(super) async fn lock(
     Ok(())
 }
 
-/// Early return, error or cancellation drops an open transaction and rolls it
-/// back. Only publication commits. No lock survives on a pooled connection.
+// A borrowed transaction must never commit or recover independently.
+enum Session<'a> {
+    Optimistic,
+    Serialized(Transaction<'static, Postgres>),
+    Borrowed(&'a mut Transaction<'static, Postgres>),
+}
+
+impl Session<'_> {
+    fn active(&mut self) -> Option<&mut Transaction<'static, Postgres>> {
+        match self {
+            Self::Optimistic => None,
+            Self::Serialized(tx) => Some(tx),
+            Self::Borrowed(tx) => Some(tx),
+        }
+    }
+}
+
 pub(super) struct Step<'a> {
     db: &'a PostgresApplication,
-    tx: Option<Transaction<'static, Postgres>>,
+    session: Session<'a>,
 }
 
 impl<'a> Step<'a> {
     pub fn new(db: &'a PostgresApplication) -> Self {
-        Self { db, tx: None }
+        Self {
+            db,
+            session: Session::Optimistic,
+        }
+    }
+
+    pub fn in_scope(
+        db: &'a PostgresApplication,
+        tx: &'a mut Transaction<'static, Postgres>,
+    ) -> Self {
+        Self {
+            db,
+            session: Session::Borrowed(tx),
+        }
     }
 
     pub async fn acquire(&mut self, partition: &str, root: &str, key: &str) -> Result<()> {
         let mut tx = self.db.pool.begin().await.map_err(database)?;
         lock(&mut tx, partition, root, key).await?;
-        self.tx = Some(tx);
+        self.session = Session::Serialized(tx);
         Ok(())
     }
 }
@@ -58,7 +86,7 @@ impl Store for Step<'_> {
         let query = sqlx::query_as::<_,(String,String,String,Json,Json)>(
             "SELECT root,key,operation,payload,decision FROM cohesive.receipts WHERE instance=$1 AND step=$2")
             .bind(id.instance).bind(id.step);
-        let row = match self.tx.as_mut() {
+        let row = match self.session.active() {
             Some(tx) => query.fetch_optional(&mut **tx).await,
             None => query.fetch_optional(&self.db.pool).await,
         }
@@ -81,7 +109,7 @@ impl Store for Step<'_> {
         .bind(req.root)
         .bind(req.key)
         .bind(self.db.route(req.root, req.key));
-        match self.tx.as_mut() {
+        match self.session.active() {
             Some(tx) => query.fetch_optional(&mut **tx).await,
             None => query.fetch_optional(&self.db.pool).await,
         }
@@ -92,34 +120,55 @@ impl Store for Step<'_> {
         // The optimistic path begins here. Never reconnect to publish a
         // decision evaluated under a lost lock. A conflict rolls back before
         // Operation::execute looks for a matching receipt on the pool.
-        let mut tx = match self.tx.take() {
-            Some(tx) => tx,
-            None => self.db.pool.begin().await.map_err(database)?,
+        let mut tx = match std::mem::replace(&mut self.session, Session::Optimistic) {
+            Session::Borrowed(tx) => {
+                if !self.fence_and_record(tx, req, change).await? {
+                    return Err("transaction publication conflict".into());
+                }
+                return Ok(true);
+            }
+            Session::Serialized(tx) => tx,
+            Session::Optimistic => self.db.pool.begin().await.map_err(database)?,
         };
+        if !self.fence_and_record(&mut tx, req, change).await? {
+            tx.rollback().await.map_err(database)?;
+            return Ok(false);
+        }
+        tx.commit().await.map_err(database)?;
+        Ok(true)
+    }
+}
+
+impl Step<'_> {
+    async fn fence_and_record(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        req: &Request<'_>,
+        change: &Candidate,
+    ) -> Result<bool> {
         let route = self.db.route(req.root, req.key);
         let fenced = match (change.version, change.write()) {
             (Some(version), Some(body)) => sqlx::query(
                 "UPDATE cohesive.entities SET body=$3,version=version+1 WHERE root=$1 AND key=$2 AND version=$4 AND route=$5")
                 .bind(req.root).bind(req.key).bind(body).bind(version).bind(&route)
-                .execute(&mut *tx).await.map_err(database)?.rows_affected() == 1,
+                .execute(&mut **tx).await.map_err(database)?.rows_affected() == 1,
             (None, Some(body)) => sqlx::query(
                 "INSERT INTO cohesive.entities(root,key,body,route) VALUES ($1,$2,$3,$4) ON CONFLICT(root,route,key) DO NOTHING")
                 .bind(req.root).bind(req.key).bind(body).bind(&route)
-                .execute(&mut *tx).await.map_err(database)?.rows_affected() == 1,
+                .execute(&mut **tx).await.map_err(database)?.rows_affected() == 1,
             // A domain rejection publishes only a receipt. Its observation
             // must still hold at the decision's serialization point.
             (expected, None) => {
                 let observed: Option<i64> = sqlx::query_scalar(
                     "SELECT version FROM cohesive.entities WHERE root=$1 AND key=$2 AND route=$3 FOR UPDATE")
-                    .bind(req.root).bind(req.key).bind(&route).fetch_optional(&mut *tx).await.map_err(database)?;
+                    .bind(req.root).bind(req.key).bind(&route).fetch_optional(&mut **tx).await.map_err(database)?;
                 observed == expected
             }
         };
-        if !fenced || !record(&mut tx, req, &change.decision).await? {
-            tx.rollback().await.map_err(database)?;
+        if !fenced || !record(tx, req, &change.decision).await? {
             return Ok(false);
         }
-        tx.commit().await.map_err(database)?;
+        self.db.append_events(tx, req, &change.decision).await?;
         Ok(true)
     }
 }

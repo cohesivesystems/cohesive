@@ -14,12 +14,12 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
     let mut spec = json!({
         "profile": infra::DEPLOYMENT,
         "program": payload["model"],
-        "witnesses": [],
+        "witnesses": [], "publications": [], "materializedGets": [],
         "infrastructure": {
             "id": "local/test", "revision": 1,
             "resources": [{"postgres": {"connection":"primary","version": 17,
                     "isolation": "readCommitted", "durability": "asynchronous"}}],
-            "placements": [],
+            "placements": [], "imports": [], "materializations": [],
             "entities": "optimistic", "processes": "hostLocal",
             "admission": {"capacity": 2, "acceptLoss": {"owner": "test", "reason": "disposable"}}
         }
@@ -63,6 +63,137 @@ pub(super) fn storage_with_serialized_roots(roots: &[&str]) -> Json {
 pub(super) fn load(value: &Json) -> Result<PostgresDeployment> {
     let bytes = crate::package(&value.to_string()).unwrap();
     PostgresDeployment::load(bytes.as_bytes())
+}
+
+#[test]
+fn stored_readers_link_by_exact_target_independently_of_route_and_table_order() {
+    let mut spec = storage_fixture();
+    let order = spec["program"]["entities"][0]["queries"][0].clone();
+    let stock = spec["program"]["entities"][1]["queries"][0].clone();
+    let orders = json!({"id": order["id"], "revision": order["revision"]});
+    let inventory = json!({"id": stock["id"], "revision": stock["revision"]});
+    spec["publications"] = json!([
+        {"query":order, "key":"id", "maintenance":"transactional"},
+        {"query":stock, "key":"sku", "maintenance":"transactional"}
+    ]);
+    spec["infrastructure"]["materializations"] = json!([
+        {"target":inventory,"resource":"primary","table":"items","columns":[["sku","code"],["available","qty"]]},
+        {"target":orders,"resource":"primary","table":"orders","columns":[["id","id"],["status","status"]]}
+    ]);
+    assert!(load(&spec).err().unwrap().contains("synchronous"));
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    load(&spec).unwrap();
+    spec["materializedGets"] = json!([
+        {"name":"first","path":"/items/{id}","target":inventory},
+        {"name":"second","path":"/alias/{id}","target":inventory}
+    ]);
+    load(&spec).unwrap();
+    spec["publications"][0]["maintenance"] = json!({"asynchronous":"eventual"});
+    spec["publications"][1]["maintenance"] = json!({"asynchronous":{"bounded":3000}});
+    load(&spec).unwrap();
+    for (pointer, value) in [
+        (
+            "/publications/1/maintenance",
+            json!({"asynchronous":{"bounded":0}}),
+        ),
+        (
+            "/publications/1/maintenance",
+            json!({"asynchronous":{"bounded":2147483648u64}}),
+        ),
+        ("/materializedGets/0/target/revision", json!(99)),
+        ("/materializedGets/1/path", json!("/items/{id}")),
+        (
+            "/infrastructure/materializations/0/resource",
+            json!("missing"),
+        ),
+        ("/infrastructure/materializations/1/target", inventory),
+        ("/publications/0/maintenance", json!("eventual")),
+        ("/publications/1/key", json!("available")),
+    ] {
+        let mut bad = spec.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(load(&bad).is_err(), "{pointer}");
+    }
+}
+
+#[tokio::test]
+async fn independent_publication_requires_declared_synchronous_target_and_async_policy() {
+    let mut spec = storage_fixture();
+    let query = spec["program"]["entities"][0]["queries"][0].clone();
+    let reference = json!({"id":query["id"],"revision":query["revision"]});
+    spec["publications"] =
+        json!([{"query":query,"key":"id","maintenance":{"asynchronous":"eventual"}}]);
+    let i = &mut spec["infrastructure"];
+    i["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    i["resources"].as_array_mut().unwrap().push(json!({"projection":{
+        "connection":"reports","version":17,"durability":"synchronous","isolation":"readCommitted"}}));
+    i["materializations"] = json!([{"target":reference,"resource":"reports","table":"orders",
+        "columns":[["id","id"],["status","status"]]}]);
+    let deployment = load(&spec).unwrap();
+    assert_eq!(
+        deployment.projection_names().collect::<Vec<_>>(),
+        ["reports"]
+    );
+    assert!(
+        deployment
+            .connect("unused")
+            .err()
+            .unwrap()
+            .contains("missing projection")
+    );
+    use crate::PageSourceGuarantee::{AtomicCorrection, ResumableBatches, WriterIntent};
+    let primary = ("primary", "postgres://localhost/unused");
+    let reports = [("reports", "postgres://localhost/reports")];
+    let migration = [WriterIntent, AtomicCorrection, ResumableBatches];
+    let online = |dbs: &[(&str, &str)], evidence: &[crate::PageSourceGuarantee]| {
+        load(&spec)
+            .unwrap()
+            .connect_online_databases(primary, &[], dbs, evidence)
+    };
+    assert!(
+        online(&reports, &migration[..2])
+            .err()
+            .unwrap()
+            .contains("ResumableBatches")
+    );
+    assert!(
+        online(&[], &migration)
+            .err()
+            .unwrap()
+            .contains("missing projection")
+    );
+    assert!(
+        online(&[reports[0], reports[0]], &migration)
+            .err()
+            .unwrap()
+            .contains("duplicate")
+    );
+    assert!(
+        online(&reports, &migration)
+            .unwrap()
+            .projections
+            .contains_key("reports")
+    );
+    for (path, value) in [
+        ("/publications/0/maintenance", json!("transactional")),
+        (
+            "/infrastructure/resources/1/projection/durability",
+            json!("asynchronous"),
+        ),
+        ("/infrastructure/resources/1/projection/version", json!(0)),
+        (
+            "/infrastructure/resources/1/projection/connection",
+            json!("primary"),
+        ),
+        (
+            "/infrastructure/materializations/0/resource",
+            json!("primary"),
+        ),
+    ] {
+        let mut bad = spec.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(load(&bad).is_err(), "{path}");
+    }
 }
 
 #[test]
@@ -113,8 +244,45 @@ fn reject_unroutable_partitions_before_connecting() {
     assert!(load(&spec).is_err());
 }
 
-#[tokio::test]
-async fn two_item_authorities_are_qualified_and_bound_by_name() {
+#[test]
+fn reject_invalid_secondary_indexes_before_connecting() {
+    let mut spec = storage_fixture();
+    let subject = spec["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["obligation"]["subject"]["id"] == "example/reservation")
+        .unwrap()["obligation"]["subject"]
+        .clone();
+    spec["infrastructure"]["placements"] = json!([{
+        "subject":subject,"resource":"primary","components":["scope"],"independent":[],
+        "indexes":["orderId","sku"]
+    }]);
+    load(&spec).unwrap();
+    for fields in [
+        json!([]),
+        json!(["sku", "orderId"]),
+        json!(["sku", "sku"]),
+        json!(["id"]),
+        json!(["partition"]),
+        json!(["quantity"]),
+        json!(["unknown"]),
+        json!(null),
+    ] {
+        spec["infrastructure"]["placements"][0]["indexes"] = fields;
+        assert!(load(&spec).is_err());
+    }
+    let mut split = split_fixture();
+    split["infrastructure"]["placements"][0]["indexes"] = json!(["status"]);
+    assert!(
+        load(&split)
+            .err()
+            .unwrap()
+            .contains("unsupported or noncanonical secondary indexes")
+    );
+}
+
+fn split_fixture() -> Json {
     let mut spec = storage_fixture();
     // Use two pre-seeded roots. The reservation initializer stays on primary.
     spec["program"]["entities"][0]["creates"] = json!([]);
@@ -137,6 +305,52 @@ async fn two_item_authorities_are_qualified_and_bound_by_name() {
                 "database":"local","container":name,"rows":100,"bytes":65536
             }}));
     }
+    spec
+}
+
+#[test]
+fn split_journal_requires_durable_receipts_on_every_authority() {
+    let mut spec = split_fixture();
+    spec["infrastructure"]["admission"] = json!({"capacity":2});
+    spec["infrastructure"]["processes"] = json!({"postgresReceiptJournal":"primary"});
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    assert!(load(&spec).err().unwrap().contains("schedulerUnavailable"));
+    for entity in spec["program"]["entities"].as_array_mut().unwrap() {
+        entity["state"]["repository"] = json!("durableReceipts");
+    }
+    for witness in spec["witnesses"].as_array_mut().unwrap() {
+        if witness["obligation"]["requirement"] == "atomic-receipts" {
+            witness["obligation"]["requirement"] = json!("durable-receipts");
+        }
+    }
+    for index in [1, 2] {
+        assert!(load(&spec).err().unwrap().contains("retainedReceipts"));
+        spec["infrastructure"]["resources"][index]["cosmos"]["offer"]["provides"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("retainedReceipts"));
+    }
+    load(&spec).unwrap();
+    for wrong in [
+        json!({"postgresJournal":"primary"}),
+        json!({"postgresReceiptJournal":"stock"}),
+    ] {
+        let mut changed = spec.clone();
+        changed["infrastructure"]["processes"] = wrong;
+        assert!(
+            load(&changed)
+                .err()
+                .unwrap()
+                .contains("schedulerUnavailable")
+        );
+    }
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("asynchronous");
+    assert!(load(&spec).err().unwrap().contains("schedulerUnavailable"));
+}
+
+#[tokio::test]
+async fn two_item_authorities_are_qualified_and_bound_by_name() {
+    let mut spec = split_fixture();
     let primary = ("primary", "postgres://localhost/unused");
     let ports = [("stock", 20202), ("orders", 20201)];
     let host = load(&spec)
@@ -318,7 +532,7 @@ async fn live_workflow_replay() {
 async fn live_mixed_replay() {
     let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
     let model = std::fs::read(std::env::var("COHESIVE_STORAGE_TEST_MODEL").unwrap()).unwrap();
-    let port = std::env::var("COHESIVE_INVENTORY_PORT")
+    let port = std::env::var("COHESIVE_RESOURCE_inventory")
         .unwrap()
         .parse()
         .unwrap();
@@ -415,4 +629,217 @@ async fn live_mixed_replay() {
             .unwrap_err()
             .contains("different authority")
     );
+}
+
+#[test]
+fn change_bindings_are_exact_and_separate_from_page_refresh() {
+    let mut spec = storage_fixture();
+    spec["infrastructure"]["incrementalPages"] = json!({});
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("requires page publication")
+    );
+    spec["infrastructure"]
+        .as_object_mut()
+        .unwrap()
+        .remove("incrementalPages");
+    spec["streamGets"] =
+        json!([{"name":"list","path":"/changes","target":{"id":"events","revision":1}}]);
+    assert!(
+        load(&spec)
+            .err()
+            .unwrap()
+            .contains("missing exact stream store")
+    );
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    spec["infrastructure"]["streamStores"] = json!([{"view":{
+        "maintenance":{"asynchronous":"eventual"},
+        "stream":{"updates":{"target":{"id":"events","revision":1},"subject":{"id":"absent","revision":1},
+            "changed":"site","columns":[{"label":"oldSite","image":"before","field":"site"}]}}
+    }}]);
+    assert!(load(&spec).err().unwrap().contains("invalid change source"));
+    spec["infrastructure"]["streamStores"][0]["view"]["stream"]["unchecked"] = json!(true);
+    assert!(load(&spec).is_err());
+}
+
+fn event_fixture() -> Json {
+    let mut spec = storage_fixture();
+    spec["infrastructure"]["resources"][0]["postgres"]["durability"] = json!("synchronous");
+    let store = |id: &str, producer: Json| {
+        json!({"view":{
+            "maintenance":{"asynchronous":"eventual"},
+            "stream":{"published":[{"id":id,"revision":1}, producer]}
+        }})
+    };
+    spec["infrastructure"]["streamStores"] = json!([
+        store("fulfillment/stock-reserved", Json::Null),
+        store(
+            "fulfillment/stock-depleted",
+            json!({"id":"fulfillment/reserve","revision":2})
+        )
+    ]);
+    spec
+}
+
+#[test]
+fn publication_requires_an_exact_named_output() {
+    let spec = event_fixture();
+    load(&spec).unwrap();
+    for (field, value) in [
+        ("/0/id", json!("missing")),
+        ("/0/revision", json!(2)),
+        ("/1/revision", json!(1)),
+        ("/1", json!({"id":"orders/submit","revision":1})),
+    ] {
+        let mut bad = spec.clone();
+        *bad["infrastructure"]["streamStores"][1]["view"]["stream"]["published"]
+            .pointer_mut(field)
+            .unwrap() = value;
+        assert!(
+            load(&bad)
+                .err()
+                .unwrap()
+                .contains("no matching named event"),
+            "{field}"
+        );
+    }
+}
+
+fn with_archive() -> Json {
+    let mut spec = event_fixture();
+    let stores = spec["infrastructure"]["streamStores"]
+        .as_array_mut()
+        .unwrap();
+    let mut archive = stores[0].clone();
+    archive["view"]["subscription"] = json!({"id":"archive","revision":1});
+    stores.push(archive);
+    spec
+}
+
+#[test]
+fn separate_subscriptions_require_consistent_sources_and_unique_targets() {
+    let spec = with_archive();
+    load(&spec).unwrap();
+    for (path, bad) in [
+        ("/subscription/id", json!("fulfillment/stock-reserved")),
+        ("/subscription/revision", json!(0)),
+        (
+            "/stream/published/1",
+            json!({"id":"fulfillment/reserve","revision":2}),
+        ),
+    ] {
+        let mut bad_spec = spec.clone();
+        *bad_spec["infrastructure"]["streamStores"][2]["view"]
+            .pointer_mut(path)
+            .unwrap() = bad;
+        assert!(load(&bad_spec).is_err(), "{path}");
+    }
+    let mut bad = spec;
+    bad["infrastructure"]["outboxes"] = json!([]);
+    assert!(load(&bad).is_err());
+}
+
+#[test]
+fn page_inboxes_and_producer_logs_have_separate_wire_contracts() {
+    let subject = json!({"id":"line","revision":1});
+    let inbox = json!({"poll":"poll_index","table":"dirty","key":"location"});
+    let outbox = json!({"table":"events","identity":"id","before":"old","after":"new"});
+    let feed = json!({"subject":subject,"config":outbox});
+    let queue = json!({"subject":subject,"config":inbox});
+    type Feed = infra::SourceBinding<infra::Outbox>;
+    type Queue = infra::SourceBinding<infra::PageInbox>;
+    assert!(serde_json::from_value::<Feed>(feed.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(queue.clone()).is_ok());
+    assert!(serde_json::from_value::<Queue>(feed.clone()).is_err());
+    assert!(serde_json::from_value::<Feed>(queue).is_err());
+    let mut coupled = feed;
+    coupled["config"]["pages"] = inbox;
+    assert!(serde_json::from_value::<Feed>(coupled).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated PostgreSQL fixture in examples/fulfillment/check.py"]
+async fn live_transition_outbox() {
+    let url = std::env::var("COHESIVE_STORAGE_TEST_URL").unwrap();
+    // Publish the same reservation twice within one decision. Payload hashes
+    // or (receipt, type) would conflate these distinct emission positions.
+    let mut fixture = with_archive();
+    let emit = &mut fixture["program"]["entities"][1]["transitions"][0]["body"]["set"][2];
+    *emit = json!({"emit":[emit["emit"][0],emit]});
+    let connect = || load(&fixture).unwrap().connect(&url).unwrap();
+    let db = connect();
+    db.initialize(stock()).await.unwrap();
+    db.verify().await.unwrap();
+    let count = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM cohesive.receipts),
+                    (SELECT count(*) FROM cohesive.stream_events),
+                    (SELECT count(*) FROM cohesive.stream_pending)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // Fail the second publication after the entity and receipt writes.
+    sqlx::query("ALTER TABLE cohesive.stream_events ADD CONSTRAINT fault CHECK (ordinal <> 2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    async fn drain(db: &PostgresApplication) -> Result<Option<Json>> {
+        db.command_once("last", "take", "sku", json!({"quantity":5}))
+            .await
+    }
+    assert!(drain(&db).await.unwrap_err().contains("23514"));
+    assert_eq!(count(db.pool.clone()).await, (0, 0, 0));
+    assert_eq!(
+        db.get("stock", "sku").await.unwrap().unwrap()["available"],
+        5
+    );
+    sqlx::query("ALTER TABLE cohesive.stream_events DROP CONSTRAINT fault")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let first = drain(&db).await.unwrap().unwrap();
+    db.pool.close().await;
+    let db = connect();
+    db.verify().await.unwrap();
+    assert_eq!(drain(&db).await.unwrap().unwrap(), first);
+    assert!(
+        db.command_once("last", "take", "sku", json!({"quantity":1}))
+            .await
+            .unwrap_err()
+            .contains("different intent")
+    );
+    assert_eq!(
+        db.command_once("reject", "take", "sku", json!({"quantity":1}))
+            .await
+            .unwrap()
+            .unwrap()["applied"],
+        false
+    );
+    // Three emissions are retained once. Both reservations also belong
+    // to the archive subscriber. A retry must leave five delivery intents.
+    assert_eq!(count(db.pool.clone()).await, (2, 3, 5));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM cohesive.stream_pending WHERE subscriber='archive'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(first["emissions"][0], first["emissions"][1]);
+    let facts: Vec<Json> = sqlx::query_scalar(
+        "SELECT payload FROM cohesive.stream_events WHERE instance='last' AND step=-1 ORDER BY ordinal"
+    ).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(Json::Array(facts), first["emissions"]);
+    sqlx::query("ALTER TABLE cohesive.stream_pending SET UNLOGGED")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.verify().await.unwrap_err().contains("unlogged"));
 }

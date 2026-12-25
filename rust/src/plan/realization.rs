@@ -166,6 +166,18 @@ use super::{
 };
 
 #[cfg(feature = "databases")]
+impl super::entities::Entity {
+    // Both admission and advisory compilation must accept the same paths.
+    pub(super) fn supports_secondary_index(&self, field: &str) -> bool {
+        !field.trim_ascii().is_empty()
+            && !field.contains('\0')
+            && field != self.identity
+            && field != self.partition
+            && matches!(self.fields.resolve(field), Ok((_, super::Kind::Text)))
+    }
+}
+
+#[cfg(feature = "databases")]
 impl infra::Placement {
     pub(crate) fn root_id(&self) -> &str {
         &self.subject.id
@@ -188,7 +200,7 @@ impl Application {
     // A placement can refine the default, never add a root or alter its demand.
     pub(crate) fn storage_plan(
         &self,
-        i: &infra::Infrastructure<infra::Placement>,
+        i: &crate::plan::publication::Stores,
         pg: &infra::Postgres,
         rules: &[infra::Rule],
     ) -> Check<(Vec<infra::Witness>, Vec<RemotePlan>)> {
@@ -197,7 +209,7 @@ impl Application {
         let mut resources = BTreeMap::new();
         for resource in &i.resources {
             let name = match resource {
-                Resource::Postgres(p) => &p.connection,
+                Resource::Postgres(p) | Resource::Projection(p) => &p.connection,
                 Resource::Cosmos(c) => &c.offer.connection,
             };
             if !valid_id(name) || resources.insert(name, resource).is_some() {
@@ -231,11 +243,7 @@ impl Application {
         for root in 0..self.roots.len() {
             let plan = self.root(root);
             let id = &plan.entity;
-            let entity = plan
-                .domain
-                .as_ref()
-                .and_then(|d| d.domain.entities.iter().find(|e| e.id == *id))
-                .ok_or("missing entity definition")?;
+            let entity = plan.root_entity()?;
             let subject = Target {
                 id: id.clone(),
                 revision: entity.revision,
@@ -245,12 +253,31 @@ impl Application {
                 return Err(format!("{id}: incompatible placement"));
             }
             let name = placement.map_or(&pg.connection, |p| &p.resource);
+            if let Some(fields) = placement.and_then(|p| p.indexes.as_ref()) {
+                if name != &pg.connection
+                    || fields.is_empty()
+                    || id.contains('\0')
+                    || fields.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(format!(
+                        "{id} on {name}: unsupported or noncanonical secondary indexes"
+                    ));
+                }
+                for field in fields {
+                    if !entity.supports_secondary_index(field) {
+                        return Err(format!("{id}: invalid secondary index field {field:?}"));
+                    }
+                }
+            }
             let creates = self
                 .ops
                 .iter()
                 .any(|op| op.root == root && matches!(op.action, Action::Create(_)));
             let serialized = self.serialized_root(root);
             let strategy = match resources.get(name).ok_or("missing or reused resource")? {
+                Resource::Projection(_) => {
+                    return Err("projection database cannot own entities".into());
+                }
                 Resource::Postgres(_) => {
                     if placement.is_some_and(|p| !p.independent.is_empty()) {
                         return Err("unexpected independent reads".into());
@@ -291,6 +318,7 @@ impl Application {
                 });
             }
         }
+        resources.retain(|_, r| !matches!(r, Resource::Projection(_)));
         if !placements.is_empty() || resources.len() != 1 {
             return Err("unknown placement or unused resource".into());
         }
