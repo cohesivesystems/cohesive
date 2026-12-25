@@ -57,7 +57,7 @@ internal static class OrdersWorkflow
                 Arguments = [typeof(OrdersWorkspace).Assembly.Location, "serve", scratch]
             }), cancellationToken: token);
             var tools = await client.ListToolsAsync(cancellationToken: token);
-            string[] expected = ["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "references", "resolve", "workspace"];
+            string[] expected = ["check", "compare", "compatibility", "explain", "impact", "inspect", "learn", "lookup", "references", "resolve", "trace_post", "workspace"];
             var discovered = tools.Select(t => t.Name).Order(StringComparer.Ordinal).ToArray();
             Require(discovered.SequenceEqual(expected), $"Unexpected tool inventory: {string.Join(", ", discovered)}.");
             var guide = await Call("learn");
@@ -149,8 +149,8 @@ internal static class OrdersWorkflow
             var source = await File.ReadAllTextAsync(path, token);
             // A demonstration policy change: retain at least one unit rather than exhausting available stock.
             var edited = ReplaceOnce(source, "item.Available >= input.Quantity", "item.Available > input.Quantity");
-            edited = ReplaceOnce(edited, "id: new(\"fulfillment/reserve\"), revision: new(\"2\")", "id: new(\"fulfillment/reserve\"), revision: new(\"3\")");
-            edited = ReplaceOnce(edited, "[Process(id: \"fulfillment/submit\", revision: \"8\")]", "[Process(id: \"fulfillment/submit\", revision: \"9\")]");
+            edited = ReplaceOnce(edited, "id: new(\"fulfillment/reserve\"), revision: new(\"3\")", "id: new(\"fulfillment/reserve\"), revision: new(\"4\")");
+            edited = ReplaceOnce(edited, "[Process(id: \"fulfillment/submit\", revision: \"9\")]", "[Process(id: \"fulfillment/submit\", revision: \"10\")]");
             await File.WriteAllTextAsync(path, edited, token);
             var stale = await Workspace();
             Require(stale.SnapshotId == before.SnapshotId && stale.ChangedInputs.Contains(OrdersWorkspace.DomainSource), "Source edit was not reported before export.");

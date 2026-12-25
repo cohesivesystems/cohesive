@@ -11,11 +11,13 @@ dotnet add package Cohesive.Adapters.DurableTask
 
 ## Check a Process realization
 
-Planning consumes the exact canonical Process plan and returns either a complete target realization or structured
-diagnostics:
+Use `Compile` to inspect the planning profile. Before deploying, use `CompileExecutable` on the exact
+canonical plan. Inspect the diagnostics for unsupported requirements such as whole-definition atomicity.
+This offline check requires no hub. Execution needs a configured client, worker, operation bindings
+and a reachable Scheduler or emulator.
 
 ```csharp
-var result = DurableTaskProcessRealizationCompiler.Compile(compiledProcessPlan);
+var result = DurableTaskProcessRealizationCompiler.CompileExecutable(compiledProcessPlan);
 
 if (!result.IsSuccessful)
 {
@@ -61,6 +63,50 @@ the standalone catalog APIs. Conflicting process revisions and competing query-h
 preparation rather than selecting a host by registration order. Native resources are borrowed and remain
 owned by the generic host. The local [fulfillment example](../../../eng/examples/aspire-first/FULFILLMENT.md)
 qualifies worker replacement under State and Events authority, including lost acknowledgement after a stock commit.
+
+### Bounded admission and polling over HTTP
+
+For a prepared string echo process, let the scheduler own both the request identity and the terminal
+value. This example uses the ASP.NET adapter and the Azure Managed Durable Task client and worker.
+Supply the scheduler connection, trusted operation context, authorization, stable authority name,
+process declaration and provenance from the host. The command body is a record with string Id and Text.
+
+```csharp
+builder.Services.AddCohesiveDurableTaskServices(
+    client => client.UseDurableTaskScheduler(scheduler),
+    worker => worker.UseDurableTaskScheduler(scheduler),
+    maximumRetainedInstances: 1000);
+
+var service = Service.Define(new("echo-service"), new("1"), provenance)
+    .Operation("start").Run(process).ReturnAfterDurableAdmission()
+    .Operation("result").ReadResultOf(process);
+var responses = AcceptedProcessResponses.Receipt(location => location.ResultLocation)
+    .IdentityConflict(409, "Conflict").InvalidRequest(400, "Invalid")
+    .AtCapacity(503).QuotaPolicyMismatch(503).Pending(202).Missing(404)
+    .ExecutionFailed(424, "Rejected").EngineFailed(500, "Failed")
+    .InfrastructureError(500, "Unavailable");
+var api = service.AcceptedApi<Command, string, string>(
+    "start", "result", "/commands", "/results/{instanceId}", responses);
+var prepared = service.PrepareProcess(process, _ => throw new InvalidOperationException("Echo needs no repository."));
+var app = builder.Build();
+var provider = app.Services.GetRequiredService<DurableTaskServiceProcessProvider>();
+var runtime = provider.Bind(prepared, api.Declaration, authority, authorization);
+app.MapServiceAcceptedProcess(api, runtime,
+    (_, command) => AcceptedProcessIntent.FromRequestId(command.Id, ObservationValue.FromString(command.Text)),
+    value => value.Value!.Value.GetRequiredString());
+await app.RunAsync();
+```
+
+POST returns 202 with a result location. Poll that URL until GET changes from 202 to the terminal
+response. Keep the request ID stable across retries. The same input replays the receipt and changed
+input returns 409, including after worker replacement and at capacity. No second identity table,
+dispatch loop or result cache is needed.
+
+The worker enforces the positive limit per process definition and authority scope, counting completed
+identities too. Omitting the limit selects unlimited retention. Configure every worker consistently.
+A new identity over the limit produces QuotaExceeded. A different policy on a replacement worker
+produces QuotaPolicyMismatch for a new identity. Use the standalone catalog for an explicit quota
+increase. The two 503 mappings only translate these outcomes to HTTP. They do not set the limit.
 
 ## Important boundaries
 

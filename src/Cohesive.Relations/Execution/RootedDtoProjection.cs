@@ -61,21 +61,10 @@ sealed record RootedDtoProjection<TResult>(
         string? collection, Func<Type, Expression?>? makeCollection, out Func<ObservationValue[], bool>? validate)
     {
         validate = null;
-        if (!type.IsClass || type.IsAbstract || type.BaseType != typeof(object)
-            || typeof(System.Collections.IEnumerable).IsAssignableFrom(type)
-            || typeof(IJsonOnDeserializing).IsAssignableFrom(type) || typeof(IJsonOnDeserialized).IsAssignableFrom(type)
-            || CustomPolicy(type) || type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                .Any(m => CustomPolicy(m))) return null;
-
-        var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Public);
+        if (PlainProperties(type) is not { } properties) return null;
         var scalarFields = fields.ToDictionary(f => f.Name, StringComparer.Ordinal);
         if (scalarFields.Count != names.Length || properties.Length != names.Length + (collection is null ? 0 : 1)
-            || !scalarFields.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(names)
-            || type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Any(m => CustomPolicy(m))
-            || type.GetProperties(BindingFlags.Instance | BindingFlags.NonPublic).Any(p => CustomPolicy(p))
-            || properties.Any(p => CustomPolicy(p, allowName: true) || p.GetIndexParameters().Length != 0
-                || p.GetMethod?.IsDefined(typeof(CompilerGeneratedAttribute)) != true
-                || p.SetMethod?.IsDefined(typeof(CompilerGeneratedAttribute)) != true)) return null;
+            || !scalarFields.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(names)) return null;
 
         var bindings = new Dictionary<PropertyInfo, Expression>();
         Expression guard = Expression.Constant(true);
@@ -94,12 +83,11 @@ sealed record RootedDtoProjection<TResult>(
                 { Format: PrimitiveFormat.None } scalar || index < 0)
                 return null;
             var target = property.PropertyType;
-            if (!DefaultClrTypeRefMapper.TryMapScalarTypeKind(target, out var kind) || kind != scalar.Kind
-                || (target != typeof(string) && target != typeof(int) && target != typeof(long) && target != typeof(bool))
+            if (!DirectScalar(target, scalar.Kind)
                 || DefaultObservationValueConverterCache.GetStrict(target) is not { } read) return null;
             var value = Expression.ArrayIndex(slots, Expression.Constant(index));
             var acceptsNull = field.Nullability == FieldNullability.Nullable && !target.IsValueType;
-            guard = Expression.AndAlso(guard, ScalarCheck(value, kind, acceptsNull));
+            guard = Expression.AndAlso(guard, ScalarCheck(value, scalar.Kind, acceptsNull));
             bindings.Add(property, Expression.Invoke(Expression.Constant(read), value));
         }
         if (scalarFields.Count != 0) return null;
@@ -123,6 +111,75 @@ sealed record RootedDtoProjection<TResult>(
         }
         if (body is not null) validate = Expression.Lambda<Func<ObservationValue[], bool>>(guard, slots).Compile();
         return body;
+    }
+
+    static PropertyInfo[]? PlainProperties(Type type)
+    {
+        if (!type.IsClass || type.IsAbstract || type.BaseType != typeof(object)
+            || typeof(System.Collections.IEnumerable).IsAssignableFrom(type)
+            || typeof(IJsonOnDeserializing).IsAssignableFrom(type) || typeof(IJsonOnDeserialized).IsAssignableFrom(type)
+            || CustomPolicy(type) || type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .Any(m => CustomPolicy(m))) return null;
+
+        var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Public);
+        if (type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Any(m => CustomPolicy(m))
+            || type.GetProperties(BindingFlags.Instance | BindingFlags.NonPublic).Any(p => CustomPolicy(p))
+            || properties.Any(p => CustomPolicy(p, allowName: true) || p.GetIndexParameters().Length != 0
+                || p.GetMethod?.IsDefined(typeof(CompilerGeneratedAttribute)) != true
+                || p.SetMethod?.IsDefined(typeof(CompilerGeneratedAttribute)) != true)) return null;
+        return properties;
+    }
+
+    // Patching an observation skips the DTO round trip. Auto-properties alone do
+    // not prove that its constructor preserves the inputs or leaves children alone.
+    internal static HashSet<string> DirectTextMembers() => DirectProperties(typeof(TResult))
+        .Where(p => p.PropertyType == typeof(string))
+        .Select(DefaultClrTypeRefMapper.GetSerializedMemberName).ToHashSet(StringComparer.Ordinal);
+
+    static bool DirectScalar(Type type, ScalarTypeKind kind) =>
+        (type == typeof(string) || type == typeof(int) || type == typeof(long) || type == typeof(bool))
+        && DefaultClrTypeRefMapper.TryMapScalarTypeKind(type, out var mapped) && mapped == kind;
+
+    internal static bool DirectChildren(string name, TypeDefinition.Structural child)
+    {
+        if (JsonSerializerOptions.Default.RespectNullableAnnotations
+            || JsonSerializerOptions.Default.RespectRequiredConstructorParameters) return false;
+        var property = DirectProperties(typeof(TResult))
+            .FirstOrDefault(p => DefaultClrTypeRefMapper.GetSerializedMemberName(p) == name);
+        if (property is null) return false;
+        var type = property.PropertyType;
+        Type? item = null;
+        if (type.IsSZArray) item = type.GetElementType();
+        else if (type.IsGenericType && (type.GetGenericTypeDefinition() == typeof(List<>)
+            || type.GetGenericTypeDefinition() == typeof(IReadOnlyList<>)))
+            item = type.GetGenericArguments()[0];
+        if (item is null) return false;
+        var members = DirectProperties(item);
+        return members.Length == child.Fields.Length && child.Fields.All(f =>
+            f.Cardinality == FieldCardinality.Single && f.Constraints.IsEmpty
+            && f.Type is ScalarTypeRef { Format: PrimitiveFormat.None } scalar
+            && members.FirstOrDefault(p => DefaultClrTypeRefMapper.GetSerializedMemberName(p) == f.Name.Value)
+                ?.PropertyType is { } target && DirectScalar(target, scalar.Kind));
+    }
+
+    static PropertyInfo[] DirectProperties(Type type)
+    {
+        if (!RuntimeFeature.IsDynamicCodeSupported || PlainProperties(type) is not { } properties
+            || type.GetConstructors() is not [var constructor]
+            || constructor.GetParameters().Length != properties.Length)
+            return [];
+
+        var members = new List<PropertyInfo>();
+        foreach (var parameter in constructor.GetParameters())
+        {
+            var matches = properties.Where(p => p.PropertyType == parameter.ParameterType
+                && string.Equals(p.Name, parameter.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches is not [var property]) return [];
+            members.Add(property);
+        }
+        if (!Cohesive.Authoring.ExpressionLowerer.TryVerifyDirectConstructorProjection(constructor, [.. members], out _))
+            return [];
+        return properties;
     }
 
     static bool CustomPolicy(MemberInfo member, bool allowName = false) => member.CustomAttributes.Any(a =>

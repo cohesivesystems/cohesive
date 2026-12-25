@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Cohesive.Adapters.Postgres;
 using Cohesive.Adapters.Postgres.Testing;
 using Cohesive.Relations.Authoring;
@@ -33,8 +34,8 @@ public sealed partial class PostgresRepositoryConformanceTests
         using var sql = new NpgsqlConnection();
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
             x => x.Id.Trim(), new(1, 1, 5)));
-        Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
-            x => x.Id, new(1, 1, 5, ConcurrentReads: 2)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
+            x => x.Id, new(1, 1, 5, ConcurrentReads: 0)));
     }
 
     [PostgresFact]
@@ -91,9 +92,13 @@ public sealed partial class PostgresRepositoryConformanceTests
                 """);
             var plan = ParentPlan();
             var ordered = ParentPlan(ordered: true);
-            PostgresRootedView<ParentRow, ParentDto> Bind(RootedRelation<ParentDto> relation, int limit) =>
+            PostgresRootedView<ParentRow, ParentDto> Bind(RootedRelation<ParentDto> relation, int limit, string name = "parents") =>
                 PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(1, limit, 10), schema)
-                    .Table<ChildRow>("children", c => c.ParentId).Open("parents", relation, d => d.Id);
+                    .Table<ChildRow>("children", c => c.ParentId).Open(name, relation, d => d.Id);
+            var byId = Bind(plan, 3, "identity_order");
+            await byId.InitializeAsync();
+            await byId.BackfillAsync();
+            Assert.Equal(["a", "x", "z"], (await byId.GetAsync("a"))!.Children.Select(c => c.Id));
             var tooSmall = Bind(ordered, 2);
             await tooSmall.InitializeAsync();
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => tooSmall.BackfillAsync());
@@ -108,6 +113,175 @@ public sealed partial class PostgresRepositoryConformanceTests
             await Execute($"update {schema}.children set rank=-2 where id='a'");
             await view.ApplyAsync(new ChildRow("a", "a", 9), new ChildRow("a", "a", -2));
             Assert.Equal(["a", "x", "z"], (await view.GetAsync("a"))!.Children.Select(c => c.Id));
+            await Execute($"update {schema}.children set parent_id='b' where id='x'");
+            await view.ApplyAsync(new ChildRow("x", "a", -1), new ChildRow("x", "b", -1));
+            Assert.Equal(["a", "z"], (await view.GetAsync("a"))!.Children.Select(c => c.Id));
+            Assert.Equal(["x"], (await view.GetAsync("b"))!.Children.Select(c => c.Id));
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    public sealed record PairRow(string Id, string? LeftId, string? RightId);
+    public sealed record LeftRow(string Id, string Name);
+    public sealed record RightRow(string Id, string Name);
+    public sealed record PairDto(string Id, string? LeftName, string? RightName, IReadOnlyList<ChildDto> Children);
+
+    [PostgresFact]
+    public async Task RootedViewOverlapsIndependentBoundReadersWhenRequested()
+    {
+        var schema = "overlap_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        try
+        {
+            var roots = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
+            var left = roots.Optional<LeftRow>(r => r.LeftId);
+            var right = roots.Optional<RightRow>(r => r.RightId);
+            var plan = roots.Project<GroupedPair>().Identity(d => d.Id)
+                .Field(d => d.Left, left, t => t.Name)
+                .Field(d => d.Right, right, t => t.Name)
+                .BuildRelation(new("ParallelPairs"));
+            var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = 0;
+            async Task Meet(CancellationToken token)
+            {
+                if (Interlocked.Increment(ref started) == 2) both.SetResult();
+                await both.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+
+            var view = PostgresRootedView.For<PairRow>(sql, "pairs", r => r.Id,
+                    new(5, 5, 10, ConcurrentReads: 2), schema)
+                .Bind<LeftRow>(async (keys, _, ct) =>
+                {
+                    await Meet(ct);
+                    return [new(keys.Single(), "Left")];
+                })
+                .Bind<RightRow>(async (keys, _, ct) =>
+                {
+                    await Meet(ct);
+                    return [new(keys.Single(), "Right")];
+                })
+                .Open("parallel", plan, d => d.Id);
+            await view.InitializeAsync();
+            Assert.Equal(5, await view.BackfillAsync());
+            Assert.Equal(new GroupedPair("a", "Left", "Right"), await view.GetAsync("a"));
+        }
+        finally
+        {
+            await new NpgsqlCommand($"drop schema {schema} cascade", sql).ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewBatchesReadyTablesAndRetainsUnchangedDependencies()
+    {
+        var schema = "pairs_" + Guid.NewGuid().ToString("N");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Npgsql",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData
+        };
+        ActivitySource.AddActivityListener(listener);
+        List<string> rootReads = [];
+        var batchedReads = false;
+        var batchedGate = false;
+        var builder = new NpgsqlDataSourceBuilder(Environment.GetEnvironmentVariable(ConnectionVariable));
+        builder.ConnectionStringBuilder.Pooling = false;
+        builder.ConnectionStringBuilder.Enlist = false;
+        builder.ConfigureTracing(t => t.ConfigureCommandEnrichmentCallback((_, command) =>
+        {
+            if (command.CommandText.Contains($"from \"{schema}\".\"pairs\"", StringComparison.Ordinal))
+                rootReads.Add(command.CommandText);
+        }).ConfigureBatchEnrichmentCallback((_, batch) =>
+        {
+            var commands = batch.BatchCommands.Cast<NpgsqlBatchCommand>().Select(c => c.CommandText).ToArray();
+            if (commands.Length == 2 && commands[0].Contains("pg_advisory_xact_lock")
+                && commands[1].Contains("cohesive_root_generations"))
+                batchedGate = true;
+            else if (commands.Count(c => c.StartsWith("select ", StringComparison.Ordinal)) > 1)
+                batchedReads = true;
+        }));
+        await using var data = builder.Build();
+        await using var sql = await data.OpenConnectionAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        var branch = RelationQuery.Expression().Rooted<PairRow>(r => r.Id);
+        var left = branch.Optional<LeftRow>(r => r.LeftId);
+        var right = branch.Optional<RightRow>(r => r.RightId);
+        var children = branch.Children<ChildRow>(c => c.ParentId);
+        var plan = branch.Project<PairDto>().Identity(d => d.Id)
+            .Field(d => d.LeftName, left, l => l.Name)
+            .Field(d => d.RightName, right, r => r.Name)
+            .Collection(d => d.Children, children, c => c.Id, c => c.Id,
+                item => item.Field(c => c.Rank, children, c => c.Rank))
+            .BuildRelation(new("Pairs"));
+        var view = PostgresRootedView.For<PairRow>(sql, "pairs", r => r.Id, new(1, 1, 3, ConcurrentReads: 3), schema)
+            .Table<LeftRow>("lefts", r => r.Id)
+            .Table<RightRow>("rights", r => r.Id)
+            .Table<ChildRow>("children", r => r.ParentId)
+            .Open("pairs", plan, d => d.Id, data);
+        await Execute($"create schema {schema}");
+        try
+        {
+            // No left keys on page one. Page two has a missing right row before the
+            // overflowing final result. Neither case may shift later result sets.
+            await Execute($"""
+                create table {schema}.pairs(left_id text, id text collate "C" primary key, right_id text);
+                create table {schema}.lefts(id text primary key, name text);
+                create table {schema}.rights(id text primary key, name text);
+                create table {schema}.children(id text primary key, parent_id text, rank int);
+                insert into {schema}.pairs(id,left_id,right_id) values ('a',null,'x'),('b','x','missing');
+                insert into {schema}.lefts values ('x','Left');
+                insert into {schema}.rights values ('x','Right');
+                insert into {schema}.children values ('1','b',1),('2','b',2);
+                """);
+            await view.InitializeAsync();
+            var overflow = await Assert.ThrowsAsync<InvalidOperationException>(() => view.BackfillAsync());
+            Assert.Contains("source row limit", overflow.Message);
+            await Execute($"delete from {schema}.children where id='2'");
+            Assert.Equal(1, await view.BackfillAsync());
+            // The cursor comes from the second physical column. Scans must not
+            // reread their own page by key, including after a failed page.
+            Assert.NotEmpty(rootReads);
+            Assert.All(rootReads, query => Assert.Contains("order by", query));
+            rootReads.Clear();
+            var a = await view.GetAsync("a");
+            Assert.Null(a!.LeftName);
+            Assert.Equal("Right", a.RightName);
+            var b = await view.GetAsync("b");
+            Assert.Equal("Left", b!.LeftName);
+            Assert.Null(b.RightName);
+            Assert.Equal("1", Assert.Single(b.Children).Id);
+
+            await Execute($"""
+                create table {schema}.changes(op text, lookup text);
+                create function {schema}.observe() returns trigger language plpgsql as $$
+                begin
+                    insert into {schema}.changes values (tg_op,coalesce(new.lookup,old.lookup));
+                    return null;
+                end $$;
+                create trigger observe after insert or delete on {schema}.cohesive_root_dependencies
+                    for each row execute function {schema}.observe();
+                update {schema}.lefts set name='New' where id='x';
+                """);
+            Assert.Equal(1, await view.ApplyAsync(new LeftRow("x", "Left"), new LeftRow("x", "New")));
+            Assert.True(batchedReads);
+            Assert.True(batchedGate);
+            Assert.Contains(rootReads, query => query.Contains("any($1)", StringComparison.Ordinal));
+            Assert.Equal("New", (await view.GetAsync("b"))!.LeftName);
+            Assert.Equal(0L, await new NpgsqlCommand($"select count(*) from {schema}.changes", sql).ExecuteScalarAsync());
+
+            var old = new PairRow("b", "x", "missing");
+            await Execute($"update {schema}.pairs set right_id='x' where id='b'");
+            await view.ApplyAsync(old, old with { RightId = "x" });
+            Assert.Equal("Right", (await view.GetAsync("b"))!.RightName);
+            Assert.Equal("DELETE missing,INSERT x", await new NpgsqlCommand(
+                $"select string_agg(op || ' ' || lookup, ',' order by op) from {schema}.changes", sql).ExecuteScalarAsync());
+            Assert.Equal(0, await view.ApplyAsync<RightRow>(null, new("missing", "Late")));
+            Assert.Equal(2, await view.ApplyAsync<RightRow>(null, new("x", "Right")));
         }
         finally
         {

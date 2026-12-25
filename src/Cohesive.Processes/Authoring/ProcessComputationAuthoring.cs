@@ -30,6 +30,16 @@ public sealed class GenerateProcessDefinitionAttribute : Attribute
     public string MethodName { get; }
 }
 
+/// <summary>How a typed transition handles a non-writing domain or admission refusal.</summary>
+public enum TransitionRejection
+{
+    /// <summary>Stop the Process and roll back its atomic work. This is the default.</summary>
+    Abort = 0,
+    /// <summary>In an atomic Process, continue with the declared outcome, like TryTransition.
+    /// Prior writes can commit. Missing subjects, authorization failures and commit-required rejections still abort.</summary>
+    ReturnOutcome = 1
+}
+
 /// <summary>
 /// Syntax-only Process computation context recognized by the Cohesive source generator.
 /// </summary>
@@ -49,12 +59,12 @@ public sealed class ProcessContext
     public ProcessCompensationScope<TResult> Scope<TResult>(string name, DurableRequestBindingCatalog bindings,
         TResult intervention) => throw SyntaxOnly();
 
-    /// <summary>Requires a present, non-null reference through the canonical require-value expression.</summary>
-    /// <typeparam name="TValue">Required reference value type.</typeparam>
+    /// <summary>Requires a present, non-null value through the canonical require-value expression.</summary>
+    /// <typeparam name="TValue">Required value type.</typeparam>
     /// <param name="value">Possibly absent or null portable value.</param>
     /// <returns>A syntax-only non-null projection; missing runtime values fail canonical evaluation.</returns>
     /// <exception cref="InvalidOperationException">Always thrown if this syntax-only member is executed.</exception>
-    public TValue RequireValue<TValue>(TValue? value) where TValue : class => throw SyntaxOnly();
+    public TValue RequireValue<TValue>(TValue? value) => throw SyntaxOnly();
 
     /// <summary>Captures declaration-time data as an immutable portable constant.</summary>
     /// <typeparam name="TValue">Portable value type.</typeparam>
@@ -122,7 +132,10 @@ public sealed class ProcessContext
         where TResult : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.</summary>
+    /// <summary>Reads one declared entity by identity in its configured repository's trusted partition.
+    /// Guard Entity before accessing its members, for example <c>if (read.Entity is null || read.Entity.Paused)</c>.
+    /// For a fallback use <c>read.Entity?.Paused ?? true</c>. This does not create a row.
+    /// If admission needs a row to lock, declare initial rows at partition startup.</summary>
     /// <typeparam name="TEntity">Entity state.</typeparam>
     /// <param name="entity">Canonical entity declaration; the generator derives and retains its read dependency.</param>
     /// <param name="key">Portable invocation-time entity key.</param>
@@ -137,7 +150,8 @@ public sealed class ProcessContext
         ProcessReadPolicy? policy = null, ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result")
         where TEntity : class => throw SyntaxOnly();
 
-    /// <summary>Declares a bounded native query through its portable observational contract.</summary>
+    /// <summary>Declares a bounded native query. Use ProcessQuery.Match on a filtered array query to distinguish
+    /// missing, singleton and ambiguous rows without sorting or paging. Use ExactlyOne to abort on mismatch.</summary>
     /// <typeparam name="TInput">Invocation projection.</typeparam><typeparam name="TResult">Complete result projection.</typeparam>
     /// <param name="query">Native query and acquisition policy.</param><param name="input">Portable invocation input.</param>
     /// <param name="policy">Optional read deadline and retry policy.</param><param name="id">Optional stable node identity.</param>
@@ -229,7 +243,11 @@ public sealed class ProcessContext
         where TResult : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>Declares invocation of an exact aggregate Transition and binds its outcome.</summary>
+    /// <summary>
+    /// Bind the outcome of an exact transition. In an atomic process, rejection stops execution and rolls back
+    /// prior writes. Check IsTransitionRejected before RequireResult(). Use a typed TryTransition to handle a
+    /// non-writing refusal as data.
+    /// </summary>
     /// <typeparam name="TResult">CLR type projected into the Transition outcome binding.</typeparam>
     /// <param name="transition">Exact Transition definition revision and fingerprint.</param>
     /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
@@ -267,7 +285,11 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result", string receiptRole = "receipt") =>
         throw SyntaxOnly();
 
-    /// <summary>Declares invocation of a typed exact aggregate Transition and binds its typed outcome.</summary>
+    /// <summary>
+    /// Apply the typed transition and bind its outcome. In an atomic process, rejection stops execution and rolls
+    /// back prior writes. Check IsTransitionRejected before RequireResult(). Use TryTransition when a non-writing
+    /// rejection should return an outcome.
+    /// </summary>
     /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
     /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
     /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
@@ -289,7 +311,11 @@ public sealed class ProcessContext
         where TEntity : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>Invokes a typed no-input transition on the selected subject.</summary>
+    /// <summary>
+    /// Apply a typed no-input transition. In an atomic process, rejection stops execution and rolls back prior
+    /// writes. Check IsTransitionRejected before RequireResult(). Use TryTransition to handle a non-writing
+    /// rejection as data.
+    /// </summary>
     /// <typeparam name="TEntity">Observed entity type.</typeparam>
     /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
     /// <param name="transition">Exact no-input transition declaration.</param>
@@ -304,7 +330,102 @@ public sealed class ProcessContext
         ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
         throw SyntaxOnly();
 
-    /// <summary>Declares an exact aggregate Transition whose outcome is not retained.</summary>
+    /// <summary>Declares invocation of a typed exact aggregate Transition and binds its typed outcome.
+    /// The explicit policy decides whether a non-writing rejection stops execution.</summary>
+    /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
+    /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
+    /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
+    /// <param name="transition">Typed exact canonical Transition revision.</param>
+    /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
+    /// <param name="input">Pure typed Transition input fused into the canonical invocation node.</param>
+    /// <param name="onRejection">Constant rejection policy. ReturnOutcome requires an atomic Process.</param>
+    /// <param name="id">Optional explicit canonical node identity.</param>
+    /// <param name="nextRole">Stable semantic role of the completed continuation edge.</param>
+    /// <param name="outputRole">Stable semantic role of the Transition outcome binding.</param>
+    /// <returns>A syntax-only awaitable whose result represents the typed Transition outcome.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if the syntax-only member is executed.</exception>
+    public ProcessAwaitable<TOutcome> Transition<TEntity, TInput, TOutcome>(
+        Transition<TEntity, TInput, TOutcome> transition,
+        object subject,
+        TInput input,
+        TransitionRejection onRejection,
+        ExecutionNodeId? id = null,
+        string nextRole = "next",
+        string outputRole = "result")
+        where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>Invokes a typed no-input transition on the selected subject.</summary>
+    /// <typeparam name="TEntity">Observed entity type.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
+    /// <param name="transition">Exact no-input transition declaration.</param>
+    /// <param name="subject">Authoritative subject expression.</param>
+    /// <param name="onRejection">Constant rejection policy. ReturnOutcome requires an atomic Process.</param>
+    /// <param name="id">Optional stable node identity.</param>
+    /// <param name="nextRole">Continuation role.</param>
+    /// <param name="outputRole">Outcome binding role.</param>
+    /// <returns>Syntax-only outcome awaitable; the producer supplies canonical Unit input.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if executed outside authoring.</exception>
+    public ProcessAwaitable<TOutcome> Transition<TEntity, TOutcome>(
+        Transition<TEntity, Cohesive.Prelude.Unit, TOutcome> transition, object subject,
+        TransitionRejection onRejection,
+        ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>
+    /// In an atomic process, a non-writing admission or domain rejection returns its declared outcome and execution
+    /// continues. Returning normally commits earlier writes, even for a conflict result. Use Transition if refusal
+    /// must roll back the transaction. Execution faults still fail the attempt.
+    /// The awaited value is TOutcome itself. For a Boolean use the local directly, without .Outcome.
+    /// </summary>
+    /// <remarks>Earlier writes may commit on terminal success. A rejection requiring a commit, a missing subject,
+    /// a conflict or a fault still aborts the transaction.</remarks>
+    /// <typeparam name="TEntity">CLR entity authoring type whose shape owns the Transition.</typeparam>
+    /// <typeparam name="TInput">CLR type of the Transition invocation input.</typeparam>
+    /// <typeparam name="TOutcome">CLR type of the Transition outcome.</typeparam>
+    /// <param name="transition">Typed exact canonical Transition revision.</param>
+    /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
+    /// <param name="input">Pure typed Transition input fused into the canonical invocation node.</param>
+    /// <param name="id">Optional explicit canonical node identity.</param>
+    /// <param name="nextRole">Stable semantic role of the completed continuation edge.</param>
+    /// <param name="outputRole">Stable semantic role of the Transition outcome binding.</param>
+    /// <returns>A syntax-only awaitable whose result represents the typed Transition outcome.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if the syntax-only member is executed.</exception>
+    public ProcessAwaitable<TOutcome> TryTransition<TEntity, TInput, TOutcome>(
+        Transition<TEntity, TInput, TOutcome> transition,
+        object subject,
+        TInput input,
+        ExecutionNodeId? id = null,
+        string nextRole = "next",
+        string outputRole = "result")
+        where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>
+    /// Invoke a no-input transition in an atomic process. A non-writing rejection returns its declared outcome and
+    /// execution continues. Returning normally commits earlier writes. Use Transition if refusal must roll back the
+    /// transaction. Execution faults still fail the attempt.
+    /// </summary>
+    /// <remarks>Earlier writes may commit on terminal success. A rejection requiring a commit, a missing subject,
+    /// a conflict or a fault still aborts the transaction.</remarks>
+    /// <typeparam name="TEntity">Observed entity type.</typeparam>
+    /// <typeparam name="TOutcome">Transition outcome type.</typeparam>
+    /// <param name="transition">Exact no-input transition declaration.</param>
+    /// <param name="subject">Authoritative subject expression.</param>
+    /// <param name="id">Optional stable node identity.</param>
+    /// <param name="nextRole">Continuation role.</param>
+    /// <param name="outputRole">Outcome binding role.</param>
+    /// <returns>Syntax-only outcome awaitable; the producer supplies canonical Unit input.</returns>
+    /// <exception cref="InvalidOperationException">Always thrown if executed outside authoring.</exception>
+    public ProcessAwaitable<TOutcome> TryTransition<TEntity, TOutcome>(
+        Transition<TEntity, Cohesive.Prelude.Unit, TOutcome> transition, object subject,
+        ExecutionNodeId? id = null, string nextRole = "next", string outputRole = "result") where TEntity : notnull =>
+        throw SyntaxOnly();
+
+    /// <summary>
+    /// Invoke an exact transition and discard its outcome. In an atomic process, a rejection still stops execution
+    /// and rolls back prior writes.
+    /// </summary>
     /// <param name="transition">Exact Transition definition revision and fingerprint.</param>
     /// <param name="subject">Pure authoritative aggregate-subject expression.</param>
     /// <param name="input">Pure Transition input fused into the canonical invocation node.</param>
@@ -880,7 +1001,8 @@ public sealed class ProcessContext
     /// <remarks>
     /// This source-only marker satisfies C# definite-return analysis after an explicit <see cref="Match{TValue}"/>
     /// or <see cref="Choice"/> whose every branch terminates the Process. The generator erases the marker; it does
-    /// not create an IR node or a runtime failure path.
+    /// not create an IR node or a runtime failure path. A marker on a path that can still
+    /// fall through is a compile-time error (COHPC003). Return a real result on such a path.
     /// </remarks>
     /// <typeparam name="TResult">Portable root Process result type required by the containing C# method.</typeparam>
     /// <returns>No value; the marker is erased by source generation.</returns>

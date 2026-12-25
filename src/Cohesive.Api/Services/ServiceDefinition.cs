@@ -10,8 +10,10 @@ namespace Cohesive.Api.Services;
 /// <summary>One exposed semantic operation, independent of transport and deployment objects.</summary>
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(ServiceTransitionOperation), "transition")]
+[JsonDerivedType(typeof(ServiceEntityReadOperation), "entityRead")]
 [JsonDerivedType(typeof(ServiceQueryOperation), "query")]
 [JsonDerivedType(typeof(ServiceProcessOperation), "process")]
+[JsonDerivedType(typeof(ServiceAtomicPostOperation), "atomicPost")]
 [JsonDerivedType(typeof(ServiceProcessEntityResultOperation), "processEntityResult")]
 [JsonDerivedType(typeof(ServiceProcessResultOperation), "processResult")]
 [JsonDerivedType(typeof(ServiceProcessControlOperation), "processControl")]
@@ -72,6 +74,19 @@ public sealed record ServiceTransitionOperation : ServiceOperation
     public QualifiedShapeId Entity { get; }
     /// <summary>Exact behavior definition; contracts and behavior are not copied into the service.</summary>
     public ExecutionDefinitionReference Transition { get; }
+}
+
+/// <summary>Observes one entity by subject in the admitted scope, using its canonical point read.</summary>
+public sealed record ServiceEntityReadOperation : ServiceOperation
+{
+    /// <summary>Retains the exact identity read and its independent admission requirements.</summary>
+    [JsonConstructor]
+    public ServiceEntityReadOperation(string id, ExecutionDefinitionReference query,
+        ImmutableArray<ApiAuthorizationRequirement> authorizationRequirements = default)
+        : base(id, authorizationRequirements) => Query = query ?? throw new ArgumentNullException(nameof(query));
+
+    /// <summary>Identity of the observation, including the entity definition revision.</summary>
+    public ExecutionDefinitionReference Query { get; }
 }
 
 /// <summary>Exposes an exact relation/query definition whose parameters and results remain authoritative.</summary>
@@ -253,8 +268,10 @@ public sealed record ServiceDefinition
             var (primary, classifier) = operation switch
             {
                 ServiceTransitionOperation transition => (transition.Transition, (ExecutionDefinitionReference?)null),
+                ServiceEntityReadOperation read => (read.Query, null),
                 ServiceQueryOperation query => (query.Query, null),
                 ServiceProcessOperation process => (process.Process, process.ResultClassifier),
+                ServiceAtomicPostOperation post => (post.Process, null),
                 ServiceProcessResultOperation result => (result.Process, result.ResultClassifier),
                 ServiceProcessEntityResultOperation entity => (entity.Process, entity.ResultClassifier),
                 ServiceProcessControlOperation control => (control.Process, null),

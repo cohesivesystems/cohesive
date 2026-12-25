@@ -18,11 +18,15 @@ public sealed partial class RootedRelation<TResult> where TResult : class
     readonly ImmutableDictionary<Type, QualifiedShapeId> sourceTypes;
     readonly Lazy<Func<ObservationValue, TResult?>> materializer = new(ObservationMaterializer.PrepareJsonValue<TResult>);
 
+    static bool NeedsEvaluationTelemetry => RelationQueryTelemetryRuntime.IsSourceReadEnabled
+        || RelationQueryTelemetryRuntime.IsInterpretationEnabled || RelationQueryTelemetryRuntime.IsDtoMappingEnabled;
+
     internal RootedRelation(RelationQueryCompilationResult compilation, ImmutableDictionary<Type, QualifiedShapeId> sourceTypes)
     {
         Definition = compilation.Request;
         Plan = compilation.Plan!;
         this.sourceTypes = sourceTypes;
+        independent = new(() => IndependentCollections.Compile(Plan));
         changeAdmission = new(() => new RelationQueryInMemorySources(Plan, sourceTypes, 2));
     }
 
@@ -124,9 +128,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
 
         if (sources.UsesDefaultPlacement
             && ReferenceEquals(sources.GapPolicy, RelationRequirementGapPolicy.OptionalNull)
-            && !RelationQueryTelemetryRuntime.IsSourceReadEnabled
-            && !RelationQueryTelemetryRuntime.IsInterpretationEnabled
-            && !RelationQueryTelemetryRuntime.IsDtoMappingEnabled
+            && !NeedsEvaluationTelemetry
             && RootedMappingKernel<TResult>.For(Plan) is { } kernel
             && kernel.TryMap(snapshot, sources, maximumRows, cancellationToken, ToDto, out var rows))
         {
@@ -196,11 +198,14 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         return results;
     }
 
-    TResult ToDto(ObservationValue value) => materializer.Value(value)
+    internal TResult ToDto(ObservationValue value) => materializer.Value(value)
         ?? throw new InvalidOperationException("A nested relation result cannot be null.");
 
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>
     public RelationQueryCompilationRequest Definition { get; }
+
+    internal static Expr RootKey(RelationDefinition relation, ProjectQueryNode projection) =>
+        projection.Assignments.Single(assignment => assignment.Target == relation.Assembly!.Identity).Value;
 
     /// <summary>Derives a keyed live read without changing the relation's joins, filters or result assembly.</summary>
     /// <param name="id">Stable identity of the derived query.</param>
@@ -211,7 +216,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         var relation = (RelationDefinition)Definition.DefinitionDocument.Definition;
         var assembly = relation.Assembly!;
         var projection = (ProjectQueryNode)relation.Body.Nodes.Single(node => node.Id == relation.Output.Node);
-        var key = projection.Assignments.Single(assignment => assignment.Target == assembly.Identity).Value;
+        var key = RootKey(relation, projection);
         // BuildRelation admits the complete immutable request, including root key shape and graph structure.
         var source = relation.Body.Nodes.OfType<SourceQueryNode>().Single(node => node.Binding == relation.RootBinding);
         QueryNodeId scanId = new(id.Value + "/root-source");

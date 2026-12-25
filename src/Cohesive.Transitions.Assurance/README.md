@@ -1,5 +1,36 @@
 # Cohesive.Transitions.Assurance
 
+## Run an offline transition
+
+In a .NET 10 console project referencing Cohesive.Transitions.Assurance, run this
+as Program.cs. Both calls return false as their business value. Only the first
+accepts the command. Use IsAccepted or Kind for the decision, State for the
+projected row and Outcome for the typed value. Decision retains the full trace.
+
+```csharp
+using Cohesive.Transitions.Assurance;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.IR;
+
+var items = new DomainModelBuilder().Entity<Item>("example/item");
+var take = items.Transition<Take, bool>(new("example/take"), new("1"), t => t
+    .Requires((s, r) => r.Units > 0 && r.Units <= s.Available, (_, _) => false)
+    .Set(s => s.Available, (s, r) => s.Available - r.Units)
+    .Return(false));
+var probe = TransitionAssurance.Prepare(take);
+var before = new Item("widget", 2);
+var accepted = probe.Execute(before, new Take(1), new("first"));
+var rejected = probe.Execute(before, new Take(3), new("second"));
+Console.WriteLine(accepted.IsAccepted && accepted.Kind == TransitionDecisionKind.Applied
+    && accepted.State.Available == 1 && !accepted.Outcome
+    && !rejected.IsAccepted && rejected.State == before && !rejected.Outcome);
+
+public sealed record Item(string Id, int Available);
+public sealed record Take(int Units);
+```
+
+## Admission claims
+
 Optional binding from authoritative Transition admission IR to finite Assurance checks. Neither
 Transitions nor Assurance core depends on this package.
 

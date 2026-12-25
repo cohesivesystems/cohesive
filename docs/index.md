@@ -17,6 +17,8 @@ their projections to express and calibrate intent, understand change, and judge 
 Compilers, interpreters, and agents project that meaning across execution, validation, verification,
 documentation, migration, and operations.
 
+[Find SDK capabilities offline](../src/Cohesive.Sdk.Cli/README.md) by goal, package or symbol.
+
 The repository root [README](../README.md) is the package and contributor entry point. Package
 READMEs describe implemented APIs close to their source. The documents below explain the system-wide
 vision, semantic contracts, language relationships, representative use cases, and conformance

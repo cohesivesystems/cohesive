@@ -157,7 +157,7 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
     // Bind the complete root layout once and retain the exact graph snapshot for diagnostics.
     internal sealed class CompleteProjectionAdmission
     {
-        readonly Func<ObservationValue[], bool>? scalarGuard;
+        readonly Func<ObservationValue[], int, bool>? scalarGuard;
 
         internal CompleteProjectionAdmission(ObservationLayout layout)
         {
@@ -179,11 +179,21 @@ public sealed class Observation : IEquatable<Observation>, IObservationFieldRead
 
         internal ObservationLayout Layout { get; }
 
-        internal Observation Admit(ImmutableArray<ObservationValue> values)
+        internal Observation Admit(ImmutableArray<ObservationValue> values) =>
+            new(Layout.ShapeId, AdmitValue(values));
+
+        internal ObservationValue AdmitValue(ImmutableArray<ObservationValue> values)
         {
-            if (scalarGuard is null || ImmutableCollectionsMarshal.AsArray(values) is not { } slots || !scalarGuard(slots))
+            if (scalarGuard is null || ImmutableCollectionsMarshal.AsArray(values) is not { } slots || slots.Length != Layout.Count || !scalarGuard(slots, 0))
                 Validate(values.AsSpan());
-            return new(Layout.ShapeId, ObservationValue.FromOrdinalFields(new(Layout, values, values.Length)));
+            return ObservationValue.FromOrdinalFields(new(Layout, values, values.Length));
+        }
+
+        // Only this complete row is initialized. Neighboring ranges belong to other rows.
+        internal void ValidateRow(ObservationValue[] slots, int offset)
+        {
+            if (scalarGuard is null || !scalarGuard(slots, offset))
+                Validate(slots.AsSpan(offset, Layout.Count));
         }
 
         internal void Validate(ReadOnlySpan<ObservationValue> values)

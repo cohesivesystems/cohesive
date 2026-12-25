@@ -302,7 +302,7 @@ export type ShapeConstraint = {
 } & OccurrenceConstraint;
 
 export interface RequiredConstraint {
-  rejectEmptyStrings: boolean;
+  rejectEmptyStrings?: boolean;
   field?: FieldPath | null;
   message?: string | null;
 }

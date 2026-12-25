@@ -116,6 +116,12 @@ public sealed record PostgresProcessDurableStoreOptions
     /// <summary>Validated content-addressed page-table identifier.</summary>
     public string PageTable { get; }
 
+    /// <summary>
+    /// Prefer LZ4 for the content column of a new page table when the server advertises support.
+    /// Set to false to inherit the server default. Existing tables retain their compression policy.
+    /// </summary>
+    public bool PreferLz4PageCompression { get; init; } = true;
+
     /// <summary>Positive minimum content-defined page size.</summary>
     public int MinimumPageBytes { get; }
 

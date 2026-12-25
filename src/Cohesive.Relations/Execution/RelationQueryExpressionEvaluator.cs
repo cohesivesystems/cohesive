@@ -339,6 +339,7 @@ sealed class RelationQueryExpressionEvaluator
             ExprFunctionNames.ParseInt64,
             ExprFunctionNames.WidenInt64,
             ExprFunctionNames.Single,
+            ExprFunctionNames.SelectMember,
             ExprFunctionNames.ElementAt,
             ExprFunctionNames.Contains,
             ExprFunctionNames.Count,
@@ -605,6 +606,7 @@ sealed class RelationQueryExpressionEvaluator
             ExprFunctionNames.Single => EvaluateSingle(call, context),
             ExprFunctionNames.Coalesce => EvaluateCoalesce(call, context),
             ExprFunctionNames.RequireValue => EvaluateRequireValue(call, context),
+            ExprFunctionNames.SelectMember => Evaluate(call.Arguments[1], context.WithCurrentItem(EvaluateRequireValue(call, context))),
             ExprFunctionNames.Contains => EvaluateContains(call, context),
             ExprFunctionNames.Count => EvaluateCount(call, context),
             ExprFunctionNames.EndsWith => EvaluateEndsWith(call, context),
@@ -718,7 +720,7 @@ sealed class RelationQueryExpressionEvaluator
     {
         var value = Evaluate(call.Arguments[0], context);
         if (value.Kind is ObservationValueKind.Undefined or ObservationValueKind.Null)
-            throw InvalidOperand("Expression function 'requireValue' requires a present, non-null value.");
+            throw InvalidOperand($"Expression function '{call.Function}' requires a present, non-null value.");
         return value;
     }
 

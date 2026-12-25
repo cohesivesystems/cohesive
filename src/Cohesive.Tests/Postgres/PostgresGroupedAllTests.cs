@@ -181,7 +181,7 @@ public sealed class PostgresGroupedAllTests
             Assert.Equal([new Row(1, 9), new Row(3, 2)], await reader.ReadAsync(1));
             Assert.Equal([new Row(3, 2), new Row(4, 2)], await reader.ReadAsync(2));
             Assert.Empty(await reader.ReadAsync(5));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => persistence.Query(page, 1, 16).ReadAsync(1));
+            await Assert.ThrowsAsync<PostgresNpgsqlResultRowLimitExceededException>(() => persistence.Query(page, 1, 16).ReadAsync(1));
             await Assert.ThrowsAsync<PostgresNpgsqlResultByteLimitExceededException>(() => persistence.Query(page, 2, 15).ReadAsync(1));
         }
         finally

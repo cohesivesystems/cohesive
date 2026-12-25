@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Text.Json;
 using Cohesive.Execution;
 using Cohesive.Model.Expressions;
 using Cohesive.Model.Serialization;
@@ -137,6 +138,36 @@ public sealed class TransitionExecutionArtifactContractTests
                 machine,
                 edge,
                 ImmutableArray.Create<TransitionExecutedPatch>((TransitionExecutedPatch)null!))).ParamName);
+    }
+
+    [Fact]
+    public void TraceEvent_PreservesIndependentFieldsAndStructuralEquality()
+    {
+        var path = FieldPath.FromField("status");
+        var value = PortableValue.Concrete(StringContract, ObservationValue.FromString("pending"));
+        var contract = Reference("sha", "canonical", "00");
+        // Include false and simultaneous optional fields to check lossless wire
+        // reconstruction even for combinations the interpreter does not emit.
+        TransitionTraceEvent Create(bool? changed, string edge) => new(
+            7, TransitionTraceEventKind.PatchExecuted, new("write"),
+            TransitionObservationAccess.At(path), path, new("selected"), value, value,
+            changed, contract, new(edge), "detail");
+
+        var item = Create(false, "move");
+        var json = JsonSerializer.Serialize(item);
+        var restored = JsonSerializer.Deserialize<TransitionTraceEvent>(json)!;
+        Assert.Equal(item, restored);
+        Assert.Equal(item.GetHashCode(), restored.GetHashCode());
+        Assert.Equal(json, JsonSerializer.Serialize(restored));
+        Assert.Equal(path, restored.Path);
+        Assert.Equal(value, restored.Before);
+        Assert.Equal(value, restored.After);
+        Assert.False(restored.Changed);
+        Assert.Equal(new ExecutionNodeId("selected"), restored.SelectedCase);
+        Assert.Equal(contract, restored.Contract);
+        Assert.Equal(new ExecutionNodeId("move"), restored.Edge);
+        Assert.NotEqual(item, Create(null, "move"));
+        Assert.NotEqual(item, Create(false, "other"));
     }
 
     [Fact]

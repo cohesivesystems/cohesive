@@ -1,9 +1,11 @@
 using System.Globalization;
 using Cohesive.Adapters.Sql;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using System.Transactions;
 using Cohesive.Model;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.Diagnostics;
 using Cohesive.Relations.Realization;
@@ -26,14 +28,16 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     readonly PostgresRelationQueryScalarType[] scalarTypes;
     readonly PostgresRelationQueryScalarType?[] parameterTypes;
     readonly ImmutableArray<PostgresRelationQueryScalarType> resultTypes;
-    readonly string projection;
+    readonly string commandText;
+    readonly PostgresNpgsqlCommand? scalarTemplate;
+    readonly PostgresNpgsqlCommand? reducedTemplate;
     readonly int[][] presenceOrdinals;
     readonly PostgresNpgsqlCommandExecutor executeCommand;
+    readonly bool nativeExecution;
+    NpgsqlCommand? idleCommand;
     readonly PostgresRelationQueryScalarType[] contributorTypes;
     readonly int[] contributorPresence;
     readonly string[] occurrencePrefixes;
-    readonly string attributedProjection;
-    readonly ImmutableArray<PostgresRelationQueryScalarType> attributedTypes;
     readonly ObservationLayout? ordinalLayout;
     readonly GraphShapeId outputShape;
 
@@ -48,18 +52,22 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     /// <exception cref="ArgumentOutOfRangeException">A result bound is not positive, or the row bound cannot accommodate an overflow row.</exception>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes)
-        : this(artifact, runtime, maximumRows, maximumBytes,
-            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token)) { }
+        : this(artifact, runtime, maximumRows, maximumBytes, PostgresNpgsqlTemporalSemantics.Unsupported) { }
 
     /// <summary>Prepare a typed row reader using the caller's exact PostgreSQL temporal policy.</summary>
     public PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics)
+        : this(artifact, runtime, maximumRows, maximumBytes, temporalSemantics, classifyMatches: false) { }
+
+    internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
+        int maximumRows, long maximumBytes, PostgresNpgsqlTemporalSemantics temporalSemantics, bool classifyMatches)
         : this(artifact, runtime, maximumRows, maximumBytes,
-            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics) { }
+            (command, token) => PostgresNpgsqlExecution.ExecuteAsync(runtime.DataSource, command, token), temporalSemantics,
+            classifyMatches) => nativeExecution = true;
 
     internal PostgresQueryRowsReader(PostgresRelationQueryCompiledArtifact artifact, PostgresNpgsqlRuntimeBinding runtime,
         int maximumRows, long maximumBytes, PostgresNpgsqlCommandExecutor executeCommand,
-        PostgresNpgsqlTemporalSemantics temporalSemantics = PostgresNpgsqlTemporalSemantics.Unsupported)
+        PostgresNpgsqlTemporalSemantics temporalSemantics = PostgresNpgsqlTemporalSemantics.Unsupported, bool classifyMatches = false)
     {
         ArgumentNullException.ThrowIfNull(artifact);
         ArgumentNullException.ThrowIfNull(runtime);
@@ -94,18 +102,83 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         if (!permitTemporalValues && contributorTypes.Any(PostgresNpgsqlExecution.IsTemporal))
             throw new NotSupportedException("Contributor identities require an explicit temporal policy.");
         contributorPresence = artifact.Contributors.Select(contributor => presenceIndex.GetValueOrDefault(contributor.Binding, -1)).ToArray();
-        resultTypes = [.. scalarTypes, .. Enumerable.Repeat(PostgresRelationQueryScalarType.Boolean, artifact.PresenceBindings.Length), .. contributorTypes];
         occurrencePrefixes = artifact.Contributors.Select(contributor =>
             $"postgres/{Uri.EscapeDataString(contributor.PlacementBinding.Value)}/{Uri.EscapeDataString(contributor.Binding.Value)}/").ToArray();
-        attributedTypes = [.. Enumerable.Repeat(PostgresRelationQueryScalarType.Boolean, artifact.PresenceBindings.Length), .. contributorTypes, .. scalarTypes];
-        using var quote = new NpgsqlCommandBuilder();
-        attributedProjection = string.Join(", ", artifact.PresenceBindings.Select(binding => "bounded_result." + quote.QuoteIdentifier(binding.Alias))
-            .Concat(artifact.Contributors.Select(binding => "bounded_result." + quote.QuoteIdentifier(binding.Alias)))
-            .Concat(artifact.ResultFields.Select(field => "bounded_result." + quote.QuoteIdentifier(field.Alias))));
-        projection = string.Join(", ", artifact.ResultFields.Select(field => "bounded_result." + quote.QuoteIdentifier(field.Alias))
-            .Concat(artifact.PresenceBindings.Select(binding => "bounded_result." + quote.QuoteIdentifier(binding.Alias)))
-            .Concat(artifact.Contributors.Select(binding => "bounded_result." + quote.QuoteIdentifier(binding.Alias))));
+        // Contributor-bearing readers require metadata first. The projection, SQL
+        // and overflow bound are invariant for this reader, unlike bound values.
+        var presenceTypes = Enumerable.Repeat(PostgresRelationQueryScalarType.Boolean, artifact.PresenceBindings.Length);
+        resultTypes = artifact.Contributors.IsEmpty
+            ? [.. scalarTypes, .. presenceTypes]
+            : [.. presenceTypes, .. contributorTypes, .. scalarTypes];
+        if (classifyMatches && (maximumRows < 2 || artifact.Paging is not null))
+            throw new ArgumentException("Match requires an unpaged query and room for two rows.");
+        // A second match proves ambiguity. No overflow sentinel or canonical order is needed.
+        commandText = PrepareCommandText(artifact, maximumRows, classifyMatches: classifyMatches);
+        scalarTemplate = PrepareScalarTemplate();
+        reducedTemplate = classifyMatches ? null : PrepareReducedTemplate();
+    }
 
+    internal static string PrepareCommandText(PostgresRelationQueryCompiledArtifact artifact, int maximumRows, bool omitPresence = false, bool classifyMatches = false)
+    {
+        // Paging already has its own final LIMIT and ORDER BY.
+        if (artifact.Paging is not null) return artifact.Statement.Text;
+        // The validated reader bound is fixed for the entire lifetime of this SQL.
+        // Expose it to generic plans and retain the extra row for overflow detection.
+        var limit = classifyMatches ? "2" : checked(maximumRows + 1).ToString(CultureInfo.InvariantCulture);
+        // The compiler emits lookup fields followed by all presence markers,
+        // exactly the unmodified reader order. Rehydrated artifacts have no
+        // lookup tree, so they still select the declared aliases explicitly.
+        if (!omitPresence && artifact.LookupQuery is not null)
+            return $"{artifact.Statement.Text} LIMIT {limit}";
+
+        var fields = artifact.ResultFields.Select(field => field.Alias);
+        var presence = omitPresence ? [] : artifact.PresenceBindings.Select(binding => binding.Alias);
+        var aliases = artifact.Contributors.IsEmpty ? fields.Concat(presence)
+            : presence.Concat(artifact.Contributors.Select(binding => binding.Alias)).Concat(fields);
+        using var quote = new NpgsqlCommandBuilder();
+        var projection = string.Join(", ", aliases.Select(alias => "bounded_result." + quote.QuoteIdentifier(alias)));
+        return $"SELECT {projection} FROM ({artifact.Statement.Text}) AS bounded_result LIMIT {limit}";
+    }
+
+    // Only a strict C-collated comparison proves the returned text is the
+    // caller's validated input. The plain index prefilter alone is insufficient.
+    PostgresNpgsqlCommand? PrepareReducedTemplate()
+    {
+        if (scalarTemplate is null || !runtime.UsesUtf8 || artifact.LookupQuery is not { } lookup
+            || resultTypes is not [PostgresRelationQueryScalarType.Text, ..]
+            || artifact.Parameters is not [{ Encoding: PostgresRelationQueryValueEncoding.Text } input]
+            || artifact.Statement.Parameters[input.Position - 1].Binding is not { } binding
+            || lookup.FoldResultProjections().FoldLookupJoins()
+                .WithoutBoundLeadingText(binding, new("C")) is not { } reduced) return null;
+        var template = reduced.ToCommandTemplate(PostgresSqlDialect.Instance);
+        if (!artifact.Statement.Parameters.SequenceEqual(template.Parameters)) return null;
+        return scalarTemplate with { Text = FormattableString.Invariant($"{template.Text} LIMIT {checked(maximumRows + 1)}") };
+    }
+
+    // The artifact already proved a one-to-one correspondence between runtime
+    // slots and binding positions. Only immutable constants can be shared.
+    PostgresNpgsqlCommand? PrepareScalarTemplate()
+    {
+        if (artifact.Parameters is not [var input]
+            || input.Encoding is not (PostgresRelationQueryValueEncoding.Text or PostgresRelationQueryValueEncoding.Boolean
+                or PostgresRelationQueryValueEncoding.Int32 or PostgresRelationQueryValueEncoding.Int64)
+            || artifact.Statement.Parameters.Any(slot => slot.Constant?.Kind == SqlConstantKind.Bytes))
+            return null;
+
+        var slots = new PostgresNpgsqlParameter[parameterTypes.Length];
+        foreach (var slot in artifact.Statement.Parameters)
+        {
+            if (slot.Kind == SqlParameterBindingKind.Runtime) continue;
+            var value = slot.ConstantValue;
+            PostgresSqlDialect.Instance.ValidateParameter(value);
+            slots[slot.Position - 1] = new(value ?? DBNull.Value, parameterTypes[slot.Position - 1], IsArray: false);
+        }
+        // The single runtime position is an immutable, typed SQL-null placeholder.
+        // Its bound value always belongs to the invocation, never to the plan.
+        var index = input.Position - 1;
+        slots[index] = new(DBNull.Value, parameterTypes[index], IsArray: false);
+        return new(commandText, System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(slots),
+            resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
     }
 
     /// <summary>Prepares native ordinal query-row admission retaining exact join contributors.</summary>
@@ -165,37 +238,220 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
     internal async Task<ImmutableArray<ObservationValue>> ReadValuesAsync(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
         PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken)
     {
+        RequireUnattributed();
+        var command = CreateCommand(parameters, cancellationToken);
+        return Observe(await ReadRawAsync(new(command), execute, cancellationToken).ConfigureAwait(false));
+    }
+
+    internal PostgresNestedProjection<TResult>? PrepareProjection<TInput, TResult>(RelationQuery<TInput, TResult> query, bool stream)
+    {
+        if (query.NestedResultGraph is not { } graph || query.CompilationRequest.DefinitionDocument.Definition.Assembly is not { } assembly
+            || !artifact.Contributors.IsEmpty || artifact.Paging is not null
+            || artifact.ResultFields.Any(f => !f.Field.Path.TryGetDirectFieldName(out _))) return null;
+        return PostgresNestedProjection<TResult>.Prepare(assembly, graph,
+            artifact.ResultFields.Select(f => f.Field.Path.Segments[0].Segment!).ToArray(), presenceOrdinals, stream);
+    }
+
+    // Sessions and ReadOnceAsync consume each operation once. ReadAsync converts
+    // it to a reusable Task at the public boundary. Only suspended state is pooled.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<TResult> ReadTypedAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
+        PostgresNestedProjection<TResult>? projection, TInput input, NpgsqlTransaction? transaction, CancellationToken token,
+        NpgsqlCommand? session = null)
+    {
+        RequireUnattributed();
+        if (transaction is not null && session is not null)
+            throw new ArgumentException("A read session cannot borrow a transaction.", nameof(session));
+        var invocation = BindInput(reader.Definition, input, token);
+        if (projection is { CanStream: true })
+        {
+            var stream = projection.Begin();
+            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, transaction, invocation.Materialize(), stream.Add, token, session: session).ConfigureAwait(false);
+            if (stream.TryFinish(token, out var value)) return value;
+            return reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection);
+        }
+        // Only data-source commands can return to this reader. A session owns its
+        // connector and a transaction owns its command context. Overlap never waits
+        // for the spare or borrows another invocation's parameters.
+        var independent = nativeExecution && session is null && transaction is null;
+        string? restored = null;
+        if (independent && projection is not null && reducedTemplate is not null
+            && ReferenceEquals(invocation.Command, scalarTemplate) && invocation.Argument.Value is string text)
+        {
+            restored = text;
+            invocation = new(reducedTemplate, invocation.Argument);
+        }
+        var pooled = independent
+            ? Interlocked.Exchange(ref idleCommand, null) ?? runtime.DataSource.CreateCommand(invocation.Command.Text)
+            : null;
+        try
+        {
+            if (pooled is not null && pooled.CommandText != invocation.Command.Text)
+                pooled.CommandText = invocation.Command.Text;
+            if (reader.ArrayProjection is { } array)
+            {
+                using var page = array.Begin();
+                if (nativeExecution || transaction is not null || session is not null)
+                {
+                    await PostgresNpgsqlExecution.ProjectArrayAsync<TResult>(runtime.DataSource, transaction, invocation,
+                        page, token, session ?? pooled, runtime.UsesUtf8 && transaction is null).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Injected executors receive an owned command and supply complete raw rows.
+                    var supplied = await ReadRawAsync(invocation, executeCommand, token).ConfigureAwait(false);
+                    foreach (var row in supplied.Rows) page.Add(row.AsSpan());
+                }
+                if (array.TryProject(page, token, out var values)) return values;
+                return reader.AssembleFallback(page.Snapshot(), PostgresProjectionRejection.InvalidRowField);
+            }
+            if (projection is not null && (nativeExecution || transaction is not null || session is not null))
+            {
+                using var buffer = projection.BeginBuffer();
+                await PostgresNpgsqlExecution.ProjectNestedAsync<TResult>(runtime.DataSource, transaction, invocation,
+                    buffer, token, session ?? pooled, runtime.UsesUtf8 && transaction is null, restored).ConfigureAwait(false);
+                if (buffer.TryProject(token, out var value, out var rejection)) return value;
+                return reader.AssembleFallback(buffer.Snapshot(), rejection);
+            }
+            var execute = transaction is null ? executeCommand : PostgresNpgsqlExecution.CreateTransactionExecutor(
+                transaction.Connection ?? throw new InvalidOperationException("The supplied transaction is no longer active."), transaction);
+            var raw = await ReadRawAsync(invocation, execute, token, session ?? pooled).ConfigureAwait(false);
+            var reason = PostgresProjectionRejection.Unavailable;
+            if (projection is not null && projection.TryProject(raw.Rows, token, out var result, out reason)) return result;
+            return reader.AssembleFallback(raw, reason);
+        }
+        catch
+        {
+            pooled?.Dispose();
+            pooled = null;
+            throw;
+        }
+        finally
+        {
+            if (pooled is not null)
+            {
+                PostgresNpgsqlExecution.ClearInputs(pooled);
+                // Detach auto-preparation state before execution on another connector.
+                pooled.CommandText = invocation.Command.Text;
+                if (Interlocked.CompareExchange(ref idleCommand, pooled, null) is not null)
+                    pooled.Dispose();
+            }
+        }
+    }
+
+    internal PostgresSingletonProjection? PrepareSingleton(PostgresPersistenceBindings bindings,
+        LogicalQueryDefinition body, int[] parents, int identity, bool omitRepeatedFields, bool inferPresence = false, bool flattenJoins = false) =>
+        maximumBytes == long.MaxValue && resultTypes.All(PostgresRelationQueryScalarCatalog.CanReadBuffered)
+            ? PostgresSingletonProjection.Prepare(bindings, body, artifact, maximumRows, parents, identity, omitRepeatedFields, inferPresence, flattenJoins)
+            : null;
+
+    internal PostgresFactoredProjection? PrepareFactoring(int[] parents) =>
+        maximumBytes == long.MaxValue ? new(commandText, resultTypes, parents) : null;
+
+    internal void ValidateReadConcurrency(int concurrency)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrency);
+        if (concurrency == 1) return;
+        var settings = new NpgsqlConnectionStringBuilder(runtime.DataSource.ConnectionString);
+        if (settings.Pooling && concurrency > settings.MaxPoolSize)
+            throw new ArgumentOutOfRangeException(nameof(concurrency), "Concurrency exceeds the connection pool size.");
+    }
+
+    internal async ValueTask<NpgsqlCommand> OpenReadCommandAsync(PostgresSingletonProjection? singleton, CancellationToken token)
+    {
+        CheckExecution(token);
+        var connection = await runtime.DataSource.OpenConnectionAsync(token).ConfigureAwait(false);
+        return new(singleton?.Sql ?? commandText, connection);
+    }
+
+    internal async Task<PostgresWebJson?> ReadJsonAsync<TInput, TResult>(PostgresQueryReader<TInput, TResult> reader,
+        PostgresNestedProjection<TResult>.JsonPlan writer, TInput input, CancellationToken token,
+        PostgresFactoredProjection? factor, PostgresSingletonProjection? singleton = null, NpgsqlCommand? session = null)
+    {
+        var command = BindInput(reader.Definition, input, token).Materialize();
+        var stream = writer.Begin();
+        if (factor is null)
+            await PostgresNpgsqlExecution.ProjectAsync(runtime.DataSource, null, command, stream.Add, token, stream.TryBuffered, singleton, session).ConfigureAwait(false);
+        else
+            await factor.ReadAsync(runtime.DataSource, command, stream.Add, stream.TryChild, token).ConfigureAwait(false);
+        if (stream.TryFinish(token, out var value)) return value;
+        return writer.Fallback(reader.AssembleFallback(new(stream.FallbackRows), stream.Rejection));
+    }
+
+    void RequireUnattributed()
+    {
         if (!artifact.Contributors.IsEmpty)
             throw new InvalidOperationException("Use ReadRowsAsync to retain contributor-bearing query results.");
-        var command = CreateCommand(parameters, cancellationToken);
-        var raw = await execute(command, cancellationToken).ConfigureAwait(false);
-        if (raw.Rows.Length > maximumRows) throw new InvalidOperationException("Native query exceeded its complete-result row bound.");
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    async ValueTask<PostgresNpgsqlCommandResult> ReadRawAsync(PostgresNpgsqlInvocation invocation,
+        PostgresNpgsqlCommandExecutor execute, CancellationToken cancellationToken, NpgsqlCommand? reusable = null)
+    {
+        if (reusable is not null && reusable.CommandText != invocation.Command.Text)
+            throw new InvalidOperationException("The reusable command belongs to a different query.");
+        var raw = reusable is null
+            ? await execute(invocation.Materialize(), cancellationToken).ConfigureAwait(false)
+            : await PostgresNpgsqlExecution.ExecuteCommandAsync(reusable, invocation, cancellationToken).ConfigureAwait(false);
+        if (raw.Rows.Length > maximumRows) throw new PostgresNpgsqlResultRowLimitExceededException(maximumRows);
+        foreach (var row in raw.Rows)
+            if (row.Length != resultTypes.Length) throw new InvalidOperationException("The native row width differs from its compiled projection.");
+        return raw;
+    }
+
+    internal ImmutableArray<ObservationValue> Observe(PostgresNpgsqlCommandResult raw)
+    {
         var result = ImmutableArray.CreateBuilder<ObservationValue>(raw.Rows.Length);
         foreach (var row in raw.Rows)
         {
-            if (row.Length != resultTypes.Length) throw new InvalidOperationException("The native row width differs from its compiled projection.");
             result.Add(ObservationValue.FromFieldAssignments(Fields(row)));
         }
         return result.MoveToImmutable();
     }
 
-    PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
-        CancellationToken cancellationToken, bool attributed = false)
+    PostgresNpgsqlInvocation BindInput<TInput, TResult>(RelationQuery<TInput, TResult> query, TInput input,
+        CancellationToken cancellationToken)
+    {
+        // The typed query declares exactly one key or none. Only bypass its dictionary
+        // when the compiled artifact expects the very same scalar.
+        if (scalarTemplate is null || query.InvocationParameter != artifact.Parameters[0].Parameter)
+            return new(CreateCommand(query.BindParameters(input), cancellationToken));
+
+        var supplied = input is int number ? ObservationValue.FromInt64(number) : ObservationValue.FromObject(input);
+        CheckExecution(cancellationToken);
+        return BindScalar(scalarTemplate, supplied);
+    }
+
+    static void CheckExecution(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Transaction.Current is not null) throw new InvalidOperationException("Native query execution does not enlist in an ambient transaction.");
+    }
+
+    PostgresNpgsqlInvocation BindScalar(PostgresNpgsqlCommand template, in ObservationValue supplied)
+    {
+        var binding = artifact.Parameters[0];
+        var value = PostgresRelationQueryCompiledArtifact.BindParameter(binding, supplied);
+        if (value is string text) SqlUtf8.RequireText(text, "parameters");
+        PostgresSqlDialect.Instance.ValidateParameter(value);
+        return new(template, new(binding.Position, value ?? DBNull.Value));
+    }
+
+    PostgresNpgsqlCommand CreateCommand(IReadOnlyDictionary<QueryParameterId, ObservationValue> parameters,
+        CancellationToken cancellationToken)
+    {
+        CheckExecution(cancellationToken);
+        if (scalarTemplate is not null && parameters is Dictionary<QueryParameterId, ObservationValue> { Count: 1 } input
+            && input.Comparer == EqualityComparer<QueryParameterId>.Default
+            && input.TryGetValue(artifact.Parameters[0].Parameter, out var supplied))
+            return BindScalar(scalarTemplate, supplied).Materialize();
+
         var statement = artifact.Bind(parameters);
-        var bound = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(statement.Parameters.Length + 1);
-        for (var index = 0; index < statement.Parameters.Length; index++)
+        var length = statement.Parameters.Length;
+        var bound = ImmutableArray.CreateBuilder<PostgresNpgsqlParameter>(length);
+        for (var index = 0; index < length; index++)
             bound.Add(new(statement.Parameters[index].Value ?? DBNull.Value, parameterTypes[index], IsArray: false));
-        // A compiled page already has its own LIMIT and final ORDER BY. Execute that statement
-        // directly so an outer SELECT cannot discard the promised order. The decoder enforces both budgets.
-        if (artifact.Paging is not null)
-            return new(statement.Text, bound.ToImmutable(), resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
-        bound.Add(new(maximumRows + 1, PostgresRelationQueryScalarType.Int32, IsArray: false));
-        return new PostgresNpgsqlCommand(
-            $"SELECT {(attributed ? attributedProjection : projection)} FROM ({statement.Text}) AS bounded_result LIMIT ${bound.Count.ToString(CultureInfo.InvariantCulture)}",
-            bound.MoveToImmutable(), attributed ? attributedTypes : resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
+        return new(commandText, bound.MoveToImmutable(), resultTypes, maximumBytes, maximumRows, PermitTemporalValues: permitTemporalValues);
     }
 
     /// <summary>Executes a bounded statement directly into validated ordinal values with exact source contributors.</summary>
@@ -217,7 +473,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
         CancellationToken cancellationToken = default)
     {
         if (ordinalLayout is null) throw new InvalidOperationException("Bind an output shape before reading attributed rows.");
-        var command = CreateCommand(parameters, cancellationToken, attributed: true);
+        var command = CreateCommand(parameters, cancellationToken);
         return await PostgresNpgsqlExecution.ExecuteRowsAsync(runtime.DataSource, command, DecodeRow, cancellationToken).ConfigureAwait(false);
 
         async ValueTask<RelationQueryOutputRow> DecodeRow(NpgsqlDataReader reader, PostgresNpgsqlResultBudget budget, CancellationToken token)
@@ -228,7 +484,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
             {
                 var column = index;
                 if (!await reader.IsDBNullAsync(column, token).ConfigureAwait(false))
-                    present[index] = (bool)await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column,
+                    present[index] = (bool)await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column,
                         PostgresRelationQueryScalarType.Boolean, budget, token).ConfigureAwait(false);
             }
             ObservationValue? outputIdentity = null;
@@ -242,7 +498,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
                 if (absent != isNull)
                     throw new InvalidOperationException("Contributor identity disagrees with source presence.");
                 if (absent) continue;
-                var raw = await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column, contributorTypes[index], budget, token).ConfigureAwait(false);
+                var raw = await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column, contributorTypes[index], budget, token).ConfigureAwait(false);
                 var identity = PostgresRelationQueryScalarCatalog.FormatKey(raw, contributorTypes[index]);
                 if (string.IsNullOrWhiteSpace(identity)) throw new InvalidOperationException("Contributor identity is empty.");
                 if (contributor.Binding == artifact.Branch.Binding) outputIdentity = ObservationValue.FromString(identity);
@@ -256,7 +512,7 @@ public sealed class PostgresQueryRowsReader : IRelationQueryRowsReader
                 var column = present.Length + contributorTypes.Length + index;
                 var value = await reader.IsDBNullAsync(column, token).ConfigureAwait(false) ? ObservationValue.Null
                     : PostgresRelationQueryScalarCatalog.ToObservationValue(
-                        await PostgresRelationQueryScalarCatalog.ReadAsync(reader, column, scalarTypes[index], budget, token).ConfigureAwait(false), scalarTypes[index]);
+                        await PostgresRelationQueryScalarCatalog.ReadPositionedAsync(reader, column, scalarTypes[index], budget, token).ConfigureAwait(false), scalarTypes[index]);
                 var field = artifact.ResultFields[index];
                 var available = true;
                 foreach (var dependency in presenceOrdinals[index]) available &= present[dependency - scalarTypes.Length];

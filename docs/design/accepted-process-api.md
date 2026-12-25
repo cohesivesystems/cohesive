@@ -45,7 +45,8 @@ var model = new ServiceApiBindingsBuilder()
             new(command.IdempotencyKey),
             new(new(command.InstanceId), new(command.AttemptId)),
             ObservationValue.FromObject(command.Input)),
-        project: value => DecodeFulfillmentResult(value)))
+        project: value => DecodeFulfillmentResult(value),
+        authorizationPolicyResolver: (_, requirement) => requirement.Id))
     .Build(builder.Services, persistence);
 
 app.MapServices(model);
@@ -62,6 +63,49 @@ The same API can be included in a larger `ApiDefinition.Combine` and implemented
 endpoints. Instance-owned API catalogs use `Endpoints.AcceptedProcess<TRequest, TResult>(service, ...)` to declare and atomically register both endpoints. Standalone `service.AcceptedApi(...)` remains available; `Endpoints.Include(pair.Definition)` composes an already-declared pair. The pair binding
 checks both original operations belong to the contributed definition. Separately declared services remain supported.
 `MapServiceAcceptedProcess` is available for hosts that use native route registration directly.
+
+For an existing runtime, the example assumes the host registers ASP.NET policies named
+`orders.fulfill` and `orders.results.read`. Map each requirement to the appropriate native name for
+your host. The builder resolves both operations during `Implement` and reports
+`services.api.authorizationPolicyMissing` for absent or blank mappings. Direct route registration
+checks both operations before adding either route. When the host opts into `AddCohesiveAuthorization`,
+direct registration uses same-named policies unless an explicit resolver overrides them.
+The existing-runtime builder still needs a resolver at `Implement` time, before the host is built.
+Policy names are captured once. ASP.NET still
+looks up and enforces those policies at request time. Runtime admission and read checks remain
+independent. With `BindHosted` or `BindDurable`, omitting an explicit resolver keeps the generated
+operation-scoped policies backed by invocation authorization.
+
+## Location receipt and client polling
+
+Choose the location preset for an admission-only POST with a JSON string receipt. It declares the
+same outcome mappings for HTTP and OpenAPI. It leaves the native receipt contract available through
+the original two-type-argument overload.
+
+```csharp
+var api = service.AcceptedApi<FulfillCommand, FulfillmentResult, string>(
+    "fulfill", "fulfillment-result", "/orders/fulfillment", "/orders/fulfillment/{instanceId}",
+    AcceptedProcessResponses.Location());
+```
+
+The preset returns an empty 503 on admission capacity or quota policy failure and empty 202 or
+404 for pending or missing results. Its JSON string errors are 400 Invalid, 409 Conflict, 424 Rejected,
+500 Failed and 503 Offline. Use explicit mappings for bounded waits because a combined POST must
+agree on the body type of each status.
+
+```csharp
+using var admission = await client.PostAsJsonAsync("/orders/fulfillment", command, cancellationToken);
+admission.EnsureSuccessStatusCode();
+var path = admission.Headers.Location?.OriginalString ?? throw new InvalidOperationException("Missing result path.");
+using var reply = await AcceptedProcessClient.PollAsync(client, path, TimeSpan.FromSeconds(30), cancellationToken);
+reply.EnsureSuccessStatusCode();
+var result = await reply.Content.ReadFromJsonAsync<FulfillmentResult>(cancellationToken);
+```
+
+Configure the client's base address, credentials and redirect policy. Polling accepts a local path
+and repeats GET only on 202. It respects a positive Retry-After or waits one second. The first other
+response, including an error, belongs to the caller. The polling deadline covers requests through
+terminal headers. Canceling the wait leaves the admitted execution running.
 
 ## Observable protocol
 

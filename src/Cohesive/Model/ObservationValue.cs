@@ -27,6 +27,11 @@ namespace Cohesive.Model;
 [JsonConverter(typeof(ObservationValueJsonConverter))]
 public readonly struct ObservationValue : IEquatable<ObservationValue>
 {
+    /// <summary>Structural changes to observations. Arrays use replacement unless supplied a keyed collection edit.</summary>
+    public static IChangeStructure<ObservationValue, ObservationChange> Changes => StructuralChanges;
+
+    internal static ObservationChangeStructure StructuralChanges { get; } = new();
+
     static readonly Lazy<JsonSerializerOptions> DeclaredJsonOptions = new(() =>
     {
         var options = new JsonSerializerOptions { AllowDuplicateProperties = false };
@@ -107,8 +112,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
     // Composite storage is immutable after construction: public inputs are snapshotted or
     // use framework immutable collections. Identity scopes derived structural evidence only.
+    // A page identifies many rows. Caching evidence under its identity would mix them.
     internal object? CompositeStorage => Kind is ObservationValueKind.Object or ObservationValueKind.Array
-        ? reference : null;
+        && reference is not OrdinalPage ? reference : null;
 
     /// <summary>Creates a value whose active payload is selected by <paramref name="kind"/>.</summary>
     /// <param name="kind">The logical value kind that selects the active payload.</param>
@@ -161,6 +167,16 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         reference = ImmutableCollectionsMarshal.AsArray(array) ?? EmptyArrayValues;
     }
 
+    internal ObservationValue(ChildSequence<ObservationValue> items)
+    {
+        Kind = ObservationValueKind.Array;
+        scalar = default;
+        reference = items;
+    }
+
+    internal ChildSequence<ObservationValue> ChildItems =>
+        reference as ChildSequence<ObservationValue> ?? new(Array);
+
     ObservationValue(byte[] ownedBytes)
     {
         Kind = ObservationValueKind.Bytes;
@@ -212,7 +228,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// Object payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Object"/>.
     /// </summary>
     public IReadOnlyDictionary<string, ObservationValue>? Fields =>
-        reference as IReadOnlyDictionary<string, ObservationValue>;
+        reference is OrdinalPage page ? page.View((int)scalar.Int64)
+            : reference as IReadOnlyDictionary<string, ObservationValue>;
 
     /// <summary>
     /// Immutable array payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Array"/>.
@@ -220,7 +237,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     public ImmutableArray<ObservationValue> Array =>
         reference is ObservationValue[] values
             ? ImmutableCollectionsMarshal.AsImmutableArray(values)
-            : [];
+            : reference is ChildSequence<ObservationValue> items ? items.Array : [];
 
     /// <summary>
     /// Binary payload when <see cref="Kind"/> is <see cref="ObservationValueKind.Bytes"/>.
@@ -703,6 +720,33 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
     internal static ObservationValue FromOwnedObject(Dictionary<string, ObservationValue> values) => new(values);
 
+    // A complete row uses the otherwise inactive scalar payload for its slot offset.
+    // The writer transfers each range once and may continue filling later ranges.
+    internal sealed class OrdinalPage(Observation.CompleteProjectionAdmission admission, ObservationValue[] slots)
+    {
+        internal ObservationValue Admit(int offset)
+        {
+            admission.ValidateRow(slots, offset);
+            return new(this, offset);
+        }
+
+        internal bool TryRead(int offset, string name, out ObservationValue value)
+        {
+            value = admission.Layout.TryGetOrdinal(name, out var ordinal) ? slots[offset + ordinal] : default;
+            return value.Kind != ObservationValueKind.Undefined;
+        }
+
+        internal OrdinalObservationFields View(int offset) => new(admission.Layout,
+            ImmutableCollectionsMarshal.AsImmutableArray(slots), admission.Layout.Count, offset);
+    }
+
+    ObservationValue(OrdinalPage page, int offset)
+    {
+        Kind = ObservationValueKind.Object;
+        scalar = new((long)offset);
+        reference = page;
+    }
+
     internal static ObservationValue FromOrdinalFields(OrdinalObservationFields fields) => new(fields);
 
     ObservationValue(OrdinalObservationFields fields)
@@ -849,11 +893,11 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// <exception cref="JsonException">Declared JSON conversion produces malformed JSON, including duplicate object properties.</exception>
     public static ObservationValue FromObject(object? value)
     {
-        HashSet<object>? visited = null;
-        return FromObjectCore(value, ref visited);
+        ProjectionPath path = default;
+        return FromObjectCore(value, ref path);
     }
 
-    static ObservationValue FromObjectCore(object? value, ref HashSet<object>? visited)
+    static ObservationValue FromObjectCore(object? value, ref ProjectionPath path)
     {
         switch (value)
         {
@@ -875,9 +919,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
         return value switch
         {
-            IDictionary dictionary => FromDictionary(dictionary, ref visited),
-            IEnumerable enumerable and not string => FromEnumerable(enumerable, ref visited),
-            _ => FromClrObjectProperties(value, ref visited)
+            IDictionary dictionary => FromDictionary(dictionary, ref path),
+            IEnumerable enumerable and not string => FromEnumerable(enumerable, ref path),
+            _ => FromClrObjectProperties(value, ref path)
         };
     }
 
@@ -887,7 +931,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// <exception cref="InvalidOperationException"></exception>
     public static ObservationValue FromClrPropertyBag(object? value, JsonSerializerOptions? options = null)
     {
-        HashSet<object>? visited = null;
+        ProjectionPath path = default;
         if (value is null)
             return FromObject(EmptyObjectValues);
 
@@ -903,8 +947,8 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
 
         var observed = value is IDictionary dictionary
-            ? FromDictionary(dictionary, ref visited)
-            : FromClrObjectProperties(value, ref visited);
+            ? FromDictionary(dictionary, ref path)
+            : FromClrObjectProperties(value, ref path);
 
         if (observed.Kind == ObservationValueKind.Object && observed.Fields is not null)
             return observed;
@@ -1056,9 +1100,9 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         return true;
     }
 
-    static ObservationValue FromDictionary(IDictionary dictionary, ref HashSet<object>? visited)
+    static ObservationValue FromDictionary(IDictionary dictionary, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(dictionary, ref visited);
+        var entered = path.Enter(dictionary);
         try
         {
             if (dictionary.Count == 0)
@@ -1069,14 +1113,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
             {
                 if (!TryProjectDictionaryKey(entry.Key, out var key))
                     throw new InvalidOperationException("CLR input dictionary keys must be strings.");
-                values[key] = FromObjectCore(entry.Value, ref visited);
+                values[key] = FromObjectCore(entry.Value, ref path);
             }
 
             return FromObject(values.ToImmutable());
         }
         finally
         {
-            ExitReference(dictionary, visited, entered);
+            if (entered)
+                path.Exit(dictionary);
         }
     }
 
@@ -1107,15 +1152,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         return false;
     }
 
-    static ObservationValue FromEnumerable(IEnumerable enumerable, ref HashSet<object>? visited)
+    static ObservationValue FromEnumerable(IEnumerable enumerable, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(enumerable, ref visited);
+        var entered = path.Enter(enumerable);
         try
         {
             var capacity = enumerable is ICollection collection ? collection.Count : 0;
             var values = ImmutableArray.CreateBuilder<ObservationValue>(capacity);
             foreach (var item in enumerable)
-                values.Add(FromObjectCore(item, ref visited));
+                values.Add(FromObjectCore(item, ref path));
 
             var immutableValues = values.Count == values.Capacity
                 ? values.MoveToImmutable()
@@ -1124,22 +1169,38 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
         finally
         {
-            ExitReference(enumerable, visited, entered);
+            if (entered)
+                path.Exit(enumerable);
         }
     }
 
-    static ObservationValue FromClrObjectProperties(object value, ref HashSet<object>? visited)
+    static ObservationValue FromClrObjectProperties(object value, ref ProjectionPath path)
     {
-        var entered = TryEnterReference(value, ref visited);
+        var entered = path.Enter(value);
         try
         {
             var properties = GetProjectionProperties(value.GetType());
             if (properties.Length == 0)
                 return FromObject(EmptyObjectValues);
 
+            if (properties.Length <= SmallObservationFields.ProjectionLimit)
+            {
+                // Read every getter in source order, even when JSON aliases collide.
+                // As with the sorted builder below, the last property wins.
+                var fields = new KeyValuePair<string, ObservationValue>[properties.Length];
+                var count = 0;
+                foreach (var property in properties)
+                {
+                    var index = SmallObservationFields.FindSlot(fields.AsSpan(0, count), property.Name);
+                    fields[index] = new(property.Name, FromPropertyValue(value, property, ref path));
+                    if (index == count) count++;
+                }
+                return FromObject(SmallObservationFields.FromOwnedProperties(fields, count));
+            }
+
             var values = ImmutableSortedDictionary.CreateBuilder<string, ObservationValue>(StringComparer.Ordinal);
             foreach (var property in properties)
-                values[property.Name] = FromPropertyValue(value, property, ref visited);
+                values[property.Name] = FromPropertyValue(value, property, ref path);
 
             return values.Count == 0
                 ? FromObject(EmptyObjectValues)
@@ -1147,11 +1208,12 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         }
         finally
         {
-            ExitReference(value, visited, entered);
+            if (entered)
+                path.Exit(value);
         }
     }
 
-    static ObservationValue FromPropertyValue(object source, ClrProjectionProperty property, ref HashSet<object>? visited)
+    static ObservationValue FromPropertyValue(object source, ClrProjectionProperty property, ref ProjectionPath path)
     {
         var value = property.Property.GetValue(source);
         if (value is null)
@@ -1160,7 +1222,7 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         if (property.UseDeclaredJson)
             return ProjectDeclaredJsonValue(value, property.Property.PropertyType);
 
-        return FromObjectCore(value, ref visited);
+        return FromObjectCore(value, ref path);
     }
 
     static ObservationValue ProjectDeclaredJsonValue(object value, Type declaredType)
@@ -1230,21 +1292,43 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
         => property.GetCustomAttribute<JsonPropertyNameAttribute>(inherit: true)?.Name
            ?? property.Name;
 
-    static bool TryEnterReference(object value, ref HashSet<object>? visited)
+    // Track only active reference ancestors. Flat objects and their immediate
+    // children need no heap storage. Deeper paths share a set for this traversal.
+    ref struct ProjectionPath
     {
-        if (!value.GetType().IsClass)
-            return false;
+        object? root;
+        object? child;
+        HashSet<object>? deeper;
 
-        visited ??= new(ReferenceEqualityComparer.Instance);
-        if (!visited.Add(value))
+        internal bool Enter(object value)
+        {
+            if (!value.GetType().IsClass)
+                return false;
+
+            if (ReferenceEquals(root, value) || ReferenceEquals(child, value))
+                ThrowCycle();
+
+            if (root is null)
+                root = value;
+            else if (child is null)
+                child = value;
+            else if (!(deeper ??= new(ReferenceEqualityComparer.Instance)).Add(value))
+                ThrowCycle();
+            return true;
+        }
+
+        internal void Exit(object value)
+        {
+            if (ReferenceEquals(child, value))
+                child = null;
+            else if (ReferenceEquals(root, value))
+                root = null;
+            else
+                deeper!.Remove(value);
+        }
+
+        static void ThrowCycle() =>
             throw new InvalidOperationException("Cyclic CLR object graphs are not supported by ObservationValue projection.");
-        return true;
-    }
-
-    static void ExitReference(object value, HashSet<object>? visited, bool entered)
-    {
-        if (entered)
-            visited!.Remove(value);
     }
 
     /// <summary>
@@ -1721,13 +1805,15 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     public bool TryGetProperty(string propertyName, out ObservationValue value)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
-        if (Kind != ObservationValueKind.Object || Fields is null)
+        if (reference is OrdinalPage page)
+            return page.TryRead((int)scalar.Int64, propertyName, out value);
+        if (reference is not IReadOnlyDictionary<string, ObservationValue> fields)
         {
             value = default;
             return false;
         }
 
-        return Fields.TryGetValue(propertyName, out value);
+        return fields.TryGetValue(propertyName, out value);
     }
 
     /// <summary>
@@ -1751,10 +1837,10 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
     /// </exception>
     public int GetArrayLength()
     {
-        if (Kind != ObservationValueKind.Array || Array.IsDefault)
+        if (Kind != ObservationValueKind.Array)
             throw new InvalidOperationException($"Value kind '{Kind}' cannot be read as Array.");
 
-        return Array.Length;
+        return reference is ChildSequence<ObservationValue> items ? items.Length : Array.Length;
     }
 
     /// <summary>
@@ -1796,13 +1882,44 @@ public readonly struct ObservationValue : IEquatable<ObservationValue>
 
     internal T? DeserializeIndependent<T>(JsonSerializerOptions? options, ObservationBytesJsonEncoding bytesEncoding = ObservationBytesJsonEncoding.Throw)
     {
-        using PooledByteBufferWriter buffer = new();
-        using (var writer = new Utf8JsonWriter(buffer))
+        using var scratch = DecodeScratch.Rent();
+        WriteTo(scratch.Writer, bytesEncoding);
+        scratch.Writer.Flush();
+        return JsonSerializer.Deserialize<T>(scratch.Buffer.WrittenSpan, options);
+    }
+
+    // Plain observation JSON uses default escaping and depth, independent of canonical JSON.
+    // Retain one empty writer pair per thread, never the rented bytes or serializer options.
+    sealed class DecodeScratch : IDisposable
+    {
+        [ThreadStatic]
+        static DecodeScratch? idle;
+
+        internal PooledByteBufferWriter Buffer { get; } = new();
+        internal Utf8JsonWriter Writer { get; }
+
+        DecodeScratch() => Writer = new(Buffer);
+
+        internal static DecodeScratch Rent()
         {
-            WriteTo(writer, bytesEncoding);
-            writer.Flush();
+            var scratch = idle;
+            if (scratch is null)
+                return new();
+
+            // A converter can reenter Deserialize while still reading the outer span.
+            idle = null;
+            scratch.Buffer.Reset();
+            return scratch;
         }
-        return JsonSerializer.Deserialize<T>(buffer.WrittenSpan, options);
+
+        public void Dispose()
+        {
+            // Drop any pending output (including partial writes after an exception)
+            // and release the writer's memory before returning the cleared array.
+            Writer.Reset(Buffer);
+            Buffer.Dispose();
+            idle ??= this;
+        }
     }
 
     /// <summary>

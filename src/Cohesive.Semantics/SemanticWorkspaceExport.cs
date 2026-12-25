@@ -32,16 +32,68 @@ public static class SemanticWorkspaceExport
         where TGroup : class
     {
         ArgumentNullException.ThrowIfNull(group);
+        return Members(group, Properties(typeof(TGroup)));
+    }
+
+    /// <summary>Collect direct declarations, one level of declaration groups and selected execution sources.</summary>
+    /// <remarks>Use only during a trusted export. Reads a nested property only when its declared type
+    /// exposes a public execution member. No assembly scan, recursive graph walk or host activation occurs.</remarks>
+    /// <param name="domain">Initialized domain containing direct or grouped execution members.</param>
+    /// <param name="models">Standalone declarations such as a process.</param>
+    /// <param name="sources">Initialized service bindings and integration models to inspect.</param>
+    /// <returns>Unique documents in definition ID order. Conflicting references fail the export.</returns>
+    [RequiresUnreferencedCode("Preserve the domain and declaration groups' public properties for inspection.")]
+    public static ImmutableArray<ExecutionDefinitionDocument> ExecutionCatalog(object domain,
+        IEnumerable<IExecutionDefinitionModel> models, IEnumerable<IExecutionDocumentSource> sources)
+    {
+        ArgumentNullException.ThrowIfNull(domain);
+        ArgumentNullException.ThrowIfNull(models);
+        ArgumentNullException.ThrowIfNull(sources);
+        var selected = new Dictionary<ExecutionDefinitionId, ExecutionDefinitionDocument>();
+        var properties = Properties(domain.GetType()).ToArray();
+        Add(Members(domain, properties));
+        foreach (var property in properties)
+        {
+            if (IsModel(property)) continue;
+            var members = Properties(property.PropertyType).Where(IsModel).ToArray();
+            if (members.Length == 0) continue;
+            var group = property.GetValue(domain)
+                ?? throw new InvalidOperationException($"Execution group '{property.Name}' is missing.");
+            Add(Members(group, members));
+        }
+        Add(models.Select(model => model.Document));
+        foreach (var source in sources)
+            Add(source.ExecutionDocuments);
+        return [.. selected.Values.OrderBy(document => document.Metadata.DefinitionId.Value, StringComparer.Ordinal)];
+
+        void Add(IEnumerable<ExecutionDefinitionDocument> documents)
+        {
+            foreach (var document in documents)
+            {
+                var id = document.Metadata.DefinitionId;
+                if (!selected.TryAdd(id, document) && selected[id].Reference != document.Reference)
+                    throw new InvalidOperationException($"Conflicting execution definitions for '{id.Value}'.");
+            }
+        }
+    }
+
+    static IEnumerable<PropertyInfo> Properties(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] Type type) =>
+        type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+            .Where(p => p.GetMethod is { IsPublic: true } && p.GetIndexParameters().Length == 0)
+            .OrderBy(p => p.Name, StringComparer.Ordinal);
+
+    static bool IsModel(PropertyInfo property) =>
+        typeof(IExecutionDefinitionModel).IsAssignableFrom(property.PropertyType);
+
+    static ImmutableArray<ExecutionDefinitionDocument> Members(object group, IEnumerable<PropertyInfo> properties)
+    {
         var documents = ImmutableArray.CreateBuilder<ExecutionDefinitionDocument>();
         var seen = new HashSet<ExecutionDefinitionDocument>(ReferenceEqualityComparer.Instance);
-        foreach (var property in typeof(TGroup).GetProperties(BindingFlags.Instance | BindingFlags.Public)
-                     .OrderBy(p => p.Name, StringComparer.Ordinal))
+        foreach (var property in properties.Where(IsModel))
         {
-            if (property.GetMethod is not { IsPublic: true } || property.GetIndexParameters().Length != 0
-                || !typeof(IExecutionDefinitionModel).IsAssignableFrom(property.PropertyType))
-                continue;
             if (property.GetValue(group) is not IExecutionDefinitionModel model || model.Document is not { } document)
-                throw new InvalidOperationException($"Execution declaration '{typeof(TGroup).Name}.{property.Name}' is missing.");
+                throw new InvalidOperationException($"Execution declaration '{property.DeclaringType?.Name}.{property.Name}' is missing.");
             if (seen.Add(document)) documents.Add(document);
         }
         return documents.ToImmutable();

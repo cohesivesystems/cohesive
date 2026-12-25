@@ -85,9 +85,21 @@ public sealed class SemanticWorkspace
     /// <param name="limit">Page size from 1 through 100.</param>
     /// <returns>Counts and page over the same revision as the returned snapshot ID.</returns>
     public WorkspaceResult<WorkspaceInventory> DescribeInventory(int offset = 0, int limit = 20)
-        => Read(null, snapshot => new WorkspaceInventory(
-            Page(snapshot.Documents.Select(Subject), offset, limit),
+        => DescribeInventory(null, offset, limit);
+
+    /// <summary>Filters by exact exported kind before paging, preserving whole-snapshot counts.</summary>
+    /// <param name="kind">Ordinal kind, or null for all kinds. An absent kind yields an empty page.</param>
+    /// <param name="offset">Zero-based index within the matching subjects.</param>
+    /// <param name="limit">Page size from 1 through 100.</param>
+    /// <returns>Matching subjects and global counts from a single snapshot.</returns>
+    public WorkspaceResult<WorkspaceInventory> DescribeInventory(string? kind, int offset = 0, int limit = 20)
+    {
+        if (kind is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(kind);
+        return Read(null, snapshot => new WorkspaceInventory(
+            Page(snapshot.Documents.Where(d => kind is null || d.Kind == kind).Select(Subject), offset, limit),
             snapshot.Documents.CountBy(d => d.Kind, StringComparer.Ordinal).ToImmutableDictionary(StringComparer.Ordinal)));
+    }
 
     /// <summary>Finds all identity, display-name, or source-reference matches without selecting an ambiguous winner.</summary>
     /// <param name="query">Nonempty case-insensitive substring.</param>
@@ -130,8 +142,7 @@ public sealed class SemanticWorkspace
     public WorkspaceResult<WorkspaceInspection> Inspect(string id, string expectedSnapshot, string pointer = "", int offset = 0, int limit = 20, int sourceOffset = 0, int sourceLimit = 20)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
-            var document = snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
-                ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
+            var document = FindDocument(snapshot, id);
             var json = document.Json;
             var selected = Select(json, pointer);
             var fits = Encoding.UTF8.GetByteCount(selected.GetRawText()) <= MaximumInspectionBytes;
@@ -238,10 +249,30 @@ public sealed class SemanticWorkspace
     /// <exception cref="JsonException">The bundle is invalid.</exception>
     /// <exception cref="ArgumentOutOfRangeException">Pagination is invalid.</exception>
     public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, int offset = 0, int limit = 20, int diagnosticOffset = 0)
+        => Check(expectedSnapshot, null, offset, limit, diagnosticOffset);
+
+    /// <summary>Runs registered domain validators and reports their precise coverage.</summary>
+    /// <param name="expectedSnapshot">Expected exported revision.</param>
+    /// <param name="offset">Zero-based definition offset.</param>
+    /// <param name="limit">Number of definitions from 1 through 100.</param>
+    /// <param name="diagnosticOffset">Offset into each definition's diagnostics; each page contains at most 20 diagnostics.</param>
+    /// <param name="id">Optional exact definition identity. Pagination applies within the selected scope.</param>
+    /// <exception cref="KeyNotFoundException">The requested definition was not exported.</exception>
+    /// <returns>Validation evidence; unchanged declared sources are required before treating it as current.</returns>
+    /// <exception cref="ArgumentException">The expected snapshot is empty.</exception>
+    /// <exception cref="UnauthorizedAccessException">The bundle cannot be accessed.</exception>
+    /// <remarks>Exceptions from registered domain validators propagate unchanged.</remarks>
+    /// <exception cref="InvalidOperationException">The snapshot is stale.</exception>
+    /// <exception cref="IOException">The bundle cannot be read.</exception>
+    /// <exception cref="JsonException">The bundle is invalid.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Pagination is invalid.</exception>
+    public WorkspaceResult<WorkspacePage<WorkspaceCheck>> Check(string expectedSnapshot, string? id, int offset = 0, int limit = 20, int diagnosticOffset = 0)
         => Read(RequireSnapshot(expectedSnapshot), snapshot =>
         {
             ValidatePage(diagnosticOffset, DiagnosticPageSize);
-            var documents = Page(snapshot.Documents, offset, limit);
+            var documents = id is null
+                ? Page(snapshot.Documents, offset, limit)
+                : Page<WorkspaceDocument>([FindDocument(snapshot, id)], offset, limit);
             var checks = ImmutableArray.CreateBuilder<WorkspaceCheck>(documents.Items.Length);
             foreach (var document in documents.Items)
             {
@@ -329,6 +360,13 @@ public sealed class SemanticWorkspace
             throw new InvalidOperationException("Declared input changed. Re-export and retry.");
         return result;
     }
+
+    // Resolve linked declarations inside one snapshot and one freshness check.
+    internal WorkspaceResult<T> InspectExecutions<T>(string? expectedSnapshot,
+        Func<IEnumerable<ExecutionDefinitionDocument>, T> inspect) =>
+        Read(expectedSnapshot, snapshot => snapshot.Fingerprint is null
+            ? throw new InvalidOperationException("Inspection requires valid document integrity.")
+            : inspect(snapshot.Documents.Select(d => d.Execution).OfType<ExecutionDefinitionDocument>()));
 
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
     {
@@ -431,6 +469,7 @@ public sealed class SemanticWorkspace
             JsonSerializer.Deserialize<JsonElement>(ExecutionDefinitionJsonSerializer.Serialize(document)), document.Metadata.Provenance.Source,
             document.Metadata.SourceMap, integrity, available, null, hasReader && additionalReferences is null && document.Extensions.IsDefaultOrEmpty)
         {
+            Execution = document,
             ValidateDomain = Validate,
             ReadDependencies = hasReader || additionalReferences is not null ? () =>
             {
@@ -441,6 +480,16 @@ public sealed class SemanticWorkspace
             } : null
         };
     }
+
+    // A single integrity-checked snapshot supplies the subject, reverse edges and freshness.
+    internal WorkspaceResult<T> InspectSubject<T>(string id, string? expectedSnapshot,
+        Func<WorkspaceDocument, ImmutableArray<WorkspaceReference>, int, ImmutableArray<WorkspaceDocument>, T> project) =>
+        Read(expectedSnapshot, snapshot =>
+        {
+            var subject = FindDocument(snapshot, id);
+            var graph = Graph(snapshot);
+            return project(subject, graph.Edges, graph.Incomplete.Length, snapshot.Documents);
+        });
 
     static WorkspaceSubject Subject(WorkspaceDocument d) => new(d.Reference.DefinitionId.Value, d.Kind,
         d.DisplayName, d.Reference.Fingerprint?.Value ?? "", d.Source?.Reference ?? "");
@@ -512,6 +561,10 @@ public sealed class SemanticWorkspace
         }
         return element;
     }
+
+    static WorkspaceDocument FindDocument(Snapshot snapshot, string id) =>
+        snapshot.Documents.FirstOrDefault(d => d.Reference.DefinitionId.Value == id)
+        ?? throw new KeyNotFoundException($"Unknown definition '{id}'. Use resolve first.");
 
     sealed record Snapshot(WorkspaceBundle Bundle, ImmutableArray<WorkspaceDocument> Documents,
         string InputRevision, string? Fingerprint);

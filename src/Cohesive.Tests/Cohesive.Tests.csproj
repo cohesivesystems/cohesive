@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <CohesiveIrProducer>compiler and adapter tests over hand-built relation/query IR</CohesiveIrProducer>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -73,6 +74,7 @@
     <ProjectReference Include="../adapters/Cohesive.Adapters.Marten/Cohesive.Adapters.Marten.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Storage/Conformance/payment-v1.json" LogicalName="payment-v1.json" />
     <EmbeddedResource Include="../../eng/examples/aspire-first/migrations/001-explicit-collations.sql" LogicalName="PostgresMigration001.sql" />
   </ItemGroup>
   <ItemGroup>

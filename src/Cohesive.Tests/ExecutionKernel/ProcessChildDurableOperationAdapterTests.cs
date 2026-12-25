@@ -1012,14 +1012,14 @@ public sealed class ProcessChildDurableOperationAdapterTests
             inner.CommitAsync(context, commit);
     }
 
-    interface ICountingWorkerAdapter : IDurableOperationAdapter
+    internal interface ICountingWorkerAdapter : IDurableOperationAdapter
     {
         int ExecutionCalls { get; }
 
         int ReconciliationCalls { get; }
     }
 
-    sealed class EchoWorkerAdapter(RequestContractReference request) : ICountingWorkerAdapter
+    internal sealed class EchoWorkerAdapter(RequestContractReference request) : ICountingWorkerAdapter
     {
         public DurableOperationAdapterCapabilities Capabilities { get; } = new(
             DurableOperationIdempotencyEvidence.TargetDeduplication,
