@@ -42,6 +42,14 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.Projection, token).ConfigureAwait(false);
     }
 
+    // A create command can share a legacy table with other writers and unrelated indexes.
+    internal async Task ValidateCreatesAsync(NpgsqlDataSource database, CancellationToken token)
+    {
+        if (tables.IsEmpty) return;
+        await using var batch = database.CreateBatch();
+        await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.InsertPreflight, token).ConfigureAwait(false);
+    }
+
     // Unlike a read projection, a creation batch needs the actual names reported on 23505.
     internal async Task<Admission> ValidateCreationKeysAsync(NpgsqlTransaction transaction, CancellationToken token)
     {
@@ -49,10 +57,11 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         return await ValidateAsync(batch, PostgresSchemaInitialization.ValidateOnly, Scope.Creation, token).ConfigureAwait(false);
     }
 
-    enum Scope { OwnedTable, Projection, Creation }
+    enum Scope { OwnedTable, Projection, Creation, InsertPreflight }
 
     async Task<Admission> ValidateAsync(NpgsqlBatch batch, PostgresSchemaInitialization policy, Scope scope, CancellationToken token)
     {
+        var create = scope == Scope.InsertPreflight;
         var projection = scope != Scope.OwnedTable;
         // A second unique index could fail before the intended identity fence. An
         // insert trigger could raise a violation on behalf of another operation.
@@ -72,7 +81,7 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
             Add("SELECT to_regclass($1) IS NOT NULL", table.Sql);
             Add("""
                 SELECT a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,c.collname,n.nspname,a.attidentity::text,
-                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin,d.adrelid) END, c.collisdeterministic
+                    CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin,d.adrelid) END, c.collisdeterministic, a.attgenerated::text
                 FROM pg_attribute a LEFT JOIN pg_collation c ON c.oid=a.attcollation
                 LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
                 LEFT JOIN pg_namespace n ON n.oid=c.collnamespace
@@ -80,15 +89,15 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 """, table.Sql);
             Add($"""
                 SELECT array_agg(a.attname::text ORDER BY k.ordinality),coalesce(c.contype::text,''),index_class.relname,
-                    NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false)
+                    NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false), i.indimmediate
                 FROM pg_index i JOIN pg_class index_class ON index_class.oid=i.indexrelid
                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,ordinality)
                 JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
                 LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid AND c.contype IN ('{PrimaryKey}','{UniqueConstraint}')
-                WHERE i.indrelid=to_regclass($1) AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate
+                WHERE i.indrelid=to_regclass($1) AND i.indisunique AND i.indisvalid AND i.indisready { (create ? "" : "AND i.indimmediate") }
                   AND i.indpred IS NULL AND i.indexprs IS NULL AND k.ordinality<=i.indnkeyatts
                   {creationFilter}
-                GROUP BY i.indexrelid,c.contype,index_class.relname,NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false)
+                GROUP BY i.indexrelid,i.indimmediate,c.contype,index_class.relname,NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false)
                 """, table.Sql);
             if (!table.References.IsDefaultOrEmpty)
                 foreach (var reference in table.References)
@@ -145,18 +154,20 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 continue;
             }
             await reader.NextResultAsync(token).ConfigureAwait(false);
-            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity, string? Default, bool Deterministic)>();
+            var found = new Dictionary<string, (string Type, bool Required, string? Collation, string? Schema, string Identity, string? Default, bool Deterministic, string Generated)>();
             while (await reader.ReadAsync(token).ConfigureAwait(false))
                 found.Add(reader.GetString(0), (reader.GetString(1), reader.GetBoolean(2),
                     reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
                     reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-                    !reader.IsDBNull(7) && reader.GetBoolean(7)));
+                    !reader.IsDBNull(7) && reader.GetBoolean(7), reader.GetString(8)));
             foreach (var column in table.Columns)
             {
                 if (!found.TryGetValue(column.Name, out var actual))
                     throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
                         $"Missing column {table.Sql}.{column.Name}. Add {Describe(column.Type, column.Required)} in a reviewed migration.", column.Name);
-                if (actual.Type != column.Type || actual.Required != column.Required)
+                if (actual.Type != column.Type ||
+                    (create ? actual.Generated != "" || actual.Identity == "a" || actual.Required && !column.Required
+                            : actual.Required != column.Required))
                     throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
                         $"Column {table.Sql}.{column.Name} requires {Describe(column.Type, column.Required)}, " +
                         $"found {Describe(actual.Type, actual.Required)}. Review the mapping and migration.", column.Name);
@@ -177,6 +188,12 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                 }
                 if (column.Identity is { } identity && actual.Identity != identity) throw Failure(Diagnostic.IdentityMismatch, table.Sql, column.Name);
             }
+            if (create)
+                foreach (var (name, field) in found)
+                    if (field.Required && field.Default is null && field.Generated == "" && field.Identity == "" &&
+                        !table.Columns.Any(c => c.Name == name))
+                        throw new PostgresSchemaValidationException(PostgresSchemaDiagnosticCodes.ColumnMismatch, table.Sql,
+                            $"INSERT into {table.Sql} omits required column {name}. Map it or supply a default.", name);
             if (!projection && found.Count != table.Columns.Length) throw Failure(Diagnostic.UndeclaredColumns, table.Sql);
             await reader.NextResultAsync(token).ConfigureAwait(false);
             var matched = new bool[table.Keys.Length];
@@ -189,15 +206,18 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
                     var key = table.Keys[i];
                     if (columns.Length != key.Columns.Length || !key.Columns.All(columns.Contains)
                         || key.NullsDistinct && !reader.GetBoolean(3)) continue;
+                    // PostgreSQL considers every matching arbiter, even alongside an immediate key.
+                    if (create && !reader.GetBoolean(4)) throw CreateKeyFailure(table, key);
                     // Admission requires the declared constraint kind. Conflict recognition also includes
                     // redundant immediate unique indexes over exactly the same columns/null semantics.
                     matched[i] |= key.Kind.Length == 0 || key.Kind == reader.GetString(1);
                     names.Add(reader.GetString(2));
                 }
             }
+            if (create && !matched[0]) throw CreateKeyFailure(table, table.Keys[0]);
             if (matched.Any(value => !value))
                 throw Failure(scope == Scope.Creation ? Diagnostic.CreationKeyMismatch : Diagnostic.KeyMismatch, table.Sql);
-            if (scope != Scope.Projection) fences.Add(table.Sql, names);
+            if (!projection || scope == Scope.Creation) fences.Add(table.Sql, names);
             await reader.NextResultAsync(token).ConfigureAwait(false);
             if (!table.References.IsDefaultOrEmpty)
                 foreach (var reference in table.References)
@@ -249,6 +269,12 @@ internal sealed class PostgresCatalogSchema(ImmutableArray<PostgresCatalogSchema
         internal static readonly Diagnostic ReferenceMismatch = new(PostgresSchemaDiagnosticCodes.ReferenceMismatch, "Restore the validated, non-deferrable foreign key with the declared target columns and NO ACTION behavior.");
         internal static readonly Diagnostic CheckMismatch = new(PostgresSchemaDiagnosticCodes.CheckMismatch, "Restore and validate the declared CHECK predicate using a reviewed migration.");
     }
+
+    static PostgresSchemaValidationException CreateKeyFailure(Table table, Key key) =>
+        new(PostgresSchemaDiagnosticCodes.KeyMismatch, table.Sql,
+            $"INSERT into {table.Sql} requires ON CONFLICT ({string.Join(", ", key.Columns)}). " +
+            "Provide a valid immediate, non-partial unique index or primary key on exactly these columns " +
+            "and remove any matching deferrable constraint before dispatch.");
 
     static string Describe(string type, bool required) => type + (required ? " NOT NULL" : " NULL");
 

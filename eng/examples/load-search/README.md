@@ -2,6 +2,16 @@
 
 Run `bash eng/examples/load-search/run.sh` with .NET 10 and Docker Compose. It starts disposable PostgreSQL 16 and a single-member MongoDB 8 replica set on loopback, runs [the checks](Program.cs) and removes both services. Append `--adapter-tests` to include the PostgreSQL table-feed and recovery tests that CI runs before the example. [LoadSearch.cs](LoadSearch.cs) declares the typed relation. [FacilitySync.cs](FacilitySync.cs) subscribes to committed MongoDB changes.
 
+## Compiled subscription
+
+After the original consumers stop, the [live test](Program.cs) hands their slots
+to a fresh partition and binds a [MongoDB feed](../../../src/adapters/Cohesive.Adapters.MongoDB/README.md).
+The subscription commits the refreshed routes and the facility position together.
+Rejecting the checkpoint rolls back the refresh. Reopening from saved progress
+then applies the rename and a late insert. [MongoFeedChecks](MongoFeedChecks.cs)
+also exercises a partial batch and collection replacement. The original loop
+below remains the hosted scheduling reference during the transition.
+
 ## Follow all three sources
 
 On a fresh deployment, create the schema, tables, publications, slots and MongoDB collection as in [Program.cs](Program.cs). Enable pre- and post-images on the collection. Use a stable position key and a dedicated unpooled data source for backfill. The example has one view partition per storage schema.
