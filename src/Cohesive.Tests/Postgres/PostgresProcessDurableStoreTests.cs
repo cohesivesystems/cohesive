@@ -220,8 +220,8 @@ public sealed class PostgresProcessDurableStoreTests
             [new(new("commit/b"), null, snapshot), new(new("commit/d"), null, snapshot)]);
         var root = PostgresProcessDurableStorePaging.Page(document, options);
         var json = Encoding.UTF8.GetString(root.Pages.SelectMany(page => page.Content).ToArray());
-        var receipt = Encoding.UTF8.GetString(Cohesive.Model.Serialization.StrictDocumentJson.GetCanonicalBytes(
-            document.CommitReceipts[0], ProcessDurableCheckpointJsonSerializer.CreateOptions()));
+        using var parsed = System.Text.Json.JsonDocument.Parse(json);
+        var receipt = parsed.RootElement.GetProperty("commitReceipts")[0].GetRawText();
         Assert.Contains(receipt + ",", json);
         Read(json);
         Assert.Throws<InvalidDataException>(() => Read(json.Replace(receipt + ",", receipt + ", ")));

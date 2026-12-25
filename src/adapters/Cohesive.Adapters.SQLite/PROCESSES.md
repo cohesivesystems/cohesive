@@ -62,7 +62,7 @@ followed by the exact UTF-8 document check. Oversize writes fail before commit. 
 closed and do not become an empty instance or successful replay.
 
 This first profile reconstructs and rewrites the whole instance. Work and temporary memory grow with the
-bounded aggregate; retained commit snapshots may themselves contain historical evidence. Physical receipts
+bounded aggregate. Retained commit snapshots share repeated evidence, but still keep all of its history. Physical receipts
 also accumulate on disk. No automatic truncation, pruning, expiry, paging or unbounded-history performance
 claim is made. This is a deliberate small implementation for bounded ingestion workflows, not the paged
 Postgres realization. A future paging strategy must preserve canonical reconstruction and exact original

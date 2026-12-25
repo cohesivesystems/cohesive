@@ -34,18 +34,19 @@ uses the shared lock. A caller can finish with an evicted reader, but cannot rep
 Each reader holds one previously verified document and its private bytes by weak reference. A cache miss
 or collection only requires a fresh decode. The store retains at most 16 identifiers, with no strong
 references to the decoded documents in the cache. Instance identity is checked before publication.
-On an exact aggregate match it can reuse the entire immutable decode. Across revisions it can recognize
-an unchanged ordered commit history or one insertion. The reader walks both top-level receipt arrays
-under the checkpoint depth limit, comparing entire object slices byte for byte. It checks separator
-positions because a JSON reader alone would accept noncanonical whitespace. A changed receipt, deletion
-or another insertion sends the entire aggregate through the usual strict decoder.
+On an exact aggregate match it can reuse the entire immutable decode. Across revisions it shares evidence by
+content fingerprint, as described next.
 
-For a match, only previously verified objects and their commas are omitted from a temporary JSON buffer.
-The strict decoder and canonical writer check every remaining byte, including the current checkpoint,
-envelope and any insertion. The aggregate constructor then checks the merged history, including ordinal
-identity order, uniqueness and agreement with the current instance. The temporary buffer never reaches
-the store or caller. Only complete documents from verified reads can become reuse candidates. Collection
-or concurrent replacement may cost a full decode. Reading, hashing and comparing still scale with total bytes.
+The canonical aggregate stores each distinct activation, operation, inbox entry, emission, continuation, control
+state, start receipt and local state once, in an `evidence` object keyed by SHA-256 fingerprint. The current
+checkpoint and every commit receipt refer to it. A reader takes an entry from the previous revision when the
+fingerprint and type match. It decodes any other entry and checks that the typed value hashes to its key. Absent,
+duplicated or unreferenced entries are rejected. The complete result must then encode to exactly the stored bytes,
+so a changed entry fails even when its fingerprint is already known. Only complete documents from verified reads
+become reuse candidates. Collection or concurrent replacement may cost a full decode. Reading, hashing and
+comparing still scale with total bytes.
+
+Roots written in the earlier `content-defined-sha256-v1` format are rejected. There is no migration.
 
 Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
 uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded

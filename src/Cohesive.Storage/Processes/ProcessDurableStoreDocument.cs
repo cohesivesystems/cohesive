@@ -65,6 +65,11 @@ public sealed record ProcessDurableCommitReceiptDocument
 }
 
 /// <summary>Complete provider-neutral durable state for one Process instance.</summary>
+/// <remarks>
+/// Each checkpoint is complete in memory. On the wire, evidence repeated by the current and retained checkpoints
+/// is stored once and referenced by content fingerprint.
+/// </remarks>
+[JsonConverter(typeof(ProcessDurableAggregateJsonConverter))]
 public sealed record ProcessDurableAggregateDocument
 {
     /// <summary>Creates one complete Process aggregate document.</summary>
@@ -81,7 +86,6 @@ public sealed record ProcessDurableAggregateDocument
     /// Revision, lease, local state, or receipt evidence is malformed, duplicated, unordered, or belongs to
     /// another Process instance.
     /// </exception>
-    [JsonConstructor]
     public ProcessDurableAggregateDocument(
         ProcessDurableCheckpoint checkpoint,
         ProcessStorageRevision revision,
@@ -139,7 +143,6 @@ public sealed record ProcessDurableAggregateDocument
     }
 
     /// <summary>Logical Process instance stored by this aggregate.</summary>
-    [JsonIgnore]
     public ProcessInstanceId InstanceId => Checkpoint.ContinuationIdentity.ProcessInstanceId;
 
     /// <summary>Complete canonical Process checkpoint.</summary>
@@ -152,7 +155,6 @@ public sealed record ProcessDurableAggregateDocument
     public ProcessWorkerLease? WorkerLease { get; }
 
     /// <summary>Greatest worker fence ever issued for the instance.</summary>
-    [JsonConverter(typeof(StringEncodedInt64JsonConverter))]
     public long LatestWorkerFence { get; }
 
     /// <summary>Local state in canonical resource order.</summary>
@@ -201,7 +203,7 @@ public sealed record ProcessDurableStoreDocument
 {
     /// <summary>Current portable Process durable-store document schema.</summary>
     public static ExecutionIrSchemaVersion CurrentSchemaVersion { get; } =
-        new("cohesive-process-durable-store/v2");
+        new("cohesive-process-durable-store/v3");
 
     /// <summary>Creates a complete durable-store authority document.</summary>
     /// <param name="schemaVersion">Exact portable document schema.</param>

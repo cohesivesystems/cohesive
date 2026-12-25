@@ -287,7 +287,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             : await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false);
         var reference = loaded is null
             ? new InMemoryProcessDurableStore()
-            : new InMemoryProcessDurableStore(new(
+            : new InMemoryProcessDurableStore(document: new(
                 schemaVersion: ProcessDurableStoreDocument.CurrentSchemaVersion,
                 aggregates: [loaded]));
         var providerNow = await ReadProviderNowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
