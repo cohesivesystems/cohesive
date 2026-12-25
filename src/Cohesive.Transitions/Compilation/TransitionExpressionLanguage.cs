@@ -12,6 +12,7 @@ public static class TransitionExpressionLanguage
         ImmutableHashSet.Create(
             StringComparer.Ordinal,
             ExprFunctionNames.RequireValue,
+            ExprFunctionNames.Coalesce,
             ExprFunctionNames.Contains,
             ExprFunctionNames.Count,
             ExprFunctionNames.EndsWith,

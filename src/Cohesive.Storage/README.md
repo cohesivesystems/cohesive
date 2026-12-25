@@ -503,9 +503,63 @@ not by itself invalidate stored positions. Checkpoint compatibility still
 depends on source continuity and dependency routes.
 
 Treat the JSON as a derived artifact. Recompile from source to change it. Compilation performs no I/O and cannot verify a live feed's
-image schema or retention window. Checkpointing, subscription and deployment
-validation still belong to the [Load Search example](../../eng/examples/load-search)
-pending the runtime work in [#698](https://github.com/cohesivesystems/cohesive/issues/698).
+image schema or retention window.
+
+### Rooted subscriptions
+
+Declare the runtime feeds once on the bound view. The PostgreSQL logical
+replication feeds expose retained starts and explicit settlement. The
+[MongoDB adapter](../adapters/Cohesive.Adapters.MongoDB/README.md) supplies
+a current resumable cut and requires no acknowledgement.
+
+```csharp
+var facilitiesFeed = await MongoChangeFeed<Facility>.OpenAsync(
+    facilities, f => f.Id, positionKey, ct);
+var sync = view.Synchronize()
+    .From<Load>(new("loads"), roots, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Stop>(new("stops"), children, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Facility>(new("facilities"), facilitiesFeed, maximumItems: 16, maximumBytes: 1_000_000);
+
+var subscription = view.Subscribe(sync);
+await view.InitializeAsync(ct);
+await subscription.ProvisionAsync(ct);
+await view.BackfillAsync(ct);
+var refreshed = await subscription.PollAsync(ct);
+```
+
+Call `sync.Compile()` to inspect the plan and diagnostics without opening
+a cursor. Runtime feeds stay on the builder. Subscription snapshots the
+bindings. Descriptor-only declarations still support offline compilation
+and require explicit feeds at bind time.
+
+Reserve a dedicated view connection and a single consumer per partition. The
+caller owns the feeds and connection. Before initial backfill, provisioning
+records each retained start or current resumable cut. Retries keep existing
+positions. On restart with a published view, bind and poll directly. Missing
+progress after backfill, expired history or a replacement source requires
+rebuilding in a fresh partition. Never reset a live slot to skip a gap.
+
+Each poll requests one page per feed in plan order. An error stops the pass.
+Earlier feeds retain their commits. PostgreSQL applies a page and conditionally
+advances its checkpoint in one transaction under the view writer lock.
+After commit, Storage settles explicit acknowledgements. Every poll first
+replays the saved settlement for that feed, covering a lost commit response or
+a crash before feedback. Providers must accept idempotent replay. Empty
+caught-up watermark writes are coalesced for one minute to limit feedback
+from the checkpoint table itself. Counts include repeated root refreshes.
+
+Bind a new plan after a projection cutover. The subscription checks the compiled
+relation revision at bind time. PostgreSQL checks the published view revision
+under the writer lock once per page, including empty watermark advances.
+Enabling `UseSourceLookups()` changes that physical revision even when the
+relation stays the same. Rebuild before switching writers. Grouped dependency
+storage still requires the view's explicit offline migration for existing stores.
+Compatible dependency routes, execution domain, exact physical scope
+and settlement identity permit reuse of saved progress. There is no shared
+order or transaction across feeds. See the [live two-feed test](../Cohesive.Tests/Postgres/PostgresLogicalReplicationIntegrationTests.cs)
+for a stop move during cutover. Hosted scheduling and adoption by the
+[Load Search example](../../eng/examples/load-search) remain under
+[#698](https://github.com/cohesivesystems/cohesive/issues/698).
 
 ### Partitioned materialization composition
 

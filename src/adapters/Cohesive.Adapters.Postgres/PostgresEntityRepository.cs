@@ -137,6 +137,17 @@ public sealed record PostgresEntityRepositoryMapping
     /// <summary>Maximum number of writes accepted in one batch.</summary>
     public int MaximumBatchItems { get; }
 
+    // The live catalog check and both INSERT forms must infer the same conflict target.
+    internal string[] ConflictColumns
+    {
+        get
+        {
+            var identity = FieldByName[IdentityField].Column.Value;
+            var partition = FieldByName[PartitionField].Column.Value;
+            return partition == identity ? [identity] : [partition, identity];
+        }
+    }
+
     internal ImmutableDictionary<string, PostgresEntityRepositoryFieldBinding> FieldByName { get; }
 }
 
@@ -813,8 +824,6 @@ internal sealed record PostgresEntityRepositorySql(
 
     static SqlInsertBuilder Insert(PostgresEntityRepositoryMapping mapping, bool createOnly, SqlExpression version)
     {
-        var identity = mapping.FieldByName[mapping.IdentityField];
-        var partition = mapping.FieldByName[mapping.PartitionField];
         SqlInsertBuilder insert = new(mapping.Table);
         for (var index = 0; index < mapping.Fields.Length; index++)
         {
@@ -823,9 +832,7 @@ internal sealed record PostgresEntityRepositorySql(
                 value: SqlExpression.RuntimeParameter(FieldBinding(index)));
         }
         insert.Value(mapping.VersionColumn.Value, version);
-        var conflictColumns = partition.Column == identity.Column
-            ? new[] { partition.Column.Value }
-            : [partition.Column.Value, identity.Column.Value];
+        var conflictColumns = mapping.ConflictColumns;
         if (createOnly)
             insert.OnConflictDoNothing(conflictColumns);
         else insert.OnConflictDoUpdate(

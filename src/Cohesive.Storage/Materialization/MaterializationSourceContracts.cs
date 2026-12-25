@@ -534,7 +534,7 @@ public interface IMaterializationChangeSource
 /// sources preserve each source transaction as one indivisible unit and may cross a preferred page budget only by the
 /// final admitted transaction, which remains subject to separately advertised hard transaction limits.
 /// </remarks>
-public interface IMaterializationPullChangeSource : IMaterializationSource, IMaterializationChangeSource
+public interface IMaterializationPullChangeSource : IMaterializationSource, IMaterializationPositionedChangeSource
 {
     /// <summary>
     /// Exact canonical Relations reader and attributable materialization capability profile shared by the paged and
@@ -544,7 +544,11 @@ public interface IMaterializationPullChangeSource : IMaterializationSource, IMat
 
     /// <inheritdoc />
     MaterializationSourceDescriptor IMaterializationChangeSource.Descriptor => Descriptor;
+}
 
+/// <summary>A pull feed with a resumable position. A rooted view can supply its own baseline reader.</summary>
+public interface IMaterializationPositionedChangeSource : IMaterializationChangeSource
+{
     /// <summary>Captures the current opaque end position of one exact source-feed scope.</summary>
     /// <remarks>
     /// Capturing a position does not read, settle, or checkpoint changes and does not imply a coordinated snapshot
@@ -1032,6 +1036,13 @@ public sealed record MaterializationSourceSettlementResult
 /// <summary>Optional source port for explicit acknowledgement after durable application checkpointing.</summary>
 public interface IMaterializationSettlingSource : IMaterializationChangeSource
 {
+    /// <summary>Derives a stable acknowledgement identity for a durable rooted checkpoint.</summary>
+    /// <param name="checkpoint">Globally unique, write-once checkpoint identity.</param>
+    /// <param name="position">Exact position covered by the checkpoint.</param>
+    /// <returns>A replayable identity. Providers with additional position fences override this convention.</returns>
+    MaterializationSettlementId GetSettlementId(MaterializationCheckpointId checkpoint, MaterializationSourcePosition position) =>
+        new($"rooted-settlement/v1/{MaterializationStableIdentity.Digest(checkpoint.Value)}");
+
     /// <summary>Acknowledges one raw source position without persisting application progress.</summary>
     /// <param name="context">Operation context carrying time, identity, tracing, and cancellation.</param>
     /// <param name="request">Checkpoint-attributed source acknowledgement request.</param>

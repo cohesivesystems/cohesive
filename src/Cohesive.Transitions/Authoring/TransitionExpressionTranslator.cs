@@ -365,6 +365,21 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
                 );
         }
 
+        if (binary.NodeType == ExpressionType.Coalesce)
+        {
+            if (binary.Conversion is not null)
+                throw new TransitionExpressionTranslationException(
+                    "Null coalescing with a conversion on the present value is not supported.");
+            var type = ReturnType(binary.Type);
+            var value = new CallExpr(ExprFunctionNames.Coalesce,
+                [Operand(binary.Left, binary.Right), Operand(binary.Right, binary.Left)], type);
+            // Arithmetic fallbacks carry a numeric category but no presence proof.
+            // Retain the CLR result guarantee as an executable check in portable IR.
+            return binary.Type.IsValueType && Nullable.GetUnderlyingType(binary.Type) is null
+                ? new CallExpr(ExprFunctionNames.RequireValue, [value], type)
+                : value;
+        }
+
         var op = binary.NodeType switch
         {
             ExpressionType.Equal => BinaryOperator.Eq,
@@ -382,21 +397,13 @@ internal sealed class TransitionExpressionTranslator<TEntity, TParameters> where
             _ => throw new TransitionExpressionTranslationException($"Unsupported binary operator '{binary.NodeType}'.")
         };
 
-        return new BinaryExpr(
-            op,
-            Left: Translate(
-                StripConvert(binary.Left),
-                entityParameter: entityParameter,
-                parametersParameter: parametersParameter,
-                constantTypeHint: ResolveEnumConstantHint(StripConvert(binary.Left), StripConvert(binary.Right))
-                ),
-            Right: Translate(
-                StripConvert(binary.Right),
-                entityParameter: entityParameter,
-                parametersParameter: parametersParameter,
-                constantTypeHint: ResolveEnumConstantHint(StripConvert(binary.Right), StripConvert(binary.Left))
-                )
-            );
+        return new BinaryExpr(op, Operand(binary.Left, binary.Right), Operand(binary.Right, binary.Left));
+
+        Expr Operand(Expression value, Expression other) => Translate(
+            StripConvert(value),
+            entityParameter,
+            parametersParameter,
+            constantTypeHint: ResolveEnumConstantHint(StripConvert(value), StripConvert(other)));
     }
 
     Expr TranslateConditional(ConditionalExpression conditional, ParameterExpression entityParameter, ParameterExpression parametersParameter)

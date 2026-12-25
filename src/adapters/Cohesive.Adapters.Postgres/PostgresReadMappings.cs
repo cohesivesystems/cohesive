@@ -11,6 +11,10 @@ public sealed partial class PostgresPersistenceBindings
 {
     readonly Dictionary<QualifiedShapeId, PostgresReadTable> readTables = [];
 
+    internal PostgresReadTable ReadMapping(QualifiedShapeId shape) =>
+        readTables.TryGetValue(shape, out var table) ? table :
+            throw new InvalidOperationException($"No PostgreSQL read mapping for '{shape}'.");
+
     /// <summary>Maps a read table using the default CLR shape and snake_case physical column conventions.</summary>
     public PostgresPersistenceBindings ReadTable<T>(string table,
         Action<PostgresReadTableBuilder<T>> configure, string schema = "public") where T : notnull =>
