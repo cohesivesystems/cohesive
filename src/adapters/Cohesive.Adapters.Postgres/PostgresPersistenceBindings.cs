@@ -250,7 +250,7 @@ public sealed partial class PostgresPersistenceBindings : Cohesive.Storage.IStor
     public PostgresPersistenceRegistration Bind(PostgresNpgsqlRuntimeBinding runtime)
     {
         var registration = Attach(runtime);
-        if (audits.Count != 0 || recoverable.Count != 0 || events.Count != 0)
+        if (audits.Count != 0 || recoverable.Count != 0 || events.Count != 0 || publications.Count != 0)
             throw new InvalidOperationException("Entity conventions require BindAsync or PrepareAsync before admitting writes.");
         return registration;
     }

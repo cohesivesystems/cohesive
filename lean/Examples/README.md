@@ -1,5 +1,11 @@
 # Lean examples
 
+[StockReview](StockReview.lean) resumes an existing workflow from a participant message. [Compare notice and typed signal delivery](../design/Protocols.md#resume-a-registered-workflow).
+
+[TenderRounds](TenderRounds.lean) negotiates up to two revisions in one durable workflow. [See the turn and replay rules](../design/Protocols.md#negotiate-across-multiple-turns).
+
+[TenderCarrier](TenderCarrier.lean) packages the [carrier model](Shared/Carrier.lean), which binds an incoming protocol message to a private entity transition and a durable workflow that sends a counteroffer or decline. [Run the example](../../rust/RECOVERY.md#commit-an-offer-and-schedule-review).
+
 Put the SDK binaries and Z3 on PATH and run one example from the Lean
 project directory. [Fleet](Fleet.lean) is the smallest externally keyed
 `Application`. [Fulfillment](Fulfillment.lean) shows a declared entity with
@@ -7,6 +13,41 @@ references. [Store](Store.lean) composes multiple modules and workflows.
 [Benchmark](Benchmark.lean) adds dynamic quantities, compensation and live
 reservation views for the [standalone G0 service](../../rust/examples/fulfillment/).
 [Its proofs](Proofs/Benchmark.lean) use ordinary Lean theorems over those decisions.
+[Interactions](Interactions.lean) inspects its [logical graph](../design/Interactions.md).
+Run `lake env lean --run Examples/Interactions.lean fulfill` to see the workflow's
+calls and reads, or omit `fulfill` for the full graph.
+[Flows](Flows.lean) links two private warehouse subscribers and checks which
+channel configuration can serve both. Run `lake build Examples.Flows` and
+`lake env lean Tests/Flows.lean` to inspect the typed flows and rejection reasons.
+[OrderSplit](OrderSplit.lean) reuses the same customer and order projections
+for an offline migration and a [durable subscription](../design/Subscriptions.md).
+Run `cohesive subscription Examples/OrderSplit.lean orders.cohesive` with the
+database-enabled SDK to compile the graph and its placement. Append
+`--placement local` for a separate consumer with a SQLite warehouse.
+[Multiplex](Multiplex.lean) compares a shared ordered connection with separate sessions.
+Run `lake build Examples.Proofs.ReliableChannel Examples.Proofs.Multiplex` and
+`lake env lean Tests/Multiplex.lean` to inspect loss, retransmission and channel
+[assessment](../design/Interactions.md#composing-a-reliable-channel-over-datagrams).
+[Protocols](Protocols.lean) builds an inbox delivery channel over the ordered
+carrier. Run `lake build` and `lake env lean Tests/Protocols.lean` to inspect
+[the stack](../design/Interactions.md#protocol-composition), a lost receipt,
+restart and the remaining settlement obligation.
+[Tender](Tender.lean) composes negotiation with human rate approval.
+Run `lake env lean Tests/Tender.lean` to inspect [the three roles, six directions
+and separate journal assumption](../design/Protocols.md).
+[TenderService](TenderService.lean) deploys the same agreement to a
+[shared journal on SQLite or PostgreSQL](../../rust/RECOVERY.md#run-a-durable-conversation).
+Its `participants` profile runs [three independently hosted mailboxes](../../rust/RECOVERY.md#run-a-participant-over-http).
+[Receivers](Receivers.lean) maps published stock facts to a keyed transition
+and a workflow start. Run `lake env lean --run Examples/Receivers.lean --inspect` to
+inspect source and sink ports, worker policy, required facilities and channel evidence.
+[Composition checks](Proofs/Composition.lean) reuse the same named transformation
+over a snapshot and a stream, then bind it to a private workflow.
+[Settlement proofs](Proofs/Settlement.lean) separate retry safety from progress. Use `cohesive deployment Examples/Receivers.lean receivers.cohesive`
+to build the [durable PostgreSQL example](../../rust/RECOVERY.md#relational-flows). [Receiver checks](Proofs/Receivers.lean) exercise dispatch.
+[Temporal checks](Proofs/Temporal.lean) compare snapshot queries, late facts
+and replay after a correction. [Change flows](Proofs/TemporalChanges.lean)
+use the same language for warehouse reassignments.
 [BenchmarkApplication](BenchmarkApplication.lean) exports the application alone.
 [BenchmarkDeployment](BenchmarkDeployment.lean) composes it with PostgreSQL,
 serial replay and a bounded local queue. Run `cohesive deployment Examples/BenchmarkDeployment.lean benchmark.cohesive`
@@ -22,6 +63,11 @@ assumptions under which the selected resources discharge all five obligations.
 [FreightHttp](FreightHttp.lean) connects a typed request to a local routing service.
 See [running both examples](../../rust/examples/REALIZATION.md) for prerequisites,
 verification commands and the limits of the local adapters.
+
+[Ranked picking](Picking.lean) combines an order ledger with three external
+read tables. Follow [the registration and ordering example](../design/Storage.md#read-a-ranked-page-from-live-tables)
+and run `lake build Examples.Proofs.Picking` from `lean/` to check grouped
+demand, stock loss and an unknown location locally.
 
 [History](History.lean) adds a [controlled PostgreSQL import](../design/Storage.md#import-an-immutable-batch)
 to the [ranked picking service](Picking.lean). Each staged ticket supplies one
@@ -53,6 +99,8 @@ reuses one read for a capacity check and [slot assignments](Shared/Picking.lean)
 so repeated SKUs update their slots in order.
 [DurablePacking](DurablePacking.lean) uses that same
 [workflow](Shared/Packing.lean) with a [restartable journal](../../rust/DURABLE.md).
+[CancellablePacking](CancellablePacking.lean) adds an explicit release workflow
+for [PostgreSQL cancellation](../../rust/DURABLE.md#cancel-and-compensate-a-keyed-parent).
 Compare `packOrder` (one commit per batch) with
 [`packByChild`](../../rust/DURABLE.md#execute-a-child-per-reservation)
 (one typed child per reservation). Each delivery can run in a fresh Rust process.
@@ -60,6 +108,47 @@ Compare `packOrder` (one commit per batch) with
 adds a checkpoint, a timer and a scan deadline to each child.
 Follow the [SQLite and PostgreSQL guide](../../rust/DATABASES.md#serve-a-linked-application)
 for a runnable example.
+
+[DurableChildRecord](DurableChildRecord.lean) returns a typed quote by
+projecting nested fields and a computed count or forwarding an existing
+record. The parent sums the line items and invokes a pricing child with
+the total. In the same deployment, `firstQuote` selects one review and
+`compareQuotes` compares two winners from three independent reviewers.
+`crossCheck` runs a pricing calculation and an independent review. Each
+projects a different result into the same summary before comparison.
+`firstEstimate` races these two workflows for a single summary.
+
+[DurableChild](DurableChild.lean) invokes a private review workflow with a
+computed quantity and a mandatory lifetime. Approval and rejection are
+typed decisions. Failure, cancellation and forced termination have their
+own continuations.
+
+[DurableGuarded](DurableGuarded.lean) accepts a quote for the requested order,
+then checks a payment against the recorded amount and the order fee. Both
+waits compute absolute deadlines.
+
+[DurableSettlement](DurableSettlement.lean) reconciles a payment during
+cancellation. A confirmed authorization supplies a typed receipt for a
+bounded release request. A definitive refusal skips release. The `payBoth`
+endpoint runs a deposit and fee together and waits for both original
+requests before releasing either authorization. The `staged` endpoint
+keeps receipts across reserve, dispatch and finish groups. With
+`{"cents":500,"withdraw":true}` and all requests approved, it releases
+finish first, then dispatch, then reserve, before returning `Withdrawn`.
+The `nested` endpoint keeps the original reservation while it releases an
+add-on and a provisional pair of charges. It then transfers a replacement
+charge to the root. A booking refusal releases that charge and the original
+reservation, visiting each receipt once.
+See [compensation scopes](../../rust/RECOVERY.md#compensation-scopes).
+
+[DurableExchange](DurableExchange.lean) shares one protocol between a caller,
+an external provider and a receiving workflow. See [typed requests](../../rust/RECOVERY.md#typed-outbound-requests)
+for deadline, replay and delivery behavior.
+
+[DurableSignals](DurableSignals.lean) routes a bound notice to `input.destination`.
+[DurableInbound](DurableInbound.lean) uses `when input.eligible` to guard a request,
+then branches on `notice.approved` and replies through `ticket.reply`.
+See [bounded waits](../../rust/RECOVERY.md#bounded-awaitmatch) for arbitration and deadlines.
 
 | Example | Run | What to inspect |
 | --- | --- | --- |
@@ -248,6 +337,11 @@ Use `lake build Examples` and `import Examples` to explore [dispatch](Proofs/Dis
 [nested objects](Proofs/Nested.lean), [mappings](Proofs/Mapping.lean) and
 [Datalog](Proofs/Datalog.lean). These proofs cover a wider language than
 the Rust interpreter currently accepts.
+
+[LoadSearch](LoadSearch.lean) maintains ordered stops and optional
+Facility enrichment from PostgreSQL and MongoDB. See the
+[native CDC walkthrough](../design/NativeCdc.md) for provisioning,
+polling and recovery using [LoadSearchCdc](LoadSearchCdc.lean).
 
 ## Adding an application
 

@@ -2,12 +2,26 @@
 
 Start with the [runnable examples](Examples/README.md) and
 [Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
-tracks which semantics reach the runtime.
+tracks which semantics reach the runtime. The [C# parity matrix](PARITY.md)
+links each capability to its implementation, evidence and remaining gaps.
+The [interaction graph](design/Interactions.md)
+shows which computations a linked application uses and the typed inputs and
+outputs of each. Run `lake env lean --run Examples/Interactions.lean reserve`
+after building the examples to inspect the inventory command.
+The [relational programming study](design/relational-programming.md) records
+the original acceptance criteria for queries, Datalog and placement.
 
 From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 `lake build Examples` for the examples and proofs, or `lake build` for both
 and the C# bridge executable. The SDK uses the bundled standard library.
 Export and solver tests also need Z3 on PATH.
+
+For a quick check while editing an application and its deployment, use
+`#eval IO.ofExcept deployment.checkLinks` in a test module. This checks
+workflow guards, source bindings and seed coverage without Z3, a database
+or a running host. Keep verified export as the final check. Try
+`lake build Examples.Proofs.Picking` for a [small executable example](Examples/Proofs/Picking.lean)
+and [how to register read-only sources and rank grouped results](design/Storage.md#read-a-ranked-page-from-live-tables).
 
 | Import | What it includes |
 | --- | --- |
@@ -124,6 +138,75 @@ query. The linker checks every branch of a GET for writes.
 [Asynchronous workflows](Examples/Benchmark.lean) still use one
 `.asyncWorkflow` declaration for the paired admission and polling routes.
 
+### Declare the service before choosing routes
+
+A service names the operations that an application offers. Each API can bind
+a subset, choose its own aliases and map outcomes to its own status codes.
+Declaring a member creates no listener. See the [fulfillment and shipping
+examples](Examples/Shared/Services.lean).
+
+```lean
+def submitOrder := Service.action "submit" submit orderSummary
+
+def orders : Service where
+  id := "fulfillment/orders"
+  revision := 1
+  operations := [
+    .invoke "getOrder" orderSummary,
+    .invoke "createOrder" draft,
+    submitOrder,
+    .view "details" Benchmark.details,
+    .admit "fulfill" Benchmark.fulfill
+  ]
+
+def application : Application :=
+  { Benchmark.service with
+    service? := some orders
+    apis := [
+      { name := "public", endpoints := [
+        .get "order" "/orders/{id}" orderSummary,
+        .post "submit" "/orders/{id}/submit" (.invoke submitOrder (.fixed ()))
+          (respond { submitted => 200, notDraft => 409 }) ] },
+      { name := "local", endpoints := [.jsonLines "find" orderSummary] }
+    ] }
+```
+
+Both `order` and `find` select `getOrder` through its exact definition.
+The HTTP submit route supplies an empty command and chooses the response
+codes. The service specifies which projection observes the committed order.
+Exposing the full decision would require a separate `.decision` member.
+
+| Operation | Meaning |
+| --- | --- |
+| `.invoke` | Use the target's native input and result. |
+| `.decision` | Expose a transition decision. |
+| `Service.action` | Return a point projection on the transition's own entity after success. |
+| `Service.transaction` | Run an atomic workflow and require a singleton result on the same key before commit. Bind with `.atomic`. GET additionally requires a read-only workflow. |
+| `.view` | Permit views of a keyed query. Each binding chooses its projection. This does not grant direct query execution or enforce field-level access control. |
+| `.admit` | Start and poll a workflow via `.asyncWorkflow`. Direct workflow execution is a separate operation. |
+
+Lean checks every member against the application catalog, including members
+without routes. Existing helpers match by invocation kind and exact targets,
+including the result query. Two member names for that same contract would be
+ambiguous and are rejected. Named action and transaction bindings also check
+the supplied member ID. Use multiple route names for aliases.
+
+The `service-operations` capability marks this contract in the artifact.
+Rust checks the ordered membership and bindings again at admission.
+`Application::inspect` shows the service independent of its routes. Its revision
+is explicit and the application artifact fingerprint covers its contents.
+See [Lean admission cases](Tests/Services.lean) and [Rust tampering
+tests](../rust/src/plan/codec_tests/application.rs).
+
+This follows the C# separation of [service definitions](../src/Cohesive.Api/Services/ServiceDefinition.cs)
+and [API projections](../src/Cohesive.Api.Execution/Services/ServiceApiProjection.cs).
+The initial profile supports one optional service per application. Existing
+applications can keep direct bindings by omitting `service?`. Grouped reads,
+corrections, materialized reads and stream reads depend on deployment resources
+and are rejected with an explicit service until those resources have service
+contracts. Per-caller authorization, lifecycle operations and a gRPC adapter
+remain separate work.
+
 ### Inspect a command before serialization
 
 Import `Examples.Store` and evaluate the following expression. This runs
@@ -158,8 +241,13 @@ for examples of inspecting and comparing these values.
 [Scalar expressions](Cohesive/Portable/Expression.lean) are shared by
 transitions, query expressions and workflow choices. Their field types
 reflect the available bindings. Input checks can select only command fields,
-and an invariant can select only observation fields. Workflow arithmetic
-still requires overflow evidence and is rejected by the local profile.
+and an invariant can select only observation fields. Ordinary workflow
+guards reject arithmetic without overflow evidence. For example, prefer
+`require 2 <= input.quantity else .conflict` over subtracting one in the
+guard. For derived quantities, [compute a checked column in the relation](Examples/Remainder.lean)
+and compare the fetched field directly. For a state change, pass the
+operands to a [verified transition](Examples/Benchmark.lean) so the solver
+can use its guards and invariant to check intermediate results.
 A point `query` (under `open scoped Cohesive.Entity`) infers its output
 shape from named scalar expressions over `entity`. For example,
 `select { id := entity.id, units := if entity.held then entity.released else entity.remaining }`
@@ -496,7 +584,26 @@ unchanged setting between scopes preserves artifact identity.
 
 ### How paths work
 
-`path%` resolves field names during Lean elaboration. A
+Use a named row and dot selection wherever the surrounding declaration supplies
+a row shape. Open `Cohesive.ExpressionSyntax` with `open scoped` for standalone
+selectors. Queries, views and projections already bind their rows, so use
+`row.field` directly inside them.
+
+```lean
+open scoped Cohesive.ExpressionSyntax
+
+def reservationOrder := Reservation.references (fun r => r.orderId) Order
+def orderIdPath : Path Reservation.schema.shape text := path% orderId
+example : orderIdPath = ((fun r => r.orderId) : Path Reservation.schema.shape text) := rfl
+```
+
+The selector looks like a function so the reader can see which row owns a
+field. Lean checks that receiver and resolves the segments against the schema.
+Only the typed selection survives. A selector cannot run arbitrary Lean code.
+Ordinary Lean functions still work in function positions. Keep `path%` for
+reusable paths or proofs where the type already makes the root clear.
+
+A
 [Path](Cohesive/Model/Core.lean) always selects one value. It can be
 read or written. A [Navigation](Cohesive/Model/Navigation.lean) composes
 these paths for reads that may fail, propagate absence or return a list.
@@ -507,7 +614,7 @@ collection. Writing the selector directly is also useful in proofs.
 open scoped Cohesive.ExpressionSyntax
 
 def available : Navigation details.output (.many (.nullable (.scalar .integer))) :=
-  path% reservations[*].stock?.available
+  fun order => order.reservations[*].stock?.available
 ```
 
 | Read expression | Meaning |
@@ -666,6 +773,31 @@ need direct control of the graph. The earlier `{ input ShapeName returns
 ResultName ... }` form still expands to a typed workflow with the binder
 `input`. Both forms produce the same portable control flow.
 
+### Check a workflow while editing
+
+Declare the workflow type before writing the body. Lean uses the input
+schema to resolve selectors like `order.orderId` and the result enum to
+check exits. When a binder is mistyped, the error keeps its original name,
+for example `[workflow.field] In 'line.quantity', field 'quantity' has type integer, expected text`.
+
+Check the transaction rules directly, then check links against the
+application or its deployment. These checks need neither Z3 nor a database.
+
+```lean
+import Examples.Remainder
+
+#eval IO.ofExcept Remainder.cancelRemainder.checkScopes
+#eval IO.ofExcept Remainder.deployment.checkLinks
+```
+
+For tools, `workflow.validateScopes` returns `Except Workflow.ScopeDiagnostic Unit`.
+Use `span?` to highlight the failing statement and `source` to navigate to
+the workflow declaration. The range uses one-based lines and columns with
+an exclusive end. Declaration-wide rules leave `span?` empty.
+The [transaction guide](design/Transactions.md#diagnosing-a-workflow) explains
+branch paths, validation order and the difference between a scope error
+and an infrastructure mismatch.
+
 ### Inspect process capabilities
 
 Use `#eval store.checkLinks` for fast feedback without Z3. To inspect a
@@ -712,13 +844,16 @@ comparisons. The registered declaration supplies the source location.
 | Lean authoring and inspection | Receipt and result bindings, request outcomes and compensation scopes, events, signals, scheduled forks and joins, interaction waits, timers, replies and durable cuts |
 | Unix journal for partitioned loops | Local child workflows, durable cuts, timers, payload-free signals with deadlines and exact registration retries |
 | Lean authoring and inspection | General child processes, partition work, cross-activation recurrence, recovery and cancellation finalizers |
+| Durable PostgreSQL workflows | Typed requests, signals, replies, bounded children and recurrence, receipt groups and cancellation within the [recovery profiles](../rust/RECOVERY.md) |
+| Protocol participants | [Repeated exchanges](Examples/TenderRounds.lean) through addressed workflow waits, local atomic publication and retry across independently deployed roles |
 
 To inspect generated continuations, run `lake build Examples.Proofs.Workflow`,
 import that module
 and evaluate `Shipping.scheduled.processModels`. The
 [adapter instructions](Cohesive/Portable/Process.lean) carry explicit
-contract references and binding paths. The HTTP and JSON Lines host
-rejects an application that requires a scheduler.
+contract references and binding paths. The in-memory HTTP and JSON Lines host
+rejects an application that requires a scheduler. See the [process comparison](design/ProcessParity.md)
+for the supported combinations of effects, child workflows and recovery.
 
 The [schedule compiler](Cohesive/Portable/Schedule.lean) consumes the same
 typed definition via `Workflow.lowerStandalone` and admits one bounded
@@ -782,7 +917,7 @@ def Reservation := entitySchema "example/reservation" 4 {
   id : text, partition : text, orderId : text, sku : text, quantity : integer, released : flag
 } identifiedBy id partitionedBy partition
 
-def reservationItem := Reservation.references (path% sku) InventoryItem
+def reservationItem := Reservation.references (fun r => r.sku) InventoryItem
 
 def inventoryKey (row : Record Reservation.schema.shape) : EntityKey InventoryItem :=
   reservationItem.key row
@@ -980,9 +1115,9 @@ def journalInfra : Infrastructure := { localInfra with
   id := "fulfillment/durable"
   revision := 2
   placements := [
-    store InventoryItem (.postgres database) (partitionBy := .field (path% sku)),
+    store InventoryItem (.postgres database) (partitionBy := fun item => item.sku),
     store Reservation (.postgres database)
-      (partitionBy := .pair (.fixed "line") (.pair (.field (path% partition)) (.field (path% id))))]
+      (partitionBy := fun r => { kind := "line", scope := r.partition, id := r.id })]
   processes := .postgres database
   admission := { capacity := 1000 } }
 
@@ -1862,7 +1997,7 @@ shows how a sibling can finish and survive a restart before the batch joins.
 Inside the child, use `checkpoint` to commit an activation, `sleepUntil`
 with an integer input field, or `await scanned until item.dueAt retainMs
 86400000 else fail .expired`. The script derives the continuation labels.
-See [confirmReservation](Examples/DurablePacking.lean) and the
+See [confirmReservation](Examples/Shared/DurablePacking.lean) and the
 [restart driver](../rust/DURABLE.md#suspend-a-child-until-a-scan).
 `IR.Process.Effect.resumeWait` selects a continuation from an explicit
 observation in Lean. The same observation type drives the

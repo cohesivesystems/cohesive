@@ -16,7 +16,9 @@ namespace Cohesive.Portable
 open Lean (Json toJson)
 
 private def endpoint : IR.Application.Endpoint → Except String Wire.Endpoint
-  | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
+  | .grouped p _ => throw s!"{p.name}: grouped read requires a deployment"
+  | .correction c => throw s!"{c.name}: correction requires a deployment"
+  | .streamGet name .. | .materialized name .. => throw s!"{name}: materialized reads require a deployment"
   | .jsonLines method op => pure (.jsonLines method op.target)
   | .view name path target policy => pure (.view name path target policy)
   | .transaction name method path target statuses query => pure (.transaction name method path target statuses query)
@@ -52,6 +54,7 @@ private def encodeApplication (d : IR.Application.Definition) :
     entities := ← d.entities.mapM (moduleSpec d.repository)
     queries? := some (← d.queries.mapM IR.Query.Document.toWire)
     workflows := ← d.workflows.mapM IR.Process.Document.toWire
+    service? := d.service?
     endpoints := ← d.endpoints.mapM endpoint }
 
 /-- Inspect derived process bodies as JSON, including scheduler-only instructions.
@@ -65,8 +68,9 @@ def Application.processModels (app : Application) : Except String Json := do
 SMT needs the original typed expressions for witness replay. Only the
 linked IR supplies the published contracts. The verification markers cover
 individual transitions and make no workflow atomicity claim. -/
-private def verifyApplication (app : Application) : IO IR.Application.Definition := do
-  let linked ← IO.ofExcept app.lower
+private def verifyApplication (app : Application) (privateRefs : List Handler := []) :
+    IO IR.Application.Definition := do
+  let linked ← IO.ofExcept (app.lowerChecking privateRefs)
   for group in app.entities do
     for .pack op in group.transitions do
       (group.model op app.repository).verifyObligations
@@ -80,9 +84,10 @@ def Application.verifiedDefinition (app : Application) : IO (IR.Application.Defi
 /-- Deployment-only bindings are linked and checked alongside other endpoints.
 The deployment serializes them separately, so adding a store or route does
 not change the digest identifying the underlying execution program. -/
-def Application.verifiedDeployment (app : Application) : IO (IR.Application.Definition × Json) := do
-  let d ← verifyApplication app
-  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..)
+def Application.verifiedDeployment (app : Application) (privateRefs : List Handler := []) :
+    IO (IR.Application.Definition × Json) := do
+  let d ← verifyApplication app privateRefs
+  let endpoints := d.endpoints.filter fun e => !(e matches .materialized ..) && !(e matches .streamGet ..) && !(e matches .correction ..) && !(e matches .grouped ..)
   return (d, toJson (← IO.ofExcept (encodeApplication { d with endpoints })))
 
 /-- Publish the original JSON profile with the same verification gate as framed builds. -/

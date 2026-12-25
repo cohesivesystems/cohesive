@@ -262,6 +262,8 @@ inductive Feature where
   | integerOrder
   /-- Left-to-right conjunction. -/
   | shortCircuitAnd
+  /-- Checked integer scaling. -/
+  | checkedScale
   /-- Checked integer addition. -/
   | checkedAdd
   /-- Checked integer subtraction. -/
@@ -407,6 +409,10 @@ inductive Demand where
   | filter («requires» : List Feature)
   /-- Projected expressions. -/
   | project («requires» : List Feature)
+  /-- Ordered sum or full partition total. -/
+  | windowSum (ordered : Bool)
+  /-- Pair projection with optional fallback. -/
+  | projectedJoin (fallback : Bool) («requires» : List Feature)
   /-- Unique ordered window. A boundary seeks strictly past the given tuple. -/
   | orderedPage (limit offset : Nat) (keyset : Bool)
   /-- Global measures. -/

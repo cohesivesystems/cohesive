@@ -10,6 +10,31 @@ namespace Cohesive.Adapters.Postgres;
 
 public sealed partial class PostgresPersistenceBindings
 {
+    /// <summary>Explicitly extend an existing audit with trailing scalar fields before binding.</summary>
+    /// <param name="database">Database with the extended source columns already prepared.</param>
+    /// <param name="previous">Exact earlier layout, including public names.</param>
+    /// <param name="legacyDefaults">Scalar values for appended fields keyed by canonical name. Each source row must still have these defaults.</param>
+    /// <param name="cancellationToken">Cancellation rolls back the migration.</param>
+    /// <typeparam name="T">Current entity type.</typeparam>
+    /// <returns>True if upgraded, false for an absent or already current audit.</returns>
+    /// <exception cref="ArgumentException">Incompatible policy, fields or defaults.</exception>
+    /// <exception cref="InvalidOperationException">Unknown installation or unrecorded changes to new columns.</exception>
+    /// <remarks>For ordinary entity audit only. Run before accepting writes. Locks the source and rewrites retained snapshots.</remarks>
+    public Task<bool> ExtendAuditAsync<T>(NpgsqlDataSource database, EntityAudit<T> previous,
+        IReadOnlyDictionary<string, object?> legacyDefaults, CancellationToken cancellationToken = default) where T : notnull
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(legacyDefaults);
+        var entity = previous.Entity;
+        var shape = entity.Definition.StateShape.QualifiedId;
+        if (!audits.TryGetValue(shape, out var current) || recoverable.Contains(shape) || events.ContainsKey(shape))
+            throw new ArgumentException("A plain entity audit is required.", nameof(previous));
+        var mapping = Mapping(entity);
+        var before = new PostgresEntityAudit(database, mapping, previous.Policy);
+        var after = new PostgresEntityAudit(database, mapping, current);
+        return after.ExtendAsync(before, legacyDefaults, cancellationToken);
+    }
+
     /// <summary>Bind prepared tables and install all declared audit conventions in one transaction.</summary>
     /// <param name="database">Borrowed database with the mapped schema in place.</param>
     /// <param name="authority">Repository authority.</param>
@@ -46,6 +71,8 @@ public sealed partial class PostgresPersistenceBindings
                 Tables[pair.Key].Entity, Tables[pair.Key].Mapping, pair.Value, audits.GetValueOrDefault(pair.Key)));
             await registration.InstallAsync(readers, repairs, streams, cancellationToken).ConfigureAwait(false);
         }
+        foreach (var publication in publications.Values)
+            await registration.InstallPublication(publication, cancellationToken).ConfigureAwait(false);
         return registration;
     }
 }
@@ -207,6 +234,61 @@ public sealed class PostgresEntityAudit : IEntityAuditReader
             foreach (var stream in streams.OrderBy(r => r.Source, StringComparer.Ordinal))
                 await stream.InstallAsync(transaction, ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    internal async Task<bool> ExtendAsync(PostgresEntityAudit prior, IReadOnlyDictionary<string, object?> defaults,
+        CancellationToken ct)
+    {
+        int width = prior.columns.Length;
+        if (width >= columns.Length || Policy.IncludeAttribution != prior.Policy.IncludeAttribution ||
+            !Policy.Fields.Take(width).Select(f => (f.Field, f.Name)).SequenceEqual(prior.Policy.Fields.Select(f => (f.Field, f.Name))))
+            throw new ArgumentException("The prior layout must be an exact prefix with the same attribution policy.");
+        var suffix = Policy.Fields.Skip(width).Select(f => defaults.TryGetValue(f.Field, out var value)
+            ? JsonSerializer.SerializeToElement(value)
+            : throw new ArgumentException($"Missing legacy default for '{f.Field}'.")).ToArray();
+        if (defaults.Count != suffix.Length || suffix.Any(x => x.ValueKind is JsonValueKind.Array or JsonValueKind.Object))
+            throw new ArgumentException("Supply one scalar default per appended field.");
+
+        await using var connection = await database.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using var acquire = new NpgsqlCommand($"LOCK TABLE {source} IN SHARE ROW EXCLUSIVE MODE; SET LOCAL TIME ZONE 'UTC'",
+            connection, transaction);
+        await acquire.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await using var lookup = new NpgsqlCommand(
+            "SELECT obj_description(to_regclass($1), 'pg_class') WHERE to_regclass($1) IS NOT NULL", connection, transaction);
+        lookup.Parameters.AddWithValue(history);
+        var installed = await lookup.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        if (installed is null) return false;
+        if (Equals(installed, layout))
+        {
+            await InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            return false;
+        }
+        if (!Equals(installed, prior.layout)) throw new InvalidOperationException("Unexpected previous audit layout.");
+        // Validate the actual trigger as well as the layout marker before altering history.
+        await prior.InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+        string tail = string.Join(", ", columns.Skip(width));
+        var json = JsonSerializer.Serialize(suffix);
+        await using var verify = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT FROM {source} WHERE jsonb_build_array({tail}) IS DISTINCT FROM $1::jsonb)
+                OR EXISTS (SELECT FROM {history} WHERE jsonb_array_length(snapshot) <> {width})
+            """, connection, transaction);
+        verify.Parameters.AddWithValue(json);
+        if (await verify.ExecuteScalarAsync(ct).ConfigureAwait(false) is true)
+            throw new InvalidOperationException("Audit width or current source fields disagree with the declared upgrade.");
+        await using var extend = new NpgsqlCommand($"UPDATE {history} SET snapshot = snapshot || $1::jsonb", connection, transaction);
+        extend.Parameters.AddWithValue(json);
+        await extend.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await using var replace = new NpgsqlCommand($"""
+            CREATE OR REPLACE FUNCTION {history}() RETURNS trigger LANGUAGE plpgsql
+                SET search_path = pg_catalog SET timezone = 'UTC' AS {Literal(CaptureBody(Policy.IncludeAttribution))};
+            COMMENT ON TABLE {history} IS '{layout}';
+            """, connection, transaction);
+        await replace.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await InstallAsync(connection, transaction, ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+        return true;
     }
 
     async Task InstallAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken ct)

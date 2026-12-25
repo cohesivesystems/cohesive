@@ -94,7 +94,8 @@ public static class ServiceSubjectExtensions
 
     /// <summary>Share a command grant, timeout and exhaustive response mapping within one service.</summary>
     /// <remarks>Accepted (202) and NoContent (204) can share an enum. Return explicit enum members so each
-    /// Process selects one success kind. Registration rejects ambiguous or dynamic mixed-success returns.
+    /// Process declares its own successes. Ok (200) and Accepted (202) can share one operation.
+    /// Only Ok invokes the post-commit view. NoContent (204) must stand alone on its operation.
     /// Reads inherit read unless overridden. Access supplies the ownership field for entity lists and
     /// the policy for binding the group. Inputs prepares typed HTTP body validators when each POST is declared.</remarks>
     public static ServiceSubjectBuilder<T> Subjects<T>(this ServiceBuilder service, ApiAuthorizationRequirement write,

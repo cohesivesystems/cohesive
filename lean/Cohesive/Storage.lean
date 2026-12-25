@@ -16,10 +16,57 @@ namespace Cohesive.Storage
 open Portable
 open scoped Cohesive.ExpressionSyntax
 
+/-- Narrow a stream to one producer. Membership is checked at authoring time
+and the exact producer and event contract are checked again at deployment. -/
+def eventsFrom (event : EventContract) (op : Command root cmd (.named contracts) outcome)
+    (_ : event ∈ contracts := by decide) : Stream :=
+  .published event (some ⟨op.id, op.revision⟩)
+
+section
+open Lean
+private def eventsKeyword := Parser.nonReservedSymbol "events" (includeIdent := true)
+
+/-- Subscribe to every producer of a named event contract. -/
+scoped macro:lead eventsKeyword event:term:max : term => `(Stream.events $event)
+/-- Subscribe to the named event from one checked producer. -/
+scoped syntax:lead atomic(eventsKeyword ident "from") ident : term
+macro_rules
+  | `(events $event:ident from $op:ident) => `(eventsFrom $event $op)
+
+private def changesKeyword := Parser.nonReservedSymbol "changes" (includeIdent := true)
+
+/-- Select before/after fields with lexical binders and no callback in the IR. -/
+scoped syntax:lead atomic(changesKeyword str num ident "fun") ident ident "=>" "{"
+    "where" ident "!=" ident "select" "{" (ident ":=" ident),+ "}" "}" : term
+
+macro_rules
+  | `(changes $id:str $rev:num $entity:ident fun $old:ident $new:ident => {
+      where $left:ident != $right:ident select { $[$labels:ident := $fields:ident],* } }) => do
+    if old.getId == new.getId then Macro.throwErrorAt new "expected distinct image binders"
+    let a ← ExpressionSyntax.scopedPath old left
+    let b ← ExpressionSyntax.scopedPath new right
+    unless a.getId == b.getId do Macro.throwErrorAt right "expected the same field on both images"
+    Schema.checkFieldNames labels
+    let mut cols := #[]
+    for label in labels, field in fields do
+      let (binder, path) ← ExpressionSyntax.splitField field "expected an image field"
+      let image ← if binder.getId == old.getId then `(ChangeImage.before)
+        else if binder.getId == new.getId then `(ChangeImage.after)
+        else Macro.throwErrorAt field "unknown change image"
+      cols := cols.push (← `(($(quote (Schema.label label)), $image, path% $path)))
+    `(Stream.updates (UpdateProjection.define $id $rev $entity (path% $a) [$cols,*]))
+
+end
+
 /-- Select the logical key from the projection, without naming a table or route. -/
 scoped macro "materialize" q:term:max "{" &"key" ":=" key:ident ","?
     &"maintenance" ":=" policy:term "}" : term =>
   `(Materialization.define $q (path% $key) $policy)
+
+/-- Materialize retained facts by occurrence, independently of the public GET. -/
+scoped macro "materialize" stream:term:max "{" &"identity" ":=" "." &"occurrence" ","?
+    &"maintenance" ":=" policy:term "}" : term =>
+  `(StreamView.mk $stream $policy none)
 
 /-- Nonempty physical key expression. Component boundaries survive composition. -/
 inductive Partition (s : Shape) where
@@ -441,15 +488,16 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
   if imports.any (fun i => i.mode matches .invoke _) &&
       imports.any (fun i => !(i.mode matches .invoke _)) then
     throw "cannot mix invoke with whole-row writes"
-  if fresh && imports.length != app.entities.length then throw "expected one import per entity"
   let mut plans : Array ImportPlan := #[]
   let mut layouts : Std.TreeMap String Shape := {}
   let mut enums : Std.TreeMap String EnumSchema := {}
   for m in app.entities do
     let .declared entity refs := m.root | throw "expected declared import root"
     let matchesRoot := imports.filter (·.entity.id == entity.id)
-    if matchesRoot.isEmpty && !fresh then continue
-    let [i] := matchesRoot | throw s!"{entity.id}: missing or duplicate import"
+    if matchesRoot.isEmpty then
+      if !fresh then continue
+      throw s!"{entity.id}: missing seed import. Each application entity needs a seed. External read-only sources belong in catalog and readTable, outside Application.entities."
+    let [i] := matchesRoot | throw s!"{entity.id}: duplicate import"
     -- Target contracts come from the application. An installed target
     -- can be absent from this document but never from the linked model.
     for ref in refs do
@@ -475,3 +523,37 @@ def planImports (app : Application) (imports : List Import) : Except String (Lis
   return plans.toList
 
 end Cohesive.Storage
+
+namespace Cohesive.ExpressionSyntax
+open Lean Elab Term Parser.Term
+open scoped Cohesive.ExpressionSyntax
+
+private def partitionComponent (row : Ident) (value : Term) : MacroM Term := do
+  match value with
+  | `($s:str) => `(Storage.Partition.fixed $s)
+  | `($field:ident) => `(Storage.Partition.field $(← boundPath row field))
+  | _ => Macro.throwErrorAt value "expected a text field or literal partition component"
+
+-- Partition labels document positions. Unlike a query's named parameters,
+-- component order is physical and must remain exactly as authored.
+private def partitionKey (row : Ident) (body : Term) : MacroM Term := do
+  let `({ $fields:structInstField,* }) := body | return ← partitionComponent row body
+  let mut names := #[]
+  let mut parts := #[]
+  for field in fields.getElems do
+    let `(Parser.Term.structInstField| $name:ident := $value:term) := field
+      | Macro.throwErrorAt field "expected a named partition component"
+    names := names.push name
+    parts := parts.push (← partitionComponent row value)
+  Schema.checkFieldNames names
+  let last :: rest := parts.toList.reverse | Macro.throwErrorAt body "empty partition key"
+  rest.foldlM (fun right left => `(Storage.Partition.pair $left $right)) last
+
+@[scoped term_elab Lean.Parser.Term.«fun»] private def elabPartition : TermElab := fun stx expected? => do
+  let some ty := expected? | throwUnsupportedSyntax
+  let ty ← if ty.isMVar then instantiateMVars ty else pure ty
+  unless ty.isAppOfArity ``Storage.Partition 1 do throwUnsupportedSyntax
+  let `(fun $row:ident => $body) := stx | throwErrorAt stx "expected a partition selector"
+  elabTermEnsuringType (← liftMacroM <| partitionKey row body) ty
+
+end Cohesive.ExpressionSyntax

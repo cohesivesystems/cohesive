@@ -2,7 +2,7 @@
 //! file as the replay tail. Captures stay intact. Schedules, requests, wait
 //! identities and parent joins are derived again from the pinned application.
 use super::*;
-use sha2::{Digest, Sha256};
+use crate::plan::Fingerprint;
 
 use crate::plan::journal::{COMPACTED, Change, Cursor};
 use serde::Serialize;
@@ -10,9 +10,9 @@ use serde::Serialize;
 const INTERVAL: usize = 32;
 
 fn digest(value: impl Serialize) -> Result<String, String> {
-    let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, &value).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut hash = Fingerprint::default();
+    hash.json(&value)?;
+    Ok(hash.finish())
 }
 
 // The registration is the lookup key. This digest is the value that must

@@ -183,7 +183,7 @@ public sealed partial class PostgresEntityRepository
         if (workerFence is not null)
             await workerFence.ValidateAsync(context, connection, transaction, commit.Request).ConfigureAwait(false);
         if (outbox is not null)
-            await LockOutbox(context, outbox, connection, transaction).ConfigureAwait(false);
+            await LockOutbox(context.CancellationToken, outbox, connection, transaction).ConfigureAwait(false);
         var operation = OperationKey(commit.Request.Operation);
         // Serialize identical occurrences and subject creation; collisions only reduce concurrency.
         await Lock("operation/" + operation).ConfigureAwait(false);
@@ -214,7 +214,7 @@ public sealed partial class PostgresEntityRepository
             return EntityTransitionCommitProtocol.Conflict(commit);
         }
         if (outbox is not null)
-            await AppendOutbox(context, outbox, connection, transaction,
+            await AppendOutbox(context.CancellationToken, outbox, connection, transaction,
                 new(snapshot, commit.Result.Emissions)).ConfigureAwait(false);
         await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return EntityTransitionOperationResult.Committed(receipt);

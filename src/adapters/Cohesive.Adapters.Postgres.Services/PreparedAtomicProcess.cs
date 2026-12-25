@@ -1,3 +1,6 @@
+using System.Linq.Expressions;
+using Cohesive.Transitions.Authoring;
+using Cohesive.Processes.IR;
 using Cohesive.Api.Execution.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
@@ -13,6 +16,26 @@ namespace Cohesive.Adapters.Postgres.Services;
 /// <summary>Prepares direct invocations of generated atomic models on PostgreSQL.</summary>
 public static class AtomicProcessExtensions
 {
+    /// <summary>Lower a subject selector and typed transition into one ordinary atomic Process.
+    /// Publication, admission and authorization use the same locked subject as an authored Process.</summary>
+    public static PreparedAtomicProcess<TInput, TResult> PrepareAtomic<TEntity, TInput, TResult>(
+        this PostgresPersistenceRegistration storage, Transition<TEntity, TInput, TResult> transition,
+        Expression<Func<TInput, object?>> subject, InteractionAuthorityScope scope,
+        Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, TimeSpan timeout,
+        ProcessIsolation isolation = ProcessIsolation.ReadCommitted)
+        where TEntity : notnull where TInput : notnull where TResult : notnull
+    {
+        ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(transition);
+        if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > uint.MaxValue - 1)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        var reference = transition.Reference;
+        var metadata = new ProcessAuthoringMetadata(new("atomic/" + reference.DefinitionId.Value),
+            reference.RevisionId, ProcessRecoveryPolicy.ContinueAttempt, transition.Document.Metadata.Provenance);
+        var model = ServiceMutation.Apply(transition, subject).Build(metadata.RequireAtomicity(isolation));
+        return new(storage.BindAtomic(model, scope, [ProcessDependency.Transition(transition)], authorizeResource), timeout);
+    }
+
     /// <summary>
     /// Bind the generated model once for a trusted authority and partition. Each ExecuteAsync uses its own atomic
     /// attempt. The caller supplies admission and identity. Grant locked rows with authorizeResource and native

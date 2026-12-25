@@ -8,7 +8,7 @@ namespace Cohesive.Adapters.Postgres.Integrations;
 /// <summary>One durable issue per consumer, record and revision. Read and write on the primary.</summary>
 public sealed class PostgresIngestionIssueStore(NpgsqlDataSource database) : IIngestionIssueStore
 {
-    readonly NpgsqlDataSource database = database ?? throw new ArgumentNullException(nameof(database));
+    internal NpgsqlDataSource Database { get; } = database ?? throw new ArgumentNullException(nameof(database));
 
     /// <summary>Install before starting feeds. Retain receipts throughout the source replay horizon.</summary>
     public static async Task MigrateAsync(NpgsqlDataSource database, CancellationToken ct = default)
@@ -30,7 +30,7 @@ public sealed class PostgresIngestionIssueStore(NpgsqlDataSource database) : IIn
     NpgsqlCommand Bind(IngestionIssueKey key, string sql)
     {
         var scope = IngestionLedgerDocuments.ScopeId(key.Address).Value;
-        var command = database.CreateCommand(sql);
+        var command = Database.CreateCommand(sql);
         command.Parameters.AddWithValue(SHA256.HashData(Encoding.UTF8.GetBytes(scope)));
         command.Parameters.AddWithValue(key.RecordId);
         command.Parameters.AddWithValue(key.Revision);

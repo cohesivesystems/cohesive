@@ -81,6 +81,20 @@ def rejected(path, suites):
         package(path, json.dumps(query))
         execute(path, "west", [], message)
 
+    for change, message in [
+        (lambda q, w: q["requires"].remove("relational-windows"), "capability profile"),
+        (lambda q, w: q["requires"].remove("projected-joins"), "capability profile"),
+        (lambda q, w: w[2].append("bad"), "non-required"),
+        (lambda q, w: w[3][0].update(direction="desc"), "partition direction"),
+        (lambda q, w: w[4][1].update(field=["sku"]), "repeated window key"),
+        (lambda q, w: w[4][0].update(boundary=["minimum"]), "window key"),
+        (lambda q, w: w[1]["join"][4].pop(), "join fallback"),
+    ]:
+        query = json.loads(suites["strictPrefix"]["model"])
+        change(query, query["plan"]["sumOver"])
+        package(path, json.dumps(query))
+        execute(path, "west", [], message)
+
     raw = suites["active"]["model"]
     package(path, raw)
     path.write_text(path.read_text().replace('"active"', '"different"'))

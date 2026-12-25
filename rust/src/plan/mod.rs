@@ -4,8 +4,15 @@
 //! wire contracts. Only `Plan` reaches the evaluators. Keep errors tied to the
 //! source declaration and resolve names before executing user commands.
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+mod digest;
+#[cfg(feature = "databases")]
+pub(crate) use digest::append_hex;
+pub(crate) use digest::{Fingerprint, fingerprint};
+
+#[cfg(feature = "host")]
+pub(crate) mod adapters;
 pub(crate) mod application;
 mod codec;
 #[cfg(feature = "host")]
@@ -18,13 +25,20 @@ pub(crate) use codec::{ErrorBody, Target, infra};
 #[cfg(test)]
 mod codec_tests;
 mod collection;
+pub(crate) mod computation;
+#[cfg(feature = "databases")]
+pub(crate) mod conversation;
 mod entities;
 mod expressions;
+#[cfg(feature = "databases")]
+pub(crate) mod flow;
 pub(crate) mod frame;
 #[cfg(feature = "databases")]
 pub(crate) mod import;
 #[cfg(feature = "host")]
 pub(crate) mod interaction;
+#[cfg(feature = "databases")]
+pub(crate) mod keyed;
 mod model;
 mod navigation;
 #[cfg(feature = "databases")]
@@ -41,6 +55,8 @@ pub(crate) mod schedule;
 pub(crate) mod strict;
 mod transitions;
 mod typescript;
+#[cfg(feature = "databases")]
+pub(crate) use typescript::MAX_SAFE;
 mod validation;
 #[cfg(feature = "databases")]
 pub(crate) mod view;
@@ -82,10 +98,6 @@ pub(crate) struct Plan {
     invariant: Expr<usize>,
     guards: Vec<(Expr<usize>, String)>,
     body: Body<usize>,
-}
-
-pub(crate) fn fingerprint(model: &str) -> String {
-    format!("{:x}", Sha256::digest(model.as_bytes()))
 }
 
 /// Wrap the compact model emitted by Lean in a JSON envelope with a SHA-256 digest.
@@ -424,3 +436,8 @@ impl Plan {
             && !self.state_rules.iter().any(|rule| rule.failed(row, false))
     }
 }
+
+#[cfg(feature = "host")]
+pub(crate) mod effects;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use codec::process::EffectPolicy;

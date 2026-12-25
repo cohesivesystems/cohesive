@@ -8,18 +8,35 @@ out="$PWD/rust/target"
 export PATH="$out/release:$PATH"
 (
   cd lean
-  lake build Examples.FreightHttp
+  lake build Examples.FreightHttp Examples.Shared.DurablePacking
   for entry in Examples/*.lean; do
     name="$(basename "$entry" .lean | tr '[:upper:]' '[:lower:]')"
     case "$name" in
+      tendercarrier|tenderrounds)
+        prefix=tender
+        if [[ "$name" == tenderrounds ]]; then prefix=rounds; fi
+        cohesive protocol "$entry" "$out/$name-protocol.cohesive" protocol
+        cohesive deployment "$entry" "$out/$name.cohesive"
+        for role in broker carrier manager; do
+          cohesive participant "$entry" "$out/$prefix-$role.cohesive" "$role"
+        done ;;
+      tenderservice) cohesive protocol "$entry" "$out/$name.cohesive" ;;
+      demandclassifier|runningdemand|windoweddemand) cohesive computation "$entry" "$out/$name.cohesive" ;;
+      keyed) cohesive keyed "$entry" "$out/$name.cohesive" ;;
       freighthttp) lake env lean --run "$entry" > "$out/freight-http.json" ;;
-      atomic|batched|byscopesku|bysku|durablefulfillment|durablemixed|import|invoke|mixed|mixedsaga|remainder|saga|scoped|serialized)
+      durablepacking) cohesive build "$entry" "$out/$name.cohesive" ;;
+      durable*|stockreview|atomic|batched|byscopesku|bysku|import|invoke|mixed|mixedsaga|receivers|remainder|saga|scoped|serialized)
         cohesive deployment "$entry" "$out/$name.cohesive" ;;
+      migration|ordersplit)
+        cohesive migration "$entry" "$out/$name.cohesive"
+        if [[ "$name" == ordersplit ]]; then
+          cohesive subscription "$entry" "$out/$name-subscription.cohesive"
+        fi ;;
       freight) continue ;; # Single-request profile consumed by the freight example.
-      availability|demand|history|picking) continue ;; # Shared query definitions, no main.
+      availability|configurationsync|cutover|demand|flows|history|interactions|loadsearch|loadsearchcdc|multiplex|picking|protocols|reassignment|tender) continue ;; # Libraries or graph inspection only.
       benchmark) continue ;; # Shared application. Two entry points below.
       benchmarkdeployment) cohesive deployment "$entry" "$out/benchmark.cohesive" ;;
-      orderqueries|durablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
+      orderqueries|cancellablepacking|benchmarkapplication) cohesive build "$entry" "$out/$name.cohesive" ;;
       queries|reservationavailability|activedemand|demandpage|reservationpage|stockpage) cohesive query "$entry" "$out/$name.cohesive" ;;
       *) cohesive build --browser "$entry" "$out/$name.cohesive" ;;
     esac

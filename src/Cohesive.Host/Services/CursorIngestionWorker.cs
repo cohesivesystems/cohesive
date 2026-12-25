@@ -16,7 +16,7 @@ public static class CursorIngestionHosting
         IngestionLedgerAddress address, Func<IServiceProvider, HttpClient> client, string format,
         Func<TPage, IReadOnlyList<TRecord>> records, Func<TPage, string?> nextCursor,
         Func<IServiceProvider, IProcessPublication<TRecord>> publish, Func<IServiceProvider, IIngestionLedger>? ledger = null,
-        string revision = "1") where TPage : class
+        string revision = "1", CursorCommandMigration? migration = null) where TPage : class
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(address);
@@ -47,12 +47,12 @@ public static class CursorIngestionHosting
                     : new IngestionRecordIsolation<TRecord>(sp.GetRequiredService<IIngestionIssueStore>(), isolation);
                 if (run.Post is { } post)
                     return new(key, http, post, format, records, nextCursor, sink, progress,
-                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency, policy);
+                        (run as BackfillRun)?.Until, revision, run.MaxConcurrency, policy) { Migration = migration };
                 return run is BackfillRun backfill
                     ? new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        backfill.Until, revision, run.MaxConcurrency, policy)
+                        backfill.Until, revision, run.MaxConcurrency, policy) { Migration = migration }
                     : new(key, http, run.Path, format, records, nextCursor, sink, progress,
-                        revision, run.MaxConcurrency, policy);
+                        revision, run.MaxConcurrency, policy) { Migration = migration };
             }
             if (run is LiveRun live)
                 services.AddCursorIngestion(live.Every, Bind);

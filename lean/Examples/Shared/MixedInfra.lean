@@ -23,7 +23,7 @@ def mixedInfra : Infrastructure := { localInfra with
   placements := [
     store Order (.postgres database),
     store InventoryItem stockAccount
-      (partitionBy := .field (path% partition))
+      (partitionBy := fun item => item.partition)
       (independent := independentReads),
     store Reservation (.postgres database)] }
 
@@ -33,9 +33,9 @@ def partitioned (name : String) (inventoryKey : Storage.Partition InventoryItem.
     id := name
     resources := [.postgres database, stockAccount]
     placements := [
-      store Order (.postgres database) (partitionBy := .field (path% id)),
+      store Order (.postgres database) (partitionBy := fun order => order.id),
       store InventoryItem stockAccount (partitionBy := inventoryKey) (independent := independentReads),
       store Reservation (.postgres database)
-        (partitionBy := .pair (.field (path% partition)) (.field (path% id)))] }
+        (partitionBy := fun r => { scope := r.partition, id := r.id })] }
 
 end Benchmark

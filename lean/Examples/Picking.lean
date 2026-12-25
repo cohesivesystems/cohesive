@@ -19,9 +19,9 @@ def Stock := entitySchema "warehouse/stock" 1 {
 } identifiedBy key partitionedBy partition
 
 def tables := [
-  readTable Assignment "picking_assignment" [path% order_id],
-  readTable Line "picking_line" [path% id],
-  readTable Stock "picking_stock" [path% location, path% sku]]
+  readTable Assignment "picking_assignment" [fun a => a.order_id],
+  readTable Line "picking_line" [fun line => line.id],
+  readTable Stock "picking_stock" [fun stock => stock.location, fun stock => stock.sku]]
 
 def db := catalog [Assignment, Purchase, Line, Stock]
 def Site := shape { location : text }
@@ -83,12 +83,11 @@ def result := relation db fun p : Site => {
 
 def pickList := CatalogQuery.mk "warehouse/pick-list" 1 location% result
 
-def page : OrderedView pickList := {
-  collection := path% picks
-  descending? := some (path% priority)
-  orderBy := path% orderId
-  take? := some 50
-  columns := projection fun row => { orderId := row.orderId priority := row.priority }
+def page := orderedView pickList fun root => {
+  from p in root.picks
+  orderBy p.priority desc p.orderId asc
+  take 50
+  select { orderId := p.orderId, priority := p.priority }
 }
 
 def extend (base : Deployment) : Deployment :=

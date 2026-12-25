@@ -34,6 +34,10 @@ public static class InteractionEnvelopeJsonDiagnosticCodes
 /// <summary>Strict versioned JSON serialization and admission for canonical interaction envelopes.</summary>
 public static class InteractionEnvelopeJsonSerializer
 {
+    // Share only the closed wire contract. System.Text.Json freezes it on first use.
+    // Each check still serializes its own envelope, including all runtime evidence.
+    static readonly JsonSerializerOptions CanonicalOptions = CreateOptions();
+
     static readonly ExecutionIrSchemaCompatibilityDeclaration CurrentSchemaCompatibility =
         new([InteractionEnvelope.CurrentSchemaVersion]);
 
@@ -74,7 +78,7 @@ public static class InteractionEnvelopeJsonSerializer
     public static byte[] GetCanonicalBytes(InteractionEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(envelope);
-        return StrictDocumentJson.GetCanonicalBytes<InteractionEnvelope>(envelope, CreateOptions());
+        return StrictDocumentJson.GetCanonicalBytes<InteractionEnvelope>(envelope, CanonicalOptions);
     }
 
     /// <summary>Gets canonical UTF-8 JSON and its deterministic content fingerprint in one serialization pass.</summary>
@@ -90,7 +94,7 @@ public static class InteractionEnvelopeJsonSerializer
         out InteractionEnvelopeContentFingerprint fingerprint)
     {
         var bytes = GetCanonicalBytes(envelope);
-        fingerprint = Fingerprint(bytes);
+        fingerprint = FormatFingerprint(SHA256.HashData(bytes));
         return bytes;
     }
 
@@ -103,15 +107,13 @@ public static class InteractionEnvelopeJsonSerializer
     /// <exception cref="InvalidOperationException">The envelope has no canonical JSON encoding.</exception>
     public static InteractionEnvelopeContentFingerprint ComputeContentFingerprint(InteractionEnvelope envelope)
     {
-        _ = GetCanonicalBytes(envelope, out var fingerprint);
-        return fingerprint;
+        ArgumentNullException.ThrowIfNull(envelope);
+        var digest = StrictDocumentJson.ComputeCanonicalSha256<InteractionEnvelope>(envelope, CanonicalOptions);
+        return FormatFingerprint(digest);
     }
 
-    static InteractionEnvelopeContentFingerprint Fingerprint(ReadOnlySpan<byte> canonicalBytes)
-    {
-        var digest = SHA256.HashData(canonicalBytes);
-        return new($"sha256-v1:{Convert.ToHexStringLower(digest)}");
-    }
+    static InteractionEnvelopeContentFingerprint FormatFingerprint(ReadOnlySpan<byte> digest) =>
+        new($"sha256-v1:{Convert.ToHexStringLower(digest)}");
 
     /// <summary>Deserializes and contract-links a current-version interaction envelope.</summary>
     /// <param name="json">Persisted interaction-envelope JSON.</param>

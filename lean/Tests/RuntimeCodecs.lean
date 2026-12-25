@@ -33,6 +33,24 @@ private def vectors : Except String Json := do
     { method := "create" }, { method := "create", body? := some .null },
     ⟨"reserve", some "one", some "revision", some command⟩]
   for m in messages do roundTrip Message (toJson m)
+  let request (reply : Option Json) : Journal.Pending :=
+    .request "key" ⟨"req", 1⟩ {} "scope" "yes" "no" ⟨"receipt", 1⟩ reply
+  let plain := toJson (request none)
+  let layout := toJson [("distance", "integer")]
+  let pending := [plain, toJson (request (some layout))]
+  for effect in pending do roundTrip Journal.Pending effect
+  let others : List Journal.Pending := [
+    .event "key" ⟨"event", 1⟩ "receipt",
+    .signal "key" ⟨"signal", 1⟩ 10 true 100,
+    .child "key" ⟨"child", 1⟩ ⟨"contract", 1⟩ "receipt" "scope" "ok" "failed"]
+  for effect in others do roundTrip Journal.Pending (toJson effect)
+  let invalidPending := [
+    plain.setObjVal! "reply" .null, plain.setObjVal! "reply?" .null,
+    plain.setObjVal! "reply?" layout] ++
+    others.map (fun effect => (toJson effect).setObjVal! "reply" layout)
+  for effect in invalidPending do
+    if (fromJson? (α := Journal.Pending) effect).isOk then
+      throw s!"accepted malformed pending reply: {effect.compress}"
   let codes := [InputCode.required, .null, .type, .enum]
   let issues : Issues := ⟨[⟨"/lines/0/a~1b", .structural .required, "Supply a value."⟩], false⟩
   let lines : List (LineReply Json) := [
@@ -45,6 +63,12 @@ private def vectors : Except String Json := do
   let refs : Std.TreeMap String (Address String) :=
     .ofList [("sku", Address.mk "store/item" 7 "west" "λ")]
   let decision := Decision.mk true row [command] "Reserved" (some refs)
+  let delta := Delta.mk true (∅ : Object) [command] "Reserved" (some refs)
+  let layout : PreviewLayout := ⟨previewVersion,
+    [("item", .text), ("quantity", .integer), ("ok", .flag)],
+    [("sku", .cases ["λ", "μ"])], none, ["Reserved"], some true⟩
+  roundTrip PreviewLayout (toJson layout)
+  roundTrip (Delta Object (List Json) (Std.TreeMap String (Address String)) String) (toJson delta)
   let results : List (QueryResult Json) := [
     .rows [], .rows [toJson row, toJson row], .error (.semantic (.overflow "n")),
     .error (.semantic (.empty "min")), .error (.semantic (.cardinality "one" 2)),
@@ -52,7 +76,10 @@ private def vectors : Except String Json := do
   check "problem" (toJson lines[3])
   for result in results do check "query" (toJson result)
   return Json.mkObj [
-    ("inputs", toJson codes), ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
+    ("pending", toJson pending), ("invalidPending", toJson invalidPending),
+    ("inputs", toJson codes),
+    ("messages", toJson messages), ("lines", toJson lines), ("decision", toJson decision),
+    ("delta", toJson delta), ("layout", toJson layout),
     ("preview", toJson (Preview.mk row command)), ("validated", toJson (Validated.mk command)),
     ("rejection", toJson (Rejection.mk "Unavailable")), ("queries", toJson results),
     ("snapshot", toJson (Snapshot.mk row (Json.mkObj [("items", toJson [row])]))),

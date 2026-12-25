@@ -1,8 +1,8 @@
 //! HTTP over the same receipt authority used by direct calls and workflow
 //! steps. Direct commands get fresh occurrences. Workflow bindings retain
 //! admission identities and expose only the declared result projection.
-mod encoding;
 use super::{Action, Application, Json, Occurrence, PostgresApplication, Result, TaskError, json};
+use crate::host::encoding;
 use crate::{
     host::{
         http,
@@ -48,6 +48,29 @@ pub(super) fn check(app: &Application) -> Result<()> {
     Ok(())
 }
 
+// All catalog views enforce the response budget on the bytes actually sent.
+pub(super) fn view_reply(projected: Projected, max_bytes: u64, rev: &str) -> Response {
+    let too_large = || {
+        http::reply(
+            Status::UNPROCESSABLE_ENTITY,
+            json!({"code":"ReadResultTooLarge"}),
+            rev,
+        )
+    };
+    match projected {
+        Projected::Missing => http::not_found(rev),
+        Projected::TooLarge => too_large(),
+        Projected::Body(body) => {
+            let bytes = encoding::web(&body);
+            if bytes.len() as u64 > max_bytes {
+                too_large()
+            } else {
+                http::reply_bytes(Status::OK, bytes, rev)
+            }
+        }
+    }
+}
+
 impl PostgresApplication {
     /// Mount the application's declared HTTP routes as the fallback of an
     /// Axum service. Explicit host routes have priority. Verify the deployment
@@ -57,43 +80,44 @@ impl PostgresApplication {
     pub async fn http_router<S: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
     ) -> Result<Router<S>> {
-        if self.app.routes.iter().any(|r| r.admission().is_some()) {
+        if self.app.routes.iter().any(|r| r.admission().is_some())
+            || self
+                .deployment
+                .as_ref()
+                .is_some_and(|b| b.flows.iter().any(|f| f.key.is_none()))
+        {
             self.dispatcher
                 .get_or_try_init(|| super::admission::Dispatcher::start(self))
                 .await?;
         }
+        self.start_publications().await?;
         self.start_publication()?;
         self.start_backfill();
+        self.start_streams();
         Ok(Router::new().fallback(request).with_state(self.clone()))
     }
 
-    async fn view_response(&self, operation: usize, view: &View, key: String) -> Result<Response> {
+    async fn view_response(&self, route: &Route, view: &View, key: String) -> Result<Response> {
+        let operation = route.operation;
         let Action::Catalog(query) = &self.app.ops[operation].action else {
             return Err("expected catalog view".into());
         };
-        let rows = self
-            .acquire_rows(operation, query, view.arguments(key))
-            .await?;
-        let rev = &self.app.revision;
-        let too_large = || {
-            http::reply(
-                Status::UNPROCESSABLE_ENTITY,
-                json!({"code":"ReadResultTooLarge"}),
-                rev,
-            )
+        let projected = if let Some(target) = self
+            .cutover
+            .iter()
+            .find(|p| p.plan.endpoint.as_deref() == Some(route.name.as_str()))
+            && target.active()
+        {
+            let body = target.read(&key).await?;
+            view.validate_page(&body)?;
+            Projected::Body(body)
+        } else {
+            let rows = self
+                .acquire_rows(operation, query, crate::KeyedEvaluator::arguments(key))
+                .await?;
+            view.project(rows)?
         };
-        Ok(match view.project(rows)? {
-            Projected::Missing => http::not_found(rev),
-            Projected::TooLarge => too_large(),
-            Projected::Body(body) => {
-                let bytes = encoding::web(&body);
-                if bytes.len() as u64 > view.max_bytes {
-                    too_large()
-                } else {
-                    http::reply_bytes(Status::OK, bytes, rev)
-                }
-            }
-        })
+        Ok(view_reply(projected, view.max_bytes, &self.app.revision))
     }
 
     async fn dispatch_http(
@@ -174,7 +198,7 @@ impl PostgresApplication {
     }
 }
 
-fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
+pub(super) fn json_media(headers: &HeaderMap) -> std::result::Result<(), Reply> {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let media = values
         .next()
@@ -226,6 +250,102 @@ async fn request(
     headers: HeaderMap,
     bytes: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
+    if let Some(binding) = &host.deployment {
+        for route in &binding.grouped_reads {
+            if let Some(keys) = route.keys(uri.path()) {
+                if let Err(r) = http::check_revision(&binding.fingerprint, &headers) {
+                    return r;
+                }
+                if method != Method::GET {
+                    return http::method_not_allowed("GET", &binding.fingerprint);
+                }
+                match bytes {
+                    Err(e) => return http::failure(http::body_problem(e), &binding.fingerprint),
+                    Ok(body) if !body.is_empty() => {
+                        return http::failure(ProblemCode::UnexpectedBody, &binding.fingerprint);
+                    }
+                    _ => return route.respond(&host, &binding.fingerprint, keys).await,
+                }
+            }
+        }
+        for route in &binding.corrections {
+            if let Some(keys) = route.keys(uri.path()) {
+                return route
+                    .respond(
+                        &host,
+                        &binding.fingerprint,
+                        method,
+                        headers,
+                        bytes.map_err(http::body_problem),
+                        keys,
+                    )
+                    .await;
+            }
+        }
+    }
+    let publication = host
+        .cutover
+        .iter()
+        .find(|p| p.plan.control.as_deref() == Some(uri.path()));
+    if let Some(binding) = &host.deployment
+        && (binding.controls.contains_key(uri.path()) || publication.is_some())
+    {
+        let rev = &binding.fingerprint;
+        if let Err(response) = http::check_revision(rev, &headers) {
+            return response;
+        }
+        use super::changes::Control;
+        let control = binding.controls.get(uri.path()).copied();
+        let allow = match control {
+            None => "GET, POST",
+            Some(Control::Read(_)) => "GET",
+            Some(_) => "POST",
+        };
+        let (status, body) = match bytes {
+            Err(e) => (e.status(), Json::Null),
+            Ok(b) if !b.is_empty() => problem(ProblemCode::UnexpectedBody),
+            Ok(_) if control.is_some() && method.as_str() != allow => {
+                (Status::METHOD_NOT_ALLOWED, Json::Null)
+            }
+            Ok(_) if let Some(op) = control => match host.consumer_control(op).await {
+                Ok(body) => {
+                    let status = if matches!(op, Control::Replay(_)) {
+                        Status::ACCEPTED
+                    } else {
+                        Status::OK
+                    };
+                    return http::reply_bytes(status, body, rev);
+                }
+                Err(reason) => {
+                    eprintln!("stream control {} failed: {reason}", uri.path());
+                    problem(ProblemCode::RepositoryUnavailable)
+                }
+            },
+            Ok(_) if let Some(target) = publication => match method {
+                Method::GET => (
+                    Status::OK,
+                    json!({"state": if target.active() {"Active"} else {"Building"}}),
+                ),
+                Method::POST => match target.begin(&host).await {
+                    Ok(()) => (Status::ACCEPTED, Json::Null),
+                    Err(reason) => {
+                        eprintln!("page publication control failed: {reason}");
+                        problem(ProblemCode::RepositoryUnavailable)
+                    }
+                },
+                _ => (Status::METHOD_NOT_ALLOWED, Json::Null),
+            },
+            Ok(_) => problem(ProblemCode::RepositoryUnavailable),
+        };
+        let mut reply = http::reply(status, body, rev);
+        if status == Status::METHOD_NOT_ALLOWED {
+            reply.headers_mut().insert(
+                axum::http::header::ALLOW,
+                axum::http::HeaderValue::from_static(allow),
+            );
+        }
+        return reply;
+    }
     if let Some(plan) = host.backfill()
         && let Some((index, (_, batch))) = plan
             .paths
@@ -292,11 +412,14 @@ async fn request(
     };
     let rev = route.revision(&host.app);
     let (status, body) = match bytes {
-        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => problem(ProblemCode::BodyTooLarge),
-        Err(_) => problem(ProblemCode::UnreadableBody),
+        Err(e) => problem(http::body_problem(e)),
         Ok(bytes) if route.get && !bytes.is_empty() => problem(ProblemCode::UnexpectedBody),
+        Ok(_) if let HttpBinding::Lookup { index, .. } = route.binding => {
+            let lookup = &host.deployment.as_ref().expect("linked lookup").lookups[index];
+            return lookup.respond(&host, route.operation, &key, rev).await;
+        }
         Ok(_) if let HttpBinding::View(view) = &route.binding => {
-            match host.view_response(route.operation, view, key).await {
+            match host.view_response(route, view, key).await {
                 Ok(response) => return response,
                 Err(reason) => {
                     eprintln!("HTTP view {} failed: {reason}", route.name);

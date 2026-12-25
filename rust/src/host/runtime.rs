@@ -463,12 +463,7 @@ async fn request(
             Ok(value) => Some(value),
             Err(e) => return reply(detail(ProblemCode::MalformedRequest, e.to_string())),
         },
-        Err(e) if e.status() == Status::PAYLOAD_TOO_LARGE => {
-            return reply(problem(ProblemCode::BodyTooLarge));
-        }
-        Err(_) => {
-            return reply(problem(ProblemCode::UnreadableBody));
-        }
+        Err(e) => return reply(problem(http::body_problem(e))),
     };
     reply(
         live.dispatch(

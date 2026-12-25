@@ -1195,7 +1195,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     flow = new UnwindFlow(NextIdentity("compensate", structuralPath), SourceLocation(statement), statement);
                     return true;
                 }
-                if (scoped.TargetMethod.Name != "Effect" || !structuralPath.IsEmpty || Argument(scoped, "compensate") != null)
+                if (scoped.TargetMethod.Name is not ("Effect" or "Finish") || !structuralPath.IsEmpty || Argument(scoped, "compensate") != null)
                     return StatementFailure(statement, "bind a compensable receipt or finish with an unpaired scoped effect");
                 flow = new FinalEffectFlow(NextIdentity("effect", structuralPath), scoped, SourceLocation(statement), statement);
                 return true;
@@ -4058,7 +4058,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     break;
                 }
 
-                if (scope.Cancelled != null && step is FinalEffectFlow or AwaitMatchFlow
+                if (scope.Cancelled != null && step is FinalEffectFlow { Invocation.TargetMethod.Name: "Effect" } or AwaitMatchFlow
                     or ActionFlow { Kind: ActionKind.Timer or ActionKind.DurableCut }
                     or AwaitFlow { Kind: AwaitKind.PointRead or AwaitKind.Read or AwaitKind.Query })
                     return StatementFailure(step.Syntax, "a cancellable scope supports only paired Request effects and local decisions");
@@ -4172,7 +4172,8 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     return false;
                 correction = $", {receipt}, {undo}";
             }
-            builderStatements.Add($"var {step.Identity.Variable}_effect = __scope.Effect({step.Identity.Variable}, {protocol}, {payload}, {refused}{correction});");
+            var operation = invocation.TargetMethod.Name == "Finish" ? "Finish" : "Effect";
+            builderStatements.Add($"var {step.Identity.Variable}_effect = __scope.{operation}({step.Identity.Variable}, {protocol}, {payload}, {refused}{correction});");
             return true;
         }
 

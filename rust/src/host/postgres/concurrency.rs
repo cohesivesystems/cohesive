@@ -165,6 +165,10 @@ impl Step<'_> {
                 observed == expected
             }
         };
-        Ok(fenced && record(tx, req, &change.decision).await?)
+        if !fenced || !record(tx, req, &change.decision).await? {
+            return Ok(false);
+        }
+        self.db.append_events(tx, req, &change.decision).await?;
+        Ok(true)
     }
 }

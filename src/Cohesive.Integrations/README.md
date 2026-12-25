@@ -1080,6 +1080,207 @@ Each explicit invocation makes one attempt. Configure the provider client with r
 Cancellation before dispatch skips the call, and a lost reply propagates to the caller; the host decides
 whether a new proposal is appropriate. The surrounding service owns the declared response horizon.
 
+### Pin a destination at admission
+
+If two accounts accept the same key independently, sending a retry to a
+new default account could create a second reservation. Bind each account
+once. Select from trusted configuration for **new** admissions only.
+
+```csharp
+var providers = new RequestProviders<Intent, Receipt>(
+    ("North", "account1", reserve.BindIdempotentJson(north, "holds", "holds/by-key")),
+    ("South", "account2", reserve.BindIdempotentJson(south, "holds", "holds/by-key")));
+var destination = providers.Select(configuredProvider);
+var identity = destination.Pin(originalKey);
+```
+
+Save `identity` with the immutable intent in one create-if-absent write.
+The local format is `route1:<provider>:<connection>:<original key>`.
+Names use ASCII letters, digits, dots, underscores and hyphens. The key
+can contain colons. A migration from one known legacy provider must pin
+the original keys once, before dispatch resumes. Keep the entire value
+in the entity's request key field. Use `providers.ExecuteAsync(identity,
+input, ct)` or pass the catalog to `DeliverFrom` via
+`routes.Bind(effect, providers)`. Only the original key is transmitted.
+An absent destination stops recovery before any HTTP call.
+
+Provider and connection names are stable, case-sensitive identities
+assigned by the host. Keep old bindings through the recovery window.
+When adding a second account for the same provider use
+`providers.Select("North", "account2")` for new work. Never repoint
+an existing name to another account. The SDK cannot verify the remote
+account behind credentials or redirects. Disable automatic redirects.
+This binding consumes the host's authorized choice. It does not grant
+access, evaluate revocation or choose a fallback after a timeout.
+
+### Select by required services
+
+Build one policy per trusted permission scope. Offer order defines the default
+and fallbacks. For live admission each offer must resolve to a distinct bound account. An empty
+list denies all. The host supplies only authorized accounts and remains
+responsible for access checks.
+
+```csharp
+var policy = providers.Selection([
+    new("North", ["sealed"]),
+    new("South", ["sealed", "chilled"])
+]);
+var decision = policy.Choose(["chilled", "sealed"], preferred: "North");
+// South qualifies. North is missing "chilled".
+var identityForNewWork = decision.Destination?.Pin(originalKey);
+```
+
+Choose compares service names ordinally and ignores duplicates. The first
+permitted account of the preferred provider satisfying every requirement
+wins, otherwise the first qualifying account wins. Inspect
+`decision.Candidates` for the missing services per account without making
+network calls. If the destination is null, refuse a **new** admission.
+Resolve an existing intent before acting on a refusal. Recovery always uses
+the original pinned identity, even after a change to the policy.
+
+### Preview routing and subscriber eligibility
+
+For a preview without a provider catalog, supply the exact connection
+on each offer. Both forms of selection use the same eligibility rules.
+The standalone policy cannot verify a live binding, authorize an account
+or determine current availability. At admission use the bound catalog.
+
+```csharp
+RequestProviderOffer[] offers = [
+    new("North", ["sealed"], "primary"),
+    new("South", ["sealed", "chilled"], "backup")
+];
+var preview = new RequestProviderSelection(offers);
+var choice = preview.Choose(["sealed", "chilled"], preferred: "North");
+// South qualifies. North lacks chilled handling.
+```
+
+Use a bound scalar in a subscription when configuration supplies its
+value. The SDK lowers it once as a literal, so the same value and field
+produce the same fingerprint as a literal equality in `Where`. Omit the
+filter for an unrestricted field.
+
+```csharp
+var local = publish.Subscribe("regional", routed)
+    .WhereEquals(fact => fact.Site, configuredSite);
+var forecast = OfflineTransition.Prepare(publish.Transition);
+var proposed = forecast.Execute(before, input, new("preview"));
+var wouldMatch = proposed.Decision.Emissions.Any(local.Matches);
+```
+
+Call `Matches` on each staged emission from the subscription's source
+entity. It shares event revision, fingerprint, payload and predicate
+checks with `TryRead`. No message identity, envelope or transport is
+needed. Check grants separately. A matching proposal says nothing about
+commit, subscriber position, retries or receipt of a delivery.
+
+### Preview and publish the same field change
+
+Declare the watched field and event on the transition. The expression
+reads the original and final values, including any normalization.
+
+```csharp
+var assignment = assign.EmitWhenChanged(
+    order => order.Site, orders.Event<SiteChanged>(),
+    (before, after) => new SiteChanged(before.Site, after.Site));
+var move = assignment.Channel<SiteChanged>("site-changes");
+var regional = move.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
+var (result, change) = move.Execute(order, edit, new("review"));
+var wouldMatch = regional.MatchesPreview(change);
+```
+
+An owner-only edit can succeed while `change` is null. Rejections and
+edits that normalize to the original site also produce no proposal.
+The caller still checks authorization and the business outcome.
+Offline evaluation never assigns an emission ID or writes a cursor.
+
+For PostgreSQL, register the change after mapping the entity, then call
+`BindAsync`. The default validates existing tables. Use
+`PostgresSchemaInitialization.CreateIfMissing` to provision a new log.
+
+```csharp
+storage.UsePostgresOutbox(orders, move, tenant);
+```
+
+Use `await process.Transition(assignment, edit.Id, edit)` in the
+sequential atomic Process. Each accepted step that changes the field
+stages one event. A later failure rolls back every write and event.
+After commit, `persistence.Publications(move)` exposes the command store
+for history and subscription readers, including the same regional filter.
+Delivery requires a separately configured consumer.
+
+Chain `EmitWhenChanged` once per event identity. The returned transition
+retains its CLR type. The event contract, field and projection participate
+in its canonical fingerprint. Select each feed on the final transition.
+Supply the event ID when two facts share a payload type. Each named feed
+has a dedicated retained log with independent per-subject subscriber
+progress. Keep channel names stable. Changing a name, including moving
+from an unnamed log, creates a separate history and requires an explicit
+cutover if the old log contains work.
+
+Prepare a sequential atomic Process on existing rows with all feeds
+bound to the same authority and partition. Raw writes and unrelated
+transitions bypass the rule. The older `assign.WhenChanged(...)` form
+attaches one external projection to an unchanged transition reference
+and retains its original unnamed log through `PublishChanges`.
+For an existing emitting command, inspect
+its staged emissions directly.
+
+### Fall back only after an irrevocable refusal
+
+Some partners retain a negative decision as well as a receipt. Use this
+protocol only when a refusal permanently rules out accepting that key on
+the account, and lookup replays the exact outcome for the full recovery
+window. A 422 alone does not establish that guarantee.
+
+```csharp
+var request = reserve.Failure<Refusal>("unavailable");
+var accounts = new RequestProviders<Intent, ProviderDecision<Receipt, Refusal>>(
+    ("North", "one", request.BindIdempotentJson<Refusal>(north, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)),
+    ("South", "two", request.BindIdempotentJson<Refusal>(south, "holds", "holds/by-key",
+        "unavailable", HttpStatusCode.UnprocessableEntity)));
+var decision = accounts.Selection([new("North", []), new("South", [])]).Choose([]);
+var plan = decision.PinFallback(originalKey);
+var fallback = new RequestProviderFallback<Intent, Receipt, Refusal>(accounts,
+    (key, refusal) => refusal.Key == key && refusal.Code == "NotAccepted");
+```
+
+Persist the plan with the immutable intent before execution. Only the
+original key goes to each account. The selected account comes first, then
+the remaining eligible accounts in declaration order. No destination means
+there is no plan to pin. Existing single-account identities stay single.
+
+A lookup miss permits submission to the same account. Only a validated
+typed refusal permits a different account. A disconnect, timeout, unknown
+reply or missing binding interrupts the attempt. Keep the input, account
+namespaces, request contract and refusal predicate stable for retained work.
+
+`fallback.Describe(plan)` returns the canonical Process document. Every
+account has a Request node with the same input. Success returns immediately.
+A confirmed refusal follows its declared edge to another account or ends in
+failure on exhaustion. The wire key stays out of the graph.
+
+For durable delivery, bind the entity decision to the
+[PostgreSQL worker](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#checkpointing-provider-refusals).
+Store the winning identity with its receipt for subsequent work.
+
+```csharp
+routes.Bind(effect, fallback,
+    accepted: won => new Settlement(won.Receipt.Reference, won.Identity, false),
+    exhausted: _ => new Settlement("", "", true));
+```
+
+For another store, call `fallback.AdvanceAsync(plan, input, checkpoint, ct)`
+once per claim. Start with null. On `Continue`, commit its checkpoint under
+the current claim fence before claiming the next step. On `Complete`, commit
+the terminal decision and clear the checkpoint atomically. Treat checkpoints
+as private, trusted storage. The SDK checks the exact plan, Process fingerprint
+and path of refused nodes. It does not authenticate operator edits or persist
+the original response bodies. A crash before saving a refusal still requires
+the refusing account to replay it. The convenience `ExecuteAsync` keeps
+progress only for the lifetime of the call and starts over on each retry.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
@@ -1178,3 +1379,119 @@ An existing cursor adopts the mapping on its first successful advance.
 Subsequent polls and advances reject changed or removed mappings. Keep one
 owner per address. Use a fresh flow and explicit backfill for changes to
 the meaning of those fields, which the field names alone cannot detect.
+
+### Change the command behind a cursor feed
+
+Save the old prepared command's `Document.Reference` before deploying the new revision.
+Supply that exact reference from a trusted release artifact, never from a failing checkpoint.
+
+```csharp
+var change = new CursorCommandMigration(previousCommand, new("3"));
+// Pass migration: change to AddCursorFeed, or set Migration = change
+// on a typed HttpCursorIngestion instance.
+```
+
+The binding must name the same Process and the specified new revision. A mismatched
+checkpoint must match the old protocol reconstructed by replacing just the command
+reference. The host appends a fenced migration receipt before source I/O, preserving
+the address, exact cursor (including expiry or exhaustion) and any pinned isolation
+policy. The ledger revision increases by one without counting a page. Earlier receipts
+remain replayable. New and already upgraded feeds skip the append. Without opt-in,
+a changed definition still fails closed.
+
+Drain old workers first. A stale checkpoint cannot advance, but in-flight external
+work cannot be recalled. Keep the same source, endpoint, cursor semantics and record
+mapping, and ensure the successor tolerates replay of the last unconfirmed page.
+The SDK checks recorded protocol identities, not the meaning of CLR delegates or
+physical endpoint configuration. A legacy feed without isolation may still adopt
+a policy on its next page. Do not use this to reset progress or switch sources.
+
+If an additive wire change also changes the page type, export both compiled
+`IngestionDefinition` values for each affected feed. After verifying compatibility
+with recorded cursors and historical payloads, opt in per pair:
+
+```csharp
+var change = new CursorCommandMigration(previousCommand, new("3"))
+{
+    Pages = [CursorPageUpgrade.Between(oldLive, live), CursorPageUpgrade.Between(oldArchive, archive)]
+};
+```
+
+This permits only the named changes to acquisition and publication fingerprints.
+The ledger reconstructs the previous protocol, including request identities,
+settlement, checkpoint, outcome classification, POST parameters and termination.
+It retains the selected pair with the migration. A pair is an operator assertion
+of compatibility. The SDK does not infer wire compatibility from two CLR types.
+
+### Inspect coverage of a cursor feed
+
+A cursor records which page committed. That page can include an isolated
+failure, and a later page can contain a retry. To report coverage, supply
+a trusted, bounded dispatch manifest in page order. Include dispatches
+that the consumer has yet to receive. Prepare it once per authorized flow,
+source, destination and partition. Refresh it when the source announces
+new work.
+
+```csharp
+var address = new IngestionLedgerAddress("live", "catalog", "search", "west");
+var manifest = new CursorCoverage(address, "catalog/v1", [
+    new("next+2", [new("a", 1, 100), new("b", 1, 110), new("c", 1, 120)]),
+    new("next+1", [new("b", 1, 150)])]);
+
+// Resolve ICursorCoverageReader from the host or use new CursorCoverageReader(ledger, issues).
+var report = await reader.ReadAsync(manifest, DateTimeOffset.FromUnixTimeSeconds(160), ct);
+```
+
+At the first cursor, an open issue for b leaves three processed, two
+covered and a contiguous prefix of one. Lag is 50 seconds. Once b is
+corrected, the retry keeps the same position and original dispatch time.
+The report observes the stored resolution. It never fetches a source
+page, retries work, changes a receipt or emits an acknowledgement.
+
+Cursor equality is ordinal. Ledger revision counts can include migrations.
+An absent checkpoint yields zero processed. A committed null cursor
+requires a final page marked with a null continuation. An unmatched
+cursor or format returns a null report so callers can report unavailable
+coverage. Storage errors propagate. Coverage depends on the accuracy of
+the complete manifest and on the publisher's issue recording. It does
+not prove physical destination integrity or include undisclosed work.
+
+The portable reader makes one sequential issue lookup per processed
+revision. Use it at stable boundaries with small manifests. For offline
+inspection, supply a checkpoint and all its issue evidence to
+`manifest.Evaluate(entry, issues, asOf)`. Reports compare issues by value
+in first-dispatch order, including their ages.
+
+Both built-in readers reject an `asOf` earlier than any revision's first
+dispatch before they access storage. Later retries leave that boundary
+unchanged. The instant determines ages. To reproduce past coverage,
+retain the matching dispatch, progress and issue evidence. Authorize
+access before resolving a manifest.
+
+### Require a route before publishing a change
+
+Use a reaction when an event implies mandatory work. For example, a change
+of destination must have a carrier, and a second change must wait until
+the first transfer succeeds.
+
+```csharp
+var policy = Reaction.Exclusive(routes,
+    (Move e, Route r) => e.Account == r.Account && e.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = changes.Subscribe("transfer").StartDurable(process, gateway.Requests,
+    admission: policy, required: orders, key: e => e.OrderId,
+    input: (id, e, order, route) => new Transfer(e.OrderId, route.Provider, order.Units));
+```
+
+The same policy can serve several subscriptions. Each retains its own claims.
+The symbolic join accepts conjunctions of field equalities. Use immutable,
+non-secret JSON records and unique non-null route keys. A subscription filter
+skips work. A selected event with no route rejects the entire source transaction.
+The optional required row is read at first durable start. Recovery reuses the
+committed input. Use the overload without a row when the fact is sufficient.
+
+`policy.TryResolve(fact, out var route)` previews routing without consulting
+claims. Use `RequireExclusiveAdmission` on a regular durable subscription
+when all selected facts are eligible. The
+[PostgreSQL binding](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#reserve-the-subject-at-publication)
+must register the same subscription for publication and activation.

@@ -256,6 +256,10 @@ internal static class WorkspaceExplanation
         yield return "After source commit deliver complete before/after images (null for absent). Use distinct keys from both images, including old and new owners on moves. Refresh every matching root.";
         foreach (var operation in data.Publications)
             yield return $"{operation.Operation}: {operation.TransactionOwner} owns {operation.Isolation} transaction";
+        if (data.Publications.FirstOrDefault(p => p.Operation == "ApplyAsync")?.OrderedCacheRoots is int roots)
+            yield return $"ApplyAsync requires source order across all inputs. LRU capacity is {roots} roots per worker.";
+        else if (data.Publications.Any(p => p.Operation == "ApplyOrderedAsync"))
+            yield return "ApplyOrderedAsync requires complete source-ordered changes across inputs. Use ApplyAsync for invalidations.";
         yield return "One ApplyAsync call publishes all affected pages atomically. Separate calls commit independently. Caller must roll back a failed ApplyInTransactionAsync.";
         yield return "Source writes, external reads and wrapper behavior are outside this guarantee.";
         if (data.Dependencies.Any(d => !d.SourceLookup))

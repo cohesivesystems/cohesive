@@ -53,6 +53,8 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new ArgumentException("The entity must belong to this persistence registration.", nameof(entity));
+        if (PublicationFor(transition) is not null)
+            throw new NotSupportedException("Execute this publishing transition through its atomic Process.");
         var history = HistoryFor(entity.Definition.StateShape.QualifiedId);
         var plan = PrepareLocalPlan(entity.Definition, transition, allowReceiptRegistration,
             recorded: allowReceiptRegistration ? null : history as PostgresEntityEvents);
@@ -159,8 +161,8 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         if (applied is not { } result) return null;
         if (result.Write is { } write)
             await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
-        var state = result.State.Deserialize<TEntity>()!;
-        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>()!;
+        var state = result.State.Deserialize<TEntity>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
+        var outcome = (result.Decision.Outcome?.Value ?? throw new InvalidOperationException("Missing transition outcome.")).Deserialize<TOutcome>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!;
         return new(state, outcome, result.Decision.Kind);
     }
 }

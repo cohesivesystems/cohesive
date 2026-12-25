@@ -18,7 +18,7 @@ private def expected : List Witness := [
 -- Avoid normalizing every transition payload when deployment checks only
 -- the workflow's transaction requirements.
 attribute [local cbv_opaque] fulfill
-@[local cbv_eval] private theorem noScopes : fulfill.isolations = [] := by rfl
+@[local cbv_eval] private theorem noScopes : fulfill.isolationSites = [] := by rfl
 @[local cbv_eval] private theorem lifetime : fulfill.durability = .optional := by rfl
 @[local cbv_eval] private theorem attempts : fulfill.recovery = .ephemeral := by rfl
 

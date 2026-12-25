@@ -46,6 +46,16 @@ private def measure : Catalog.Measure r a g k → Lower (Measure k)
 
 private def tree : Catalog.Plan db a r → Lower (Node a r)
   | .scan root _ => pure (.scan ⟨root.id, root.revision⟩)
+  | .sumOver name input value byKey order _ => do
+    if name.isEmpty then throw "empty window label"
+    match Catalog.checkWindow byKey order with
+    | .error err => throw err
+    | .ok _ => pure ()
+    return .sumOver name (← tree input) value.segments (Catalog.orderColumns byKey) (Catalog.orderColumns order)
+  | .join (out := out) left right test matched fallback => do
+    checkNames out
+    return .join (← tree left) (← tree right) (← term test) (← projection column matched)
+      (← fallback.mapM (projection column))
   | .page input p => do
     let spec ← match p.resolve with
       | .ok spec => pure spec

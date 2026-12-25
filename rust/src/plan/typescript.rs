@@ -1,7 +1,7 @@
 //! Project the checked model into a pinned browser client.
 use super::{Body, Check, Expr, Kind, Plan, Shape, Value, transitions::Emission, validation};
 
-const MAX_SAFE: u64 = (1 << 53) - 1;
+pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 
 // Deliberately conservative. Only unconditional conjunctions of literal bounds
 // constrain every admitted snapshot. A disjunction or a guard is insufficient.
@@ -62,7 +62,7 @@ fn check_events(body: &Body<usize>) -> Check<()> {
                             "event.{name}: literal exceeds safe JavaScript integers"
                         ));
                     }
-                    Expr::Add(..) | Expr::Sub(..) => {
+                    Expr::ScaleBy(..) | Expr::Add(..) | Expr::Sub(..) => {
                         return Err(format!(
                             "event.{name}: derived integer requires safe JavaScript range evidence"
                         ));
@@ -255,7 +255,7 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
-fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
+pub(super) fn field_type(k: &Kind, inline: Option<&super::Catalog>) -> String {
     match k {
         Kind::Flag => "boolean".to_owned(),
         Kind::Integer => "number".to_owned(),

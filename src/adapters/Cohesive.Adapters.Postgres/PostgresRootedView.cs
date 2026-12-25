@@ -135,7 +135,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         keyColumn = rootKey;
         routes = CompileRoutes(relation.Plan.InputContract.Traversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries };
+            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries, ChangeSource = ChangeSource };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
@@ -475,12 +475,15 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// <exception cref="ArgumentException">A change shape does not identify exactly one input.</exception>
     /// <exception cref="InvalidOperationException">A route lacks a unique identity.</exception>
     public JsonElement[] ExportInspection() => relation.ExportMaintenance(view, sourceQueries.ContainsKey,
-        [new(nameof(ApplyAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString()),
+        [new(nameof(ApplyAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString(),
+            ChangeSource.MaxCachedRoots > 0 ? ChangeSource.MaxCachedRoots : null),
+         new(nameof(ApplyOrderedAsync), "adapter", System.Data.IsolationLevel.ReadCommitted.ToString()),
          new(nameof(ApplyInTransactionAsync), "caller", System.Data.IsolationLevel.ReadCommitted.ToString())]);
 
     /// <summary>Atomically refresh the published view and record lookup invalidations for any private build.
     /// Deliver changes through the published revision after source commit. Retry failures before acknowledging.
-    /// One change per view can run at a time, including provider reads and all affected pages.</summary>
+    /// One change per view can run at a time, including provider reads and all affected pages.
+    /// With an ordered ChangeSource, supply complete images in order across all inputs.</summary>
     /// <typeparam name="T">The root or traversal input type.</typeparam>
     /// <param name="before">Committed previous image, or null for an insert.</param>
     /// <param name="after">Committed new image, or null for a delete.</param>
@@ -491,6 +494,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        if (ChangeSource.MaxCachedRoots > 0)
+            return await ApplyOrderedAsync(before, after, ct);
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyInTransactionAsync(transaction, before, after, ct);
         await transaction.CommitAsync(ct);
@@ -509,8 +514,12 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// <exception cref="InvalidOperationException">No generation has been published.</exception>
     /// <exception cref="ArgumentException">The transaction belongs to another connection or uses another isolation level.</exception>
     /// <exception cref="RootedViewRevisionChangedException">Rebind to the published revision and retry the delivery.</exception>
-    public async Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
+    public Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
         CancellationToken ct = default) where T : class
+        => ApplyCore(transaction, before, after, null, ct);
+
+    async Task<long> ApplyCore<T>(NpgsqlTransaction transaction, T? before, T? after,
+        OrderedDelivery? delivery, CancellationToken ct) where T : class
     {
         ArgumentNullException.ThrowIfNull(transaction);
         if (transaction.Connection != sql || transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted)
@@ -522,13 +531,15 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
-        var publication = await LockPublicationAsync(transaction, edge, ct);
-        return await ApplyKeysAsync(publication, edge, keys, owner => relation.LookupKeys(before, after, owner), ct);
+        var publication = await LockPublicationAsync(transaction, edge, ct, delivery);
+        if (edge is not null && delivery is not null && before is not null && after is not null && keys.Length == 1)
+            delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
+        return await ApplyKeysAsync(publication, edge, keys, owner => relation.LookupKeys(before, after, owner), ct, delivery);
     }
 
     // The transaction holds the gate across every delivery in this page.
     async Task<(Guid Generation, Guid? Building, LookupRoute? Candidate)> LockPublicationAsync(
-        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct)
+        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct, OrderedDelivery? delivery = null)
     {
         // Keep separate READ COMMITTED statements so a queued writer takes its
         // generation snapshot after the lock is granted, even in a single batch.
@@ -536,7 +547,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         Add(current, WriteGateSql, writeLock);
         Add(current, $"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
-                   build.lookup_routes ->> $2::text
+                   build.lookup_routes ->> $2::text{(delivery is null ? "" : ", pg_current_xact_id()::text::bigint")}
             from {store}.cohesive_root_generations live
             left join {store}.cohesive_root_generations build on build.name=live.name and build.last_root is not null
             where live.name=$1 and live.last_root is null
@@ -552,6 +563,11 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             if (published != revision)
                 throw new RootedViewRevisionChangedException(view, revision, published);
             generation = reader.GetGuid(0);
+            if (delivery is not null)
+            {
+                delivery.Generation = generation;
+                delivery.Transaction = reader.GetInt64(5);
+            }
             building = reader.IsDBNull(2) ? null : reader.GetGuid(2);
             // A resumed v2 build has no metadata until its first v3 registration. Retain
             // the old invalidation so optimistic replay can repair it outside the gate.
@@ -568,7 +584,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     }
 
     async Task<long> ApplyKeysAsync((Guid Generation, Guid? Building, LookupRoute? Candidate) publication,
-        RelationQueryTraversalInputContract? edge, string[] keys, Func<FieldPath?, string[]> replayKeys, CancellationToken ct)
+        RelationQueryTraversalInputContract? edge, string[] keys, Func<FieldPath?, string[]> replayKeys, CancellationToken ct,
+        OrderedDelivery? delivery = null)
     {
         var (generation, building, candidateRoute) = publication;
         if (building is Guid target && candidateRoute != null)
@@ -591,7 +608,9 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             count = keys.Length;
         }
         else
-            count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct);
+        {
+            count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct, delivery);
+        }
         return count;
     }
 
@@ -721,7 +740,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
                 """;
     }
 
-    async Task<long> Refresh(Guid generation, string input, string[] keys, WriteMode mode, CancellationToken ct)
+    async Task<long> Refresh(Guid generation, string input, string[] keys, WriteMode mode, CancellationToken ct,
+        OrderedDelivery? delivery = null)
     {
         long count = 0;
         var cursor = "";
@@ -741,13 +761,22 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             }
             if (ids.Count == 0)
                 return count;
-            await Replace(generation, ids, mode, ct);
+            if (delivery is not null && ids.Count == 1)
+                await RefreshOrdered(generation, ids[0], delivery, ct);
+            else
+                await Replace(generation, ids, mode, ct);
             cursor = ids[^1];
             count += ids.Count;
         }
     }
 
     async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
+    {
+        var roots = await ReadRoots(ids, ct);
+        await ReplacePage(generation, ids, roots, mode, ct);
+    }
+
+    async Task<List<TRoot>> ReadRoots(List<string> ids, CancellationToken ct)
     {
         var roots = new List<TRoot>();
         await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
@@ -756,12 +785,18 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             while (await reader.ReadAsync(ct))
                 roots.Add(read(reader));
         }
-        await ReplacePage(generation, ids, roots, mode, ct);
+        return roots;
     }
 
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
         var page = await relation.ReadPageAsync(roots, sources, limits, retainDependency, ct);
+        await PersistPage(generation, ids, mode, page, ct);
+    }
+
+    async Task PersistPage(Guid generation, List<string> ids, WriteMode mode, RootedPage<TDocument> page,
+        CancellationToken ct)
+    {
         var present = page.RootIds.ToHashSet(StringComparer.Ordinal);
         if (!present.IsSubsetOf(ids.ToHashSet(StringComparer.Ordinal)))
             throw new InvalidOperationException("Root reader returned unrelated identities.");

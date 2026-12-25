@@ -13,6 +13,16 @@ public static class PostgresIngestionHosting
     {
         services.TryAddSingleton<IIngestionLedger, PostgresIngestionLedger>();
         services.TryAddSingleton<IIngestionIssueStore, PostgresIngestionIssueStore>();
+        services.TryAddSingleton<ICursorCoverageReader>(sp =>
+        {
+            var ledger = sp.GetRequiredService<IIngestionLedger>();
+            var issues = sp.GetRequiredService<IIngestionIssueStore>();
+            // Never bypass explicitly configured stores to read an unrelated default database.
+            return ledger is PostgresIngestionLedger progress && issues is PostgresIngestionIssueStore isolated
+                && ReferenceEquals(progress.Database, isolated.Database)
+                ? new PostgresCursorCoverageReader(progress.Database)
+                : new CursorCoverageReader(ledger, issues);
+        });
         return services;
     }
 
