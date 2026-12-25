@@ -507,27 +507,30 @@ image schema or retention window.
 
 ### Rooted subscriptions
 
-For a two-input relation over loads and stops, bind the same PostgreSQL table
-feeds used to compile the plan. Each table feed has a physical input in its
-own placement. The dictionary links it to the logical feed in the plan.
+Declare the runtime feeds once on the bound view. The PostgreSQL logical
+replication feeds expose retained starts and explicit settlement. The
+[MongoDB adapter](../adapters/Cohesive.Adapters.MongoDB/README.md) supplies
+a current resumable cut and requires no acknowledgement.
 
 ```csharp
-var plan = Materialization.Synchronize(new("routes"), relation)
-    .From<Load>(new("loads"), roots.Descriptor, maximumItems: 32, maximumBytes: 1_000_000)
-    .From<Stop>(new("stops"), children.Descriptor, maximumItems: 32, maximumBytes: 1_000_000)
-    .Compile().Artifact ?? throw new InvalidOperationException("Inspect compilation diagnostics.");
-var subscription = view.Subscribe(plan,
-    new Dictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding>
-    {
-        [new("loads")] = new(roots.Scope.Input, roots.Scope, roots),
-        [new("stops")] = new(children.Scope.Input, children.Scope, children)
-    });
+var facilitiesFeed = await MongoChangeFeed<Facility>.OpenAsync(
+    facilities, f => f.Id, positionKey, ct);
+var sync = view.Synchronize()
+    .From<Load>(new("loads"), roots, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Stop>(new("stops"), children, maximumItems: 32, maximumBytes: 1_000_000)
+    .From<Facility>(new("facilities"), facilitiesFeed, maximumItems: 16, maximumBytes: 1_000_000);
 
+var subscription = view.Subscribe(sync);
 await view.InitializeAsync(ct);
 await subscription.ProvisionAsync(ct);
 await view.BackfillAsync(ct);
 var refreshed = await subscription.PollAsync(ct);
 ```
+
+Call `sync.Compile()` to inspect the plan and diagnostics without opening
+a cursor. Runtime feeds stay on the builder. Subscription snapshots the
+bindings. Descriptor-only declarations still support offline compilation
+and require explicit feeds at bind time.
 
 Reserve a dedicated view connection and a single consumer per partition. The
 caller owns the feeds and connection. Before initial backfill, provisioning

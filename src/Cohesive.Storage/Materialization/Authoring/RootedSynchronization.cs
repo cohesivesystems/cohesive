@@ -69,6 +69,11 @@ public sealed class RootedSynchronizationPlan
 /// <typeparam name="TResult">Nested result type of the rooted relation.</typeparam>
 public sealed class RootedSynchronizationBuilder<TResult> where TResult : class
 {
+    readonly Dictionary<MaterializationChangeFeedId, IRootedChangeFeed> feeds = [];
+
+    /// <summary>Borrowed runtime sources registered alongside descriptors. Excluded from the compiled plan.</summary>
+    public IReadOnlyDictionary<MaterializationChangeFeedId, IRootedChangeFeed> Feeds => feeds.AsReadOnly();
+
     readonly MaterializationId id;
     readonly RootedRelation<TResult> relation;
     readonly Dictionary<RelationQueryInputId, (RootedSynchronizationInput Input, DocumentValidationResult Validation)> inputs = [];
@@ -85,7 +90,28 @@ public sealed class RootedSynchronizationBuilder<TResult> where TResult : class
         this.relation = relation;
     }
 
-    /// <summary>Assigns a distinct retained feed and its provider capability snapshot to a relation input.</summary>
+    /// <summary>Assigns a distinct runtime feed and its provider capability snapshot to a relation input.</summary>
+    /// <typeparam name="T">Root or traversed image type declared by the relation.</typeparam>
+    /// <param name="feed">Stable identity unique within this materialization.</param>
+    /// <param name="source">Borrowed feed. Only its descriptor contributes to the compiled plan.</param>
+    /// <param name="maximumItems">Positive requested change count per page.</param>
+    /// <param name="maximumBytes">Positive requested encoded page size in bytes. Transaction limits remain separate.</param>
+    /// <returns>This builder for additional bindings.</returns>
+    /// <exception cref="ArgumentException">Unknown or ambiguous type, duplicate input or feed, invalid identity, or null source.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A requested page bound is outside the supported positive range.</exception>
+    /// <exception cref="InvalidOperationException">The input has no unambiguous string identity.</exception>
+    public RootedSynchronizationBuilder<TResult> From<T>(MaterializationChangeFeedId feed,
+        IRootedChangeFeed source, int maximumItems, long maximumBytes) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (source.Scope.Shape != relation.ChangeRoute<T>().Shape)
+            throw new ArgumentException("The feed shape must match the relation input.", nameof(source));
+        From<T>(feed, source.Descriptor, maximumItems, maximumBytes);
+        feeds.Add(feed, source);
+        return this;
+    }
+
+    /// <summary>Assigns a distinct logical feed and its provider capability snapshot to a relation input.</summary>
     /// <typeparam name="T">Root or traversed image type declared by the relation.</typeparam>
     /// <param name="feed">Stable identity unique within this materialization.</param>
     /// <param name="source">Provider descriptor for this feed. Only its identities and selected evidence survive.</param>

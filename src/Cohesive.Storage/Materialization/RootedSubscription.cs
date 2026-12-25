@@ -4,6 +4,13 @@ using Cohesive.Relations.Serialization;
 
 namespace Cohesive.Storage.Materialization;
 
+/// <summary>A positioned source bound to one exact physical change stream.</summary>
+public interface IRootedChangeFeed : IMaterializationPositionedChangeSource
+{
+    /// <summary>Physical placement and ordering scope shared by all positions in this feed.</summary>
+    MaterializationSourceScope Scope { get; }
+}
+
 /// <summary>One committed application boundary for a serial rooted feed with no outstanding partial page.</summary>
 /// <param name="Id">Write-once identity used for conditional replacement and settlement replay.</param>
 /// <param name="Position">Opaque exclusive boundary, including the exact physical scope.</param>
@@ -49,7 +56,7 @@ public sealed class RootedSubscription
     /// <param name="target">Checkpoint target for this exact view and revision.</param>
     /// <exception cref="ArgumentException">Missing, extra or incompatible runtime bindings.</exception>
     public RootedSubscription(RootedSynchronizationPlan plan,
-        IReadOnlyDictionary<MaterializationChangeFeedId, MaterializationPartitionSourceBinding> sources,
+        IReadOnlyDictionary<MaterializationChangeFeedId, IRootedChangeFeed> sources,
         IRootedCheckpointTarget target)
     {
         ArgumentNullException.ThrowIfNull(plan);
@@ -113,23 +120,23 @@ public sealed class RootedSubscription
     sealed class Feed
     {
         internal readonly RootedSynchronizationInput Input;
-        readonly MaterializationPartitionSourceBinding binding;
+        readonly IRootedChangeFeed binding;
         readonly IMaterializationSettlingSource? settlement;
         readonly IMaterializationRetainedChangeSource? retained;
         readonly int items;
         readonly long bytes;
         readonly long maximumDeliveries;
 
-        internal Feed(RootedSynchronizationInput input, MaterializationPartitionSourceBinding binding)
+        internal Feed(RootedSynchronizationInput input, IRootedChangeFeed binding)
         {
             Input = input;
             this.binding = binding ?? throw new ArgumentNullException(nameof(binding));
-            var descriptor = binding.Source.Descriptor;
+            var descriptor = binding.Descriptor;
             var profile = descriptor.CapabilityProfile;
             var delivery = input.Decisions.Single(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceChangeDelivery);
             var matched = RootedSynchronizationInput.Match(input.Route.Input, delivery.Requirement, profile);
             var options = RelationQueryJsonSerializer.CreateOptions();
-            if (input.Source != descriptor.Source || input.Domain != descriptor.ExecutionDomain
+            if (binding.Scope.Source != descriptor.Source || input.Source != descriptor.Source || input.Domain != descriptor.ExecutionDomain
                 || input.Route.Shape != binding.Scope.Shape || input.Profile != profile.Id || !matched.IsSatisfied
                 || !StrictDocumentJson.GetCanonicalBytes(input, options).AsSpan()
                     .SequenceEqual(StrictDocumentJson.GetCanonicalBytes(input with { Decisions = matched.Decisions }, options)))
@@ -143,15 +150,15 @@ public sealed class RootedSubscription
                 ? items - 1L + evidence.OperatingLimits.Single(l => l.Kind == MaterializationLimitKind.TransactionItems).Maximum
                 : items;
             if (evidence.Guarantees.Contains(MaterializationGuaranteeKind.RetainedHistoryStart))
-                retained = binding.Source as IMaterializationRetainedChangeSource
+                retained = binding as IMaterializationRetainedChangeSource
                     ?? throw new ArgumentException($"Feed '{input.Feed}' lacks retained capture.", nameof(binding));
             if (input.Decisions.Any(d => d.Requirement.Capability == MaterializationCapabilityKind.SourceSettlement))
-                settlement = binding.Source as IMaterializationSettlingSource
+                settlement = binding as IMaterializationSettlingSource
                     ?? throw new ArgumentException($"Feed '{input.Feed}' lacks settlement.", nameof(binding));
         }
 
         internal ValueTask<MaterializationSourcePosition> CaptureAsync(OperationContext context) =>
-            retained is null ? binding.Source.CaptureCurrentPositionAsync(context, binding.Scope)
+            retained is null ? binding.CaptureCurrentPositionAsync(context, binding.Scope)
                 : retained.CaptureRetainedStartPositionAsync(context, binding.Scope);
 
         internal void Validate(RootedCheckpoint saved)
@@ -177,7 +184,7 @@ public sealed class RootedSubscription
         internal async Task<long> PollAsync(IRootedCheckpointTarget target, RootedCheckpoint saved, OperationContext context)
         {
             await SettleAsync(saved, context);
-            var page = await binding.Source.ReadChangesAsync(context, new(binding.Scope, saved.Position, items, bytes));
+            var page = await binding.ReadChangesAsync(context, new(binding.Scope, saved.Position, items, bytes));
             if (page.ThroughPosition == saved.Position)
             {
                 if (!page.Deliveries.IsEmpty || page.State != MaterializationChangePageState.CaughtUp)

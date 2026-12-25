@@ -9,6 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="../../../src/adapters/Cohesive.Adapters.Postgres/Cohesive.Adapters.Postgres.csproj" />
     <PackageReference Include="Npgsql" Version="10.0.3" />
-    <PackageReference Include="MongoDB.Driver" Version="3.14.1" />
+    <ProjectReference Include="../../../src/adapters/Cohesive.Adapters.MongoDB/Cohesive.Adapters.MongoDB.csproj" />
   </ItemGroup>
 </Project>
