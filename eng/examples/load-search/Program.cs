@@ -1,3 +1,4 @@
+using Cohesive.Adapters.MongoDB;
 using System.Security.Cryptography;
 using Npgsql.Replication;
 using Cohesive.Adapters.Postgres;
@@ -119,6 +120,9 @@ await using (var replay = new FacilitySync(sql, facilities, operators).FollowAsy
 foreach (var id in new[] { "a", "b", "c" })
     Check((await view.GetAsync(id, ct))!.Stops.Single().Name == "Renamed");
 await facilities.InsertOneAsync(new("missing", "New"), cancellationToken: ct);
+var lookup = facilities.Database.ById<Facility>(facilities.CollectionNamespace.CollectionName);
+Check((await lookup(["f", "missing"], 1, ct)).Length == 1);
+Check((await lookup(["f", "missing"], 2, ct)).Length == 2);
 
 // Pull individual receipts to isolate each recovery boundary.
 // Stream faults surface directly at the read that requested the change.

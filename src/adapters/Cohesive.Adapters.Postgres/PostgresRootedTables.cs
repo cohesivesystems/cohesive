@@ -47,6 +47,11 @@ public static class PostgresRootedView
     public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
         Expression<Func<T, string>> key, RootedPageLimits limits, string schema = "public") where T : class =>
         new(sql, table, key ?? throw new ArgumentNullException(nameof(key)), limits, schema);
+
+    /// <summary>Infer the unique C-collated text root column from the relation when opening the view.</summary>
+    public static PostgresRootedTables<T> For<T>(NpgsqlConnection sql, string table,
+        RootedPageLimits limits, string schema = "public") where T : class =>
+        new(sql, table, null, limits, schema);
 }
 
 /// <summary>Single-use binding for one view. Record constructor parameters map by CLR property name.

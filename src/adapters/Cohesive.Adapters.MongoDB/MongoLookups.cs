@@ -12,22 +12,34 @@ public static class MongoLookups
         this IMongoDatabase database, string collection, Expression<Func<T, string>> key) where T : class
     {
         ArgumentNullException.ThrowIfNull(key);
-        return Reader<T>(database, collection, ids => Builders<T>.Filter.In(key, ids));
+        return Reader(Collection<T>(database, collection), ids => Builders<T>.Filter.In(key, ids));
     }
 
     /// <summary>Look up documents by string _id. The caller supplies the full take including
     /// the overflow row, so an incomplete lookup can be rejected by the page reader.</summary>
     public static Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> ById<T>(
         this IMongoDatabase database, string collection) where T : class
-        => Reader<T>(database, collection, ids => Builders<T>.Filter.In("_id", ids));
+        => Reader(Collection<T>(database, collection), ids => Builders<T>.Filter.In("_id", ids));
 
-    static Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> Reader<T>(
-        IMongoDatabase database, string collection, Func<IReadOnlyList<string>, FilterDefinition<T>> filter)
-        where T : class
+    /// <summary>Read by string _id using an existing collection and its configured serializer.</summary>
+    /// <typeparam name="T">The document type.</typeparam>
+    /// <param name="collection">Borrowed typed collection.</param>
+    /// <returns>A bounded reader that includes the caller's overflow allowance.</returns>
+    public static Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> ById<T>(
+        this IMongoCollection<T> collection) where T : class
+        => Reader(collection, ids => Builders<T>.Filter.In("_id", ids));
+
+    static IMongoCollection<T> Collection<T>(IMongoDatabase database, string collection) where T : class
     {
         ArgumentNullException.ThrowIfNull(database);
         ArgumentException.ThrowIfNullOrWhiteSpace(collection);
-        var rows = database.GetCollection<T>(collection);
+        return database.GetCollection<T>(collection);
+    }
+
+    static Func<IReadOnlyList<string>, int, CancellationToken, Task<T[]>> Reader<T>(
+        IMongoCollection<T> rows, Func<IReadOnlyList<string>, FilterDefinition<T>> filter) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(rows);
         return async (ids, take, ct) =>
         {
             ArgumentNullException.ThrowIfNull(ids);

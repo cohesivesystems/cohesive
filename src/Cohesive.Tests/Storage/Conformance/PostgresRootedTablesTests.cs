@@ -87,6 +87,8 @@ public sealed partial class PostgresRepositoryConformanceTests
     public void RootedViewValidatesTableBindingsBeforeReading()
     {
         using var sql = new NpgsqlConnection();
+        Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents", new(1, 1, 5))
+            .Table<LeftRow>("unused").Open("probe", ParentPlan(), d => d.Id));
         Assert.Throws<ArgumentException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
             x => x.Id.Trim(), new(1, 1, 5)));
         Assert.Throws<ArgumentOutOfRangeException>(() => PostgresRootedView.For<ParentRow>(sql, "parents",
