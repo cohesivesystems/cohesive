@@ -612,18 +612,18 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
-        var publication = await LockPublicationAsync(transaction, edge, ct, delivery);
+        var publication = await LockPublicationAsync(transaction, edge, ct, delivery, pageRoute);
         if (edge is not null && delivery is not null && before is not null && after is not null && keys.Length == 1)
             delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
         string[] ReplayKeys(LookupRoute route) => batch is null
             ? relation.LookupKeys(before, after, route.Owner)
             : BatchKeys(batch, route, ct);
-        return await ApplyKeysAsync(publication, edge, keys, ReplayKeys, ct, delivery);
+        return await ApplyKeysAsync(publication, edge, keys, ReplayKeys, ct, delivery, pageRoute);
     }
 
     // The transaction holds the gate across every delivery in this page.
     async Task<(Guid Generation, Guid? Building, LookupRoute? Candidate)> LockPublicationAsync(
-        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct, OrderedDelivery? delivery = null)
+        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct, OrderedDelivery? delivery = null, PageRoute? pageRoute = null)
     {
         // Keep separate READ COMMITTED statements so a queued writer takes its
         // generation snapshot after the lock is granted, even in a single batch.
@@ -675,7 +675,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
 
     async Task<long> ApplyKeysAsync((Guid Generation, Guid? Building, LookupRoute? Candidate) publication,
         RelationQueryTraversalInputContract? edge, string[] keys, Func<LookupRoute, string[]> replayKeys, CancellationToken ct,
-        OrderedDelivery? delivery = null)
+        OrderedDelivery? delivery = null, PageRoute? pageRoute = null)
     {
         var (generation, building, candidateRoute) = publication;
         if (building is Guid target && candidateRoute != null)
