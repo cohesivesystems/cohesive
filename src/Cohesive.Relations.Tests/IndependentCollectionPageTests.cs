@@ -14,6 +14,31 @@ public sealed class IndependentCollectionPageTests
     public sealed record Label(string Id, string Name);
     public sealed record Document(string Id, IReadOnlyList<Entry> Visits, IReadOnlyList<Label> Notes);
 
+    public sealed record WideVisit(string Id, string Owner, long Position);
+    public sealed record WideEntry(string Id, long Position);
+    public sealed record WideDocument(string Id, IReadOnlyList<WideEntry> Visits, IReadOnlyList<Label> Notes);
+
+    [Fact]
+    public async Task WideOrderKeysUseTheGeneralReaderWithoutNarrowing()
+    {
+        var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
+        var visits = roots.Children<WideVisit>(v => v.Owner);
+        var notes = roots.Children<Note>(n => n.Owner);
+        var plan = roots.Project<WideDocument>().Identity(d => d.Id)
+            .Collection(d => d.Visits, visits, v => v.Id, e => e.Id,
+                child => child.Field(e => e.Position, visits, v => v.Position).OrderBy(e => e.Position))
+            .Collection(d => d.Notes, notes, n => n.Id, l => l.Id,
+                child => child.Field(l => l.Name, notes, n => n.Name))
+            .BuildRelation(new("WideOrder"));
+        plan.ProbeTypedPages = true;
+        Assert.False(plan.SupportsTypedPages);
+        var sources = new RootedPageSources()
+            .Bind<WideVisit>((_, _) => Task.FromResult<WideVisit[]>([new("x", "a", long.MaxValue), new("y", "a", 1)]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([]));
+        var page = await plan.ReadPageAsync<Root>([new("a")], sources, new(1, 2, 4));
+        Assert.Equal(["y", "x"], Assert.Single(page.Rows).Visits.Select(v => v.Id));
+    }
+
     static RootedRelation<Document> Plan(bool useNameAsKey = false, bool crossBranch = false)
     {
         var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
