@@ -95,7 +95,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
                 {
                     string[] Lookup(FieldPath? path) => Keys(delivery.Change, path);
                     var keys = Lookup(route.Direction == RelationshipTraversalDirection.Inverse ? route.Key : null);
-                    affected += await owner.ApplyKeysAsync(publication, edge, keys, Lookup, ct);
+                    affected += await owner.ApplyKeysAsync(publication, edge, keys, candidate => Lookup(candidate.Owner), ct);
                 }
 
                 await using var update = owner.Command($"""

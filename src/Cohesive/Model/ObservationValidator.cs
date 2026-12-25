@@ -367,6 +367,22 @@ public static partial class ObservationValidator
         return unknown;
     }
 
+    // Callers prove exact field coverage and exclude cross-field constraints before
+    // validating a projected object one scalar at a time.
+    internal static bool ValidateProjectedField(ObservationValue value, FieldDefinition field, ShapeGraph graph)
+    {
+        NoDiagnostics diagnostics = default;
+        return TryValidateFieldValue(value, field, graph, ref diagnostics);
+    }
+
+    internal static bool ValidateProjectedField(ObservationValue value, StructuralField field, ShapeGraph graph)
+    {
+        NoDiagnostics diagnostics = default;
+        return TryValidateConstraints(value, field.Constraints, ref diagnostics, objectType: field.Type as ObjectTypeRef)
+            && TryValidateObjectField(value, field.Type, field.Cardinality, field.Presence,
+                field.Nullability, graph, MaxValidationDepth, ref diagnostics);
+    }
+
     static bool TryValidateFieldValue<TDiagnostics>(
         in ObservationValue value,
         FieldDefinition field,

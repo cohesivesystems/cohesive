@@ -1560,6 +1560,27 @@ Configuration includes the resolved feeds, mappings and view definition fingerpr
 a retained definition or switching from explicit watches requires a fresh baseline. Keep view
 definitions stable while publication runs.
 
+### Retiring source-backed generations
+
+`UseSourceLookups(separateDocuments: true)` places documents in
+`cohesive_root_source_documents` when every traversal uses source lookups.
+The generation foreign key still cascades on retirement and abort. PostgreSQL
+can delete the generation's documents without probing the dependency table
+for each root. Any stored traversal keeps the whole view on the standard
+tables with the existing document and dependency foreign keys.
+
+A newly registered source-only generation inserts its first scan pages
+directly. Registration must return the proposed generation ID. A resumed
+scan, replay or live update can revisit a root and still uses an upsert.
+Page writes and checkpoint advancement commit together. A duplicate on a
+fresh scan fails the page and leaves the previous checkpoint intact.
+
+The parameterless call retains existing storage. To switch, run
+`InitializeAsync` on the new binding to install the additional table, then
+`BackfillAsync`. Keep serving the published revision until cutover and rebind
+readers and writers on publication. The first switch still retires the old
+table's rows. Switching back also requires a rebuild.
+
 ### Check a migrated database
 
 Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).

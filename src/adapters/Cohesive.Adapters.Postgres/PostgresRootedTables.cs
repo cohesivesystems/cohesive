@@ -166,7 +166,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         {
             ChangeSource = changeSource ?? RootedChangeSource.Invalidations,
             GroupDependenciesByRoot = grouped,
-            SourceQueries = CompileSourceQueries(relation, reader.Fields)
+            SourceStorage = (CompileSourceQueries(relation, reader.Fields), separateDocuments)
         };
         built = true;
         return view;

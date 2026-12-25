@@ -11,6 +11,29 @@ public sealed partial class RootedRelation<TResult>
 {
     readonly Lazy<IndependentCollections?> independent;
 
+    // One chain per owner, one link per input row. Prepend in reverse so each
+    // chain retains provider order without allocating groups or enumerators.
+    sealed class ChildPositions
+    {
+        readonly Dictionary<string, int> first;
+        readonly int[] next;
+
+        public ChildPositions(PageInput input, int roots)
+        {
+            next = new int[input.Rows.Length];
+            first = new(Math.Min(roots, next.Length), StringComparer.Ordinal);
+            for (var i = next.Length - 1; i >= 0; i--)
+            {
+                var owner = input.Owners(i).Single();
+                next[i] = first.GetValueOrDefault(owner, -1);
+                first[owner] = i;
+            }
+        }
+
+        public int First(string owner) => first.GetValueOrDefault(owner, -1);
+        public int Next(int index) => next[index];
+    }
+
     internal readonly record struct CachedChild(int Position, ObservationValue Input, string Key, ObservationValue Row);
 
     // Each differential page has exactly one root. Keep only the last successful page,
@@ -140,41 +163,44 @@ public sealed partial class RootedRelation<TResult>
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
-        // go through canonical acquisition and gap analysis.
-        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
-            int limit, CancellationToken token, ProjectionCache? prior, ProjectionCache? next)
+        // and unsupported shapes go through canonical acquisition and gap analysis.
+        internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
+            int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation,
+            ProjectionCache? prior, ProjectionCache? next, Action<ObservationValue>? captureSingle)
         {
             if (next is null && children.Length == 1) return null;
-            var roots = inputs[parent.Start].Rows;
+            var roots = inputs[parent.Start].Rows.Materialize();
             long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
             var retained = next?.Rows.ToBuilder();
 
-            var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
-            foreach (var branch in children.Prepend(parent))
-                foreach (var edge in branch.Lookups)
+            token.ThrowIfCancellationRequested();
+            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            if (typed is not null)
+            {
+                var groups = new (AdmittedRows, ChildPositions)[children.Length];
+                for (var i = 0; i < children.Length; i++)
                 {
-                    var input = inputs[edge.Result];
-                    var rows = input.Rows;
-                    var index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
-                    for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
-                    targets.Add(edge.Result, (input, index));
+                    var input = inputs[children[i].Start];
+                    groups[i] = (input.Rows, new ChildPositions(input, roots.Length));
                 }
-            // Group positions, keeping each admitted value in its original snapshot.
+                return typed.Project(roots, groups, slots, inputs, token);
+            }
+
+            // Only the observation assembler needs per-collection field storage.
             var byOwner = children.Select(c =>
             {
                 var input = inputs[c.Start];
-                var positions = Enumerable.Range(0, input.Rows.Length)
-                    .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
+                var positions = new ChildPositions(input, roots.Length);
                 return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
-            token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
-            // All slots of the current branch are overwritten before use. Only the final
-            // completed output ranges escape the page.
-            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            var targets = new Dictionary<ValueBindingId, ForwardIndex>();
+            foreach (var branch in children.Prepend(parent))
+                foreach (var edge in branch.Lookups)
+                    targets.Add(edge.Result, new(inputs[edge.Result]));
             var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
             var documents = new ObservationValue[roots.Length];
             var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
@@ -187,7 +213,7 @@ public sealed partial class RootedRelation<TResult>
                 {
                     var branch = children[i];
                     ref var group = ref byOwner[i];
-                    foreach (var child in group.Positions[root.Id])
+                    for (var child = group.Positions.First(root.Id); child >= 0; child = group.Positions.Next(child))
                     {
                         var source = group.Input.Rows[child];
                         // During general refresh a target may have changed independently.
@@ -227,7 +253,14 @@ public sealed partial class RootedRelation<TResult>
                 next.Rows = retained!.ToImmutable();
                 next.Occurrences = occurrences;
             }
-            return documents;
+            if (documents is [var single]) captureSingle?.Invoke(single);
+            var results = new TResult[documents.Length];
+            for (var i = 0; i < results.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                results[i] = relation.ToDto(documents[i]);
+            }
+            return results;
 
             bool Read(Branch branch, ObservationValue source)
             {
@@ -239,10 +272,8 @@ public sealed partial class RootedRelation<TResult>
                     // so a missing intermediate cannot carry a previous sibling's fields.
                     var from = bound[edge.From];
                     var key = from.Kind == ObservationValueKind.Null ? null : Reference(from, edge);
-                    var (input, index) = targets[edge.Result];
-                    bound[edge.Result] = key is not null && index.TryGetValue(key, out var target)
-                        ? input.Rows[target].Value
-                        : ObservationValue.Null;
+                    bound[edge.Result] = targets[edge.Result].TryResolve(key, out var target)
+                        ? target : ObservationValue.Null;
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
                 {

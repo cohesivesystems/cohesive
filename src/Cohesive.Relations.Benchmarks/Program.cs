@@ -1,5 +1,7 @@
 using BenchmarkDotNet.Running;
 
+if (args is ["--page-admission-allocations"]) return Cohesive.Relations.Benchmarks.PageAdmissionProfile.Run();
+
 if (args is ["--rooted-acquisition", .. var acquisitionArgs]) return Cohesive.Relations.Benchmarks.RootedAcquisitionProfile.Run(acquisitionArgs);
 
 if (args is ["--relation-dto-profile", .. var dtoArgs]) return Cohesive.Relations.Benchmarks.RelationDtoWarmProfile.Run(dtoArgs);
