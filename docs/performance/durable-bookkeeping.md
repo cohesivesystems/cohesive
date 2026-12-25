@@ -137,6 +137,56 @@ and the subsequent full run passed. That test remains sensitive to allocation no
 This is the first runtime-bookkeeping slice. It does not add Merkle hashing, remove duplicated artifact payloads,
 change typed conversion boundaries or share preview compilation. Local mutation digests, explicit admission and
 collision comparisons, zero-activation clean-state verification and some restored successor comparisons still
-hash content. Existing receipt snapshots still grow with retained history, and the bounded SQLite profile still
+hash content. The bounded SQLite profile still
 rewrites its complete authority document. Smaller artifact references and representation lifetime are subsequent
 changes; this PR does not claim payload-independent total execution or storage cost.
+
+## Shared checkpoint evidence
+
+Each commit receipt retains the complete checkpoint it accepted, because an exact retry must return it. Successive
+checkpoints differ, so storing each whole checkpoint once saves little. Their parts repeat. The aggregate wire form
+now stores each distinct part once and refers to it by content fingerprint. Checkpoints stay complete in memory, and
+the replay contract is unchanged. PostgreSQL and SQLite share this form.
+
+Measured on one finished fulfillment process: three entity reads, one outside request, three transitions and eight
+commit receipts. The aggregate is about 127 KB for the current checkpoint alone.
+
+| Saved form | Aggregate bytes |
+|---|---:|
+| Every checkpoint in full (`1f3ecc1`) | 589,249 |
+| Each whole checkpoint once (calculated) | about 462,000 |
+| Each distinct part once (this change) | 183,051 |
+
+| Same process on PostgreSQL | `1f3ecc1` | This change |
+|---|---:|---:|
+| Time per process, 60 in a row | 225-242 ms | 159-180 ms |
+| Without reuse of encoded parts | | 226-248 ms |
+| Page bytes left behind by one process | 1,639,584 | 823,690 |
+
+Two shared CPU cores, PostgreSQL 16, `fsync=off`, .NET SDK 10.0.402. These are wall times from a few runs, not a
+controlled benchmark.
+
+The encoder keeps the canonical bytes of each live part in a weak table, so a part is encoded once in its lifetime.
+All of the time saving depends on this. The cost is up to one extra copy of the canonical bytes while a checkpoint
+is in memory.
+
+`PostgresCheckpointHistoryBenchmarks`, ShortRun mean:
+
+| Receipts | First read, before | First read, after | Next revision, before | Next revision, after |
+|---:|---:|---:|---:|---:|
+| 0 | 96 us | 192 us | 94 us | 54 us |
+| 8 | 1,283 us | 355 us | 249 us | 135 us |
+| 20 | 3,812 us | 375 us | 575 us | 240 us |
+
+A first read with no receipts is slower, because there is nothing to share. Reading the next revision also
+allocates about twice as much with 8 or 20 receipts.
+
+New writes use durable-store schema v3 and PostgreSQL page format v2. The reader accepts the preceding inline
+v2 document and v1 page formats. Checkpoint schema v8 and its fingerprints are unchanged. These measurements
+cover the shared-evidence format. They exclude conversion. See the
+[PostgreSQL](../../src/adapters/Cohesive.Adapters.Postgres/INTERNALS.md) and
+[SQLite](../../src/adapters/Cohesive.Adapters.SQLite/PROCESSES.md) instructions for quiesced rollback,
+including the larger byte bound that inline documents can require.
+
+Still open: a continuation is stored whole each time it changes. PostgreSQL pages do not line up with parts, so a
+commit can rewrite unchanged neighbours, and superseded pages are not collected.

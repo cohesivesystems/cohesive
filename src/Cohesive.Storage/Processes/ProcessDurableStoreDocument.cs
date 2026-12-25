@@ -65,6 +65,11 @@ public sealed record ProcessDurableCommitReceiptDocument
 }
 
 /// <summary>Complete provider-neutral durable state for one Process instance.</summary>
+/// <remarks>
+/// Each checkpoint is complete in memory. On the wire, evidence repeated by the current and retained checkpoints
+/// is stored once and referenced by content fingerprint.
+/// </remarks>
+[JsonConverter(typeof(ProcessDurableAggregateJsonConverter))]
 public sealed record ProcessDurableAggregateDocument
 {
     /// <summary>Creates one complete Process aggregate document.</summary>
@@ -81,7 +86,6 @@ public sealed record ProcessDurableAggregateDocument
     /// Revision, lease, local state, or receipt evidence is malformed, duplicated, unordered, or belongs to
     /// another Process instance.
     /// </exception>
-    [JsonConstructor]
     public ProcessDurableAggregateDocument(
         ProcessDurableCheckpoint checkpoint,
         ProcessStorageRevision revision,
@@ -139,7 +143,6 @@ public sealed record ProcessDurableAggregateDocument
     }
 
     /// <summary>Logical Process instance stored by this aggregate.</summary>
-    [JsonIgnore]
     public ProcessInstanceId InstanceId => Checkpoint.ContinuationIdentity.ProcessInstanceId;
 
     /// <summary>Complete canonical Process checkpoint.</summary>
@@ -152,7 +155,6 @@ public sealed record ProcessDurableAggregateDocument
     public ProcessWorkerLease? WorkerLease { get; }
 
     /// <summary>Greatest worker fence ever issued for the instance.</summary>
-    [JsonConverter(typeof(StringEncodedInt64JsonConverter))]
     public long LatestWorkerFence { get; }
 
     /// <summary>Local state in canonical resource order.</summary>
@@ -201,7 +203,7 @@ public sealed record ProcessDurableStoreDocument
 {
     /// <summary>Current portable Process durable-store document schema.</summary>
     public static ExecutionIrSchemaVersion CurrentSchemaVersion { get; } =
-        new("cohesive-process-durable-store/v2");
+        new("cohesive-process-durable-store/v3");
 
     /// <summary>Creates a complete durable-store authority document.</summary>
     /// <param name="schemaVersion">Exact portable document schema.</param>
@@ -268,13 +270,44 @@ public static class ProcessDurableStoreJsonSerializer
             document ?? throw new ArgumentNullException(nameof(document)),
             CompactOptions);
 
-    /// <summary>Deserializes one complete Process durable-store authority document.</summary>
+    /// <summary>Writes a v2 document with full receipt snapshots for a previous-version reader.</summary>
+    /// <param name="document">Validated state, including the latest revision and all retained receipts.</param>
+    /// <returns>Inline JSON in the property order used for v2 authority fingerprints.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="document"/> is null.</exception>
+    /// <exception cref="JsonException">The state exceeds the portable JSON limits.</exception>
+    public static string SerializeV2(ProcessDurableStoreDocument document) =>
+        ProcessDurableStoreV2.Serialize(document ?? throw new ArgumentNullException(nameof(document)));
+
+    /// <summary>Reads either inline v2 or shared-evidence v3 state into the current in-memory model.</summary>
     /// <param name="json">Strict portable JSON.</param>
     /// <returns>The validated provider-neutral durable-store state.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="json"/> is <see langword="null"/>.</exception>
     /// <exception cref="JsonException">JSON or semantic constructor invariants are invalid.</exception>
-    public static ProcessDurableStoreDocument Deserialize(string json) =>
-        JsonSerializer.Deserialize<ProcessDurableStoreDocument>(
-            json ?? throw new ArgumentNullException(nameof(json)),
-            CompactOptions) ?? throw new JsonException("A Process durable-store document cannot be null.");
+    /// <exception cref="ArgumentException">The schema is unknown or a semantic invariant fails.</exception>
+    public static ProcessDurableStoreDocument Deserialize(string json) => Deserialize(json, out _);
+
+    // Dispatch from the declared schema, never by retrying another decoder after a validation failure.
+    // Read the aggregate elements once, even when jsonb puts aggregates before schemaVersion.
+    internal static ProcessDurableStoreDocument Deserialize(string json, out bool inline)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        using var wire = JsonDocument.Parse(json, new JsonDocumentOptions
+        {
+            MaxDepth = CompactOptions.MaxDepth,
+            AllowDuplicateProperties = false
+        });
+        var root = wire.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 2
+            || !root.TryGetProperty("schemaVersion", out var schema) || schema.ValueKind != JsonValueKind.String
+            || !root.TryGetProperty("aggregates", out var items) || items.ValueKind != JsonValueKind.Array)
+            throw new JsonException("A Process durable-store document requires schemaVersion and aggregates.");
+
+        inline = schema.ValueEquals(ProcessDurableStoreV2.Version.Value);
+        if (!inline && !schema.ValueEquals(ProcessDurableStoreDocument.CurrentSchemaVersion.Value))
+            throw new ArgumentException("Unsupported Process durable-store schema version.", nameof(json));
+        var aggregates = ImmutableArray.CreateBuilder<ProcessDurableAggregateDocument>(items.GetArrayLength());
+        foreach (var item in items.EnumerateArray())
+            aggregates.Add(inline ? ProcessDurableStoreV2.Restore(item) : ProcessDurableAggregateJson.Decode(item));
+        return new(ProcessDurableStoreDocument.CurrentSchemaVersion, aggregates.MoveToImmutable());
+    }
 }

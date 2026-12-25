@@ -21,7 +21,7 @@ namespace Cohesive.Adapters.Postgres;
 /// </para>
 /// <para>
 /// <see cref="EnsureCreatedAsync"/> transactionally imports aggregates from the first-generation single-document
-/// table when it exists. The legacy row is retained as migration evidence but is no longer mutated by this adapter.
+/// table when it exists. The source document is retained alongside its import fingerprint.
 /// Run migration with exclusive ownership of the configured authority; concurrent first-generation writers are not
 /// supported after the normalized projection becomes authoritative.
 /// </para>
@@ -104,6 +104,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 revision bigint NOT NULL CHECK (revision > 0),
                 document jsonb NOT NULL,
                 document_fingerprint text NOT NULL,
+                imported_fingerprint text,
                 updated_at timestamptz NOT NULL
             );
             CREATE TABLE IF NOT EXISTS {{options.QualifiedPageTable}} (
@@ -149,6 +150,24 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             operation: (store, providerContext) => store.LoadAsync(
                 context: providerContext,
                 instanceId: instanceId));
+
+    /// <summary>Rewrites one instance as inline v1 pages before a coordinated rollback.</summary>
+    /// <remarks>
+    /// Quiesce all writers and run for every instance, including terminal instances. A later mutation uses the
+    /// current encoding again. Only the physical root changes. Business revisions, leases and receipts are preserved.
+    /// </remarks>
+    /// <param name="context">Cancellation and tracing for this atomic rewrite.</param>
+    /// <param name="instanceId">Instance in this store's authority.</param>
+    /// <returns>The unchanged current snapshot, or null if there is no such instance.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="context"/> is null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    /// <exception cref="InvalidOperationException">The expanded aggregate exceeds the configured limit.</exception>
+    /// <exception cref="InvalidDataException">The stored representation is invalid.</exception>
+    /// <exception cref="NpgsqlException">PostgreSQL could not complete the transaction.</exception>
+    public Task<ProcessDurableStoreSnapshot?> RewriteInPreviousFormatAsync(
+        OperationContext context,
+        ProcessInstanceId instanceId) =>
+        AccessAsync(context, instanceId, (store, clock) => store.LoadAsync(clock, instanceId), downgrade: true);
 
     /// <inheritdoc />
     public Task<ProcessStoreMutationResult> InitializeAsync(
@@ -241,7 +260,8 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
     async Task<TResult> AccessAsync<TResult>(
         OperationContext context,
         ProcessInstanceId instanceId,
-        Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation)
+        Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation,
+        bool downgrade = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(operation);
@@ -257,7 +277,8 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                         operation: () => AccessOnceAsync(
                             context: context,
                             instanceId: instanceId,
-                            operation: operation))
+                            operation: operation,
+                            downgrade: downgrade))
                     .ConfigureAwait(false);
             }
             catch (PostgresProcessDurableStoreConcurrencyException)
@@ -273,7 +294,8 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
     async Task<TResult> AccessOnceAsync<TResult>(
         OperationContext context,
         ProcessInstanceId instanceId,
-        Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation)
+        Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation,
+        bool downgrade)
     {
         var cancellationToken = context.CancellationToken;
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -287,7 +309,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             : await LoadAggregateAsync(execute, instanceId, root, cancellationToken).ConfigureAwait(false);
         var reference = loaded is null
             ? new InMemoryProcessDurableStore()
-            : new InMemoryProcessDurableStore(new(
+            : new InMemoryProcessDurableStore(document: new(
                 schemaVersion: ProcessDurableStoreDocument.CurrentSchemaVersion,
                 aggregates: [loaded]));
         var providerNow = await ReadProviderNowAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
@@ -313,14 +335,17 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
         // Every mutation published by the reference store advances its storage revision.
         // A replay can return an older receipt, so compare the current aggregate, not the
         // returned snapshot. Older roots still need their discovery flag repaired by CAS.
-        if (root is not null && loaded?.Revision == replacement[0].Revision
+        var unchanged = root is not null && loaded?.Revision == replacement[0].Revision;
+        if (unchanged && root is not null && (!downgrade || root.StorageFormat == PostgresProcessDurableStorePaging.PreviousFormat)
             && root.IsTerminal == PostgresProcessDurableStorePaging.IsTerminal(replacement[0]))
         {
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return result;
         }
 
-        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options);
+        // Repairing a discovery flag on read must not upgrade the wire format during rollback.
+        var inline = downgrade || (unchanged && root?.StorageFormat == PostgresProcessDurableStorePaging.PreviousFormat);
+        var paged = PostgresProcessDurableStorePaging.Page(replacement[0], options, inline);
         await PersistMissingPagesAsync(transaction, execute, paged, cancellationToken).ConfigureAwait(false);
         var stored = await execute(
                 root is null
@@ -355,10 +380,30 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 IsolationLevel.ReadCommitted,
                 cancellationToken)
             .ConfigureAwait(false);
+        // Upgrade the pre-paging table before taking a row lock. Avoid a lock upgrade
+        // between concurrent authority imports and avoid ALTER on subsequent boots.
+        await using (var column = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute
+                WHERE attrelid = @legacy::regclass AND attname = 'imported_fingerprint' AND NOT attisdropped
+            )
+            """, connection, transaction))
+        {
+            column.Parameters.AddWithValue("legacy", options.QualifiedTable);
+            if (await column.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            {
+                await using var upgrade = new NpgsqlCommand(
+                    $"ALTER TABLE {options.QualifiedTable} ADD COLUMN IF NOT EXISTS imported_fingerprint text",
+                    connection, transaction);
+                await upgrade.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         string? documentJson = null;
         string? retainedFingerprint = null;
+        string? importedFingerprint = null;
         await using (var command = new NpgsqlCommand($$"""
-            SELECT document::text, document_fingerprint
+            SELECT document::text, document_fingerprint, imported_fingerprint
             FROM {{options.QualifiedTable}}
             WHERE authority_id = @authority_id
             FOR UPDATE;
@@ -375,6 +420,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             {
                 documentJson = reader.GetString(0);
                 retainedFingerprint = reader.GetString(1);
+                importedFingerprint = reader.IsDBNull(2) ? null : reader.GetString(2);
             }
         }
         if (documentJson is null)
@@ -383,20 +429,31 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             return;
         }
 
-        var document = ProcessDurableStoreJsonSerializer.Deserialize(documentJson);
-        var canonical = ProcessDurableStoreJsonSerializer.Serialize(document);
+        var document = ProcessDurableStoreJsonSerializer.Deserialize(documentJson, out var inline);
+        var canonical = inline ? ProcessDurableStoreJsonSerializer.SerializeV2(document)
+            : ProcessDurableStoreJsonSerializer.Serialize(document);
         if (!string.Equals(Fingerprint(canonical), retainedFingerprint, StringComparison.Ordinal))
         {
             throw new InvalidDataException(
                 "The legacy PostgreSQL Process durable-store fingerprint does not match its canonical document.");
         }
 
+        if (importedFingerprint is not null && importedFingerprint != retainedFingerprint)
+            throw new InvalidDataException("The legacy Process authority changed after import.");
+
         var execute = PostgresNpgsqlExecution.CreateTransactionExecutor(connection, transaction);
         foreach (var aggregate in document.Aggregates)
         {
             context.ThrowIfCancellationRequested();
-            var paged = PostgresProcessDurableStorePaging.Page(aggregate, options);
             var existing = await LoadRootAsync(execute, aggregate.InstanceId, cancellationToken).ConfigureAwait(false);
+            if (importedFingerprint is not null)
+            {
+                // After import, a process may have advanced. Never overwrite or recreate it from the old snapshot.
+                if (existing is null)
+                    throw new InvalidDataException($"Imported Process root '{aggregate.InstanceId.Value}' is missing.");
+                continue;
+            }
+            var paged = PostgresProcessDurableStorePaging.Page(aggregate, options, inline);
             if (existing is not null)
             {
                 if (!string.Equals(
@@ -420,6 +477,16 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
                 throw new DBConcurrencyException(
                     $"Process aggregate '{aggregate.InstanceId.Value}' changed during legacy migration.");
             }
+        }
+        if (importedFingerprint is null)
+        {
+            // The locked source, all imported pages, and the import receipt commit together.
+            await using var record = new NpgsqlCommand($$"""
+                UPDATE {{options.QualifiedTable}} SET imported_fingerprint = document_fingerprint
+                WHERE authority_id = @authority_id;
+                """, connection, transaction);
+            record.Parameters.AddWithValue("authority_id", options.AuthorityId);
+            await record.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -450,7 +517,7 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             PageManifest: (string)row[4]!,
             PageCount: (int)row[5]!,
             IsTerminal: (bool)row[6]!);
-        if (!string.Equals(root.StorageFormat, PostgresProcessDurableStorePaging.Format, StringComparison.Ordinal))
+        if (root.StorageFormat is not (PostgresProcessDurableStorePaging.Format or PostgresProcessDurableStorePaging.PreviousFormat))
         {
             throw new InvalidDataException(
                 $"Process aggregate '{instanceId.Value}' uses unsupported PostgreSQL storage format '{root.StorageFormat}'.");
@@ -493,7 +560,8 @@ public sealed partial class PostgresProcessDurableStore : IProcessDurableStore, 
             aggregateBytes: root.AggregateBytes,
             manifest: root.PageManifest,
             pages: pages,
-            options: options);
+            options: options,
+            storageFormat: root.StorageFormat);
     }
 
     // At most 1 MiB of copied content per submission with the default 64 KiB page limit.

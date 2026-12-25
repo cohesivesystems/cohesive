@@ -225,7 +225,15 @@ internal sealed class PostgresProcessDurableStoreSql
                 PostgresRelationQueryScalarType.Int32
             ]
             : [PostgresRelationQueryScalarType.Text],
-        maximumResultBytes: includeContent ? maximumAggregateResultBytes : MaximumRootResultBytes);
+        maximumResultBytes: includeContent ? PageResultBound(fingerprints.Length) : MaximumRootResultBytes);
+
+    long PageResultBound(int uniquePages)
+    {
+        // The provider also charges the validated ASCII fingerprint and content_bytes on each
+        // distinct row. Only page content counts toward the canonical aggregate size limit.
+        var metadata = (long)uniquePages * (PostgresProcessDurableStorePaging.FingerprintLength + sizeof(int));
+        return Math.Min(long.MaxValue - metadata, maximumAggregateResultBytes) + metadata;
+    }
 
     static PostgresNpgsqlCommand StoreRoot(
         SqlCommandTemplate template,
@@ -240,7 +248,7 @@ internal sealed class PostgresProcessDurableStoreSql
             [AuthorityBinding] = Text(authority),
             [InstanceBinding] = Text(instance),
             [NextRevisionBinding] = new(nextRevision, PostgresRelationQueryScalarType.Int64, IsArray: false),
-            [StorageFormatBinding] = Text(PostgresProcessDurableStorePaging.Format),
+            [StorageFormatBinding] = Text(aggregate.StorageFormat),
             [AggregateFingerprintBinding] = Text(aggregate.AggregateFingerprint),
             [AggregateBytesBinding] = new((long)aggregate.AggregateBytes, PostgresRelationQueryScalarType.Int64, IsArray: false),
             [PageManifestBinding] = Text(aggregate.Manifest),

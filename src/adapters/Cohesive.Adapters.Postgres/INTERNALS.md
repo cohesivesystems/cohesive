@@ -34,18 +34,30 @@ uses the shared lock. A caller can finish with an evicted reader, but cannot rep
 Each reader holds one previously verified document and its private bytes by weak reference. A cache miss
 or collection only requires a fresh decode. The store retains at most 16 identifiers, with no strong
 references to the decoded documents in the cache. Instance identity is checked before publication.
-On an exact aggregate match it can reuse the entire immutable decode. Across revisions it can recognize
-an unchanged ordered commit history or one insertion. The reader walks both top-level receipt arrays
-under the checkpoint depth limit, comparing entire object slices byte for byte. It checks separator
-positions because a JSON reader alone would accept noncanonical whitespace. A changed receipt, deletion
-or another insertion sends the entire aggregate through the usual strict decoder.
+On an exact aggregate match it can reuse the entire immutable decode. Across revisions it shares evidence by
+content fingerprint, as described next.
 
-For a match, only previously verified objects and their commas are omitted from a temporary JSON buffer.
-The strict decoder and canonical writer check every remaining byte, including the current checkpoint,
-envelope and any insertion. The aggregate constructor then checks the merged history, including ordinal
-identity order, uniqueness and agreement with the current instance. The temporary buffer never reaches
-the store or caller. Only complete documents from verified reads can become reuse candidates. Collection
-or concurrent replacement may cost a full decode. Reading, hashing and comparing still scale with total bytes.
+The canonical aggregate stores each distinct activation, operation, inbox entry, emission, continuation, control
+state, start receipt and local state once, in an `evidence` object keyed by SHA-256 fingerprint. The current
+checkpoint and every commit receipt refer to it. A reader takes an entry from the previous revision when the
+fingerprint and type match. It decodes any other entry and checks that the typed value hashes to its key. Absent,
+duplicated or unreferenced entries are rejected. The complete result must then encode to exactly the stored bytes,
+so a changed entry fails even when its fingerprint is already known. Only complete documents from verified reads
+become reuse candidates. Collection or concurrent replacement may cost a full decode. Reading, hashing and
+comparing still scale with total bytes.
+
+The reader accepts both inline `content-defined-sha256-v1` and shared-evidence
+`content-defined-sha256-v2` roots. It checks the declared format and canonical bytes even with a warm cache.
+Stop older writers before using this release. Reads and exact retries retain the existing format. Initialization
+and the first logical mutation write v2 pages. The configured aggregate limit applies to canonical bytes.
+The provider also budgets the fingerprint and length returned for each distinct page.
+
+For rollback, stop all writers and back up the authority. Use `ListInstancesAsync` to enumerate **all** instances,
+including terminal ones. For each ID, call `await store.RewriteInPreviousFormatAsync(context, id)` with this
+release. Each call independently commits the inline root, preserving its logical revision, lease and receipts.
+A missing instance returns null. Expansion beyond the configured bound aborts that instance's transaction.
+Keep the new reader until every ID has succeeded. It can read either format and repeat a partial conversion.
+Restarting a new writer after conversion can produce v2 pages again.
 
 Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
 uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded
@@ -71,9 +83,16 @@ canonical aggregate, so restart and ambiguous-commit replay preserve the portabl
 
 Call `EnsureCreatedAsync` explicitly during bootstrap. It creates the normalized root and page tables and, when the
 first-generation single-document row exists, transactionally imports every aggregate after verifying the legacy
-fingerprint. The legacy row is retained as migration evidence and is no longer updated. Run this migration with
-exclusive ownership of the configured authority; an older writer must not remain active after normalized roots become
-authoritative. Ordinary operations perform no DDL or migration.
+fingerprint in its original document format. The legacy row retains the source document. Its
+`imported_fingerprint` is set in the same transaction as the initial imports. Later bootstraps verify the
+source and require all imported roots to remain present, allowing them to advance independently. Missing roots
+or a changed source fail closed. An existing unmarked import must still match the source exactly. If it has
+already advanced, reconcile it against a trusted backup before switching versions.
+
+Run the import with exclusive ownership of the authority. Older binaries cannot recognize the import receipt.
+If rolling back an authority that was once a single document, verify all converted roots, archive the original
+import row separately and remove it from the legacy table before bootstrapping the previous **paged** release.
+Never resume an unpaged writer from the old snapshot. Ordinary operations perform no DDL or import.
 
 Content-addressed pages are append-only in this storage format. Pages no longer referenced by a current root remain
 retained, which makes ambiguous retries and reconstruction fail-safe without a global authority lock but can preserve
