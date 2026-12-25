@@ -3,7 +3,7 @@ import Examples.Shared.Order
 import Examples.Shared.InventoryItem
 
 open Cohesive Cohesive.Portable
-open scoped Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
+open scoped Cohesive.Entity Cohesive.ExpressionSyntax Cohesive.TransitionSyntax Cohesive.WorkflowSyntax
 
 /-- Submit a draft order. The entity key is sufficient to address the order. -/
 def submit : Transition Order Shape.nil SubmissionResult :=

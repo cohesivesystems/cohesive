@@ -163,7 +163,7 @@ internal static class EntityTransitionExecutor
 
         var commit = new EntityTransitionOperationCommit(
             request,
-            new(candidate, createsSubject ? null : snapshot!.ConcurrencyToken),
+            new(candidate, createsSubject ? null : snapshot!.ConcurrencyToken) { Decision = decision, CommandInput = request.Input },
             decision.Kind,
             result,
             decision.GuaranteeDemands,

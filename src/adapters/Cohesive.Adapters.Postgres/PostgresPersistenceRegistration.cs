@@ -28,6 +28,22 @@ public sealed partial class PostgresPersistenceRegistration
     /// <summary>Exact immutable mappings from which this native runtime was bound.</summary>
     public PostgresPersistenceBindings Bindings => bindings;
 
+    /// <summary>Check entity mappings on the bound database without creating tables or running preparation callbacks.</summary>
+    /// <remarks>Explicit product schemas retain their full admission rules. Plain repository mappings own
+    /// their mapped columns, observation version and unique key only. Other app or worker columns may coexist.
+    /// Separately validate read tables and optional attachments.</remarks>
+    /// <exception cref="InvalidOperationException">No entity mappings were registered.</exception>
+    /// <exception cref="PostgresSchemaValidationException">The first incompatible table, column or key.</exception>
+    /// <exception cref="Npgsql.NpgsqlException">Catalog access failed.</exception>
+    public Task ValidateMappingsAsync(CancellationToken cancellationToken = default)
+    {
+        if (tables.Count == 0)
+            throw new InvalidOperationException("Register at least one entity to validate its mapping.");
+        return bindings.ProductSchema is { } owned
+            ? owned.ValidateAsync(runtime.DataSource, cancellationToken)
+            : new PostgresEntitySchema(tables, null).ValidateMappingsAsync(runtime.DataSource, cancellationToken);
+    }
+
     /// <summary>Creates a repository from the same entity attachment used by query preparation.</summary>
     /// <typeparam name="T">Canonical entity state type.</typeparam>
     /// <param name="entity">Exact entity handle registered on this persistence binding.</param>
@@ -46,7 +62,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (!tables.TryGetValue(entity.Definition.StateShape.QualifiedId, out var attachment)
             || !ReferenceEquals(attachment.Entity, entity.Definition))
             throw new InvalidOperationException("Register this exact entity before creating its repository.");
-        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory),
+        return new TypedEntityRepository<T>(new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory)),
             selectEntityId, selectVersion);
     }
 
@@ -67,7 +83,7 @@ public sealed partial class PostgresPersistenceRegistration
         if (matches.Length != 1)
             throw new InvalidOperationException("Exactly one registered entity mapping must match the observation contract.");
         var attachment = matches[0];
-        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, stateHistory);
+        return new PostgresEntityRepository(attachment.Entity, runtime, attachment.Mapping, transitionReceipts, HistoryFor(attachment.Entity.StateShape.QualifiedId, stateHistory));
     }
 
     /// <summary>Prepare a direct array ending in Take, using its canonical limit as the result row budget.</summary>

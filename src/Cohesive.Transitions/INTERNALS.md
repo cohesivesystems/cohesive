@@ -43,6 +43,13 @@ an invalid binding through `EntityShapeGraphValidationException`, which retains 
 The fluent `EntityBuilder.ShapeGraph(...)` projection lowers to the same graph-backed definition as
 direct IR construction and preserves the graph document's provenance metadata.
 
+Entity state construction uses the immutable field snapshot produced by `ObservationValue`.
+Mutable inputs are copied at that boundary. Exact ordinal field names are checked before types
+and required fields so unknown names retain diagnostic precedence. The receiving definition
+validates its own contracts and qualified shape even for fields retained from another snapshot.
+Computed fields still run through the state interpreter and produce a fresh map. Reusing an
+immutable view can keep its underlying storage alive for the lifetime of the resulting state.
+
 ## Canonical C# Authoring
 
 The C# frontend accepts a finite, typed syntax for inputs, observations, absent-subject initialization,
@@ -266,6 +273,32 @@ Full-state and sparse evaluation are adapters over the same execution core. A sp
 unobserved access, represented by no entry, from an observed `Absent`, `Null`, `Unknown`, or `Failed` value.
 Full-state evaluation resolves the same semantic field accesses from the supplied aggregate value, so both modes
 produce path-level actual-read evidence.
+
+The interpreter records every occurrence in a decision-local immutable array builder.
+For each live compiled plan it can reuse one immutable metadata event at each of the first
+16 positions. The sequence, kind, node, access path and detail must match. Different branches
+and longer traces still append their exact events. A no-op replaces the local outcome entry.
+Initialization, writes, routing and emission events remain local to the decision. The weak
+plan key lets the templates expire with the plan.
+
+Empty frames share immutable storage. Frames with one entry resolve by exact access equality, and larger
+frames retain sorted entries and an index. The compiler reserves the input binding, so it resolves directly
+from the activation even in nested scopes. Each decision engine resolves its expressions directly. Expressions run
+synchronously to completion before the interpreter selects another node, state view or scope. These
+resolvers cannot be retained by an asynchronous evaluator or shared across decisions.
+
+Concrete parameters, let bindings and match inputs remain expression values during validation. The
+interpreter checks the same root invariant, contract, constraints, graph and nested observations as a
+materialized portable value. Other states retain their ordinary terminal diagnostics. Outcomes, patch
+values, initial observations and emitted payloads still cross their typed boundaries as portable values.
+
+Nested item scopes override only the current item and retain the parent resolvers and missing-field policy.
+The engine creates candidate, read, patch, emission and machine collections on first use. Each read enters
+the trace. An ordered map keeps the first value per access and reuses it for subsequent reads of the
+same immutable original observation within that decision. Candidate writes and fresh commit observations
+remain separate. No-op assignments
+still update the candidate and enter the trace. Only changed patches feed derived-field invalidation and
+the returned commit patch. Decision storage belongs to one activation and is never pooled.
 
 The interpreter performs no I/O, invokes no services or delegates, mutates no caller-owned state, and does not
 commit its result. `TransitionDecision` instead returns the typed outcome, evaluated sparse patch, pure emission

@@ -10,6 +10,9 @@ dotnet add package Cohesive.Host
 
 ## Use When
 
+- You want to [run live updates alongside a finite import](../Cohesive.Integrations/README.md#run-live-and-backfill-consumers) with one typed publication binding and independent checkpoints.
+- You want to [run a cursor feed](../Cohesive.Integrations/README.md#execute-a-live-cursor-feed) with `AddCursorIngestion`, a configured HTTP client, an idempotent publisher and a progress ledger.
+
 - You want to attach a `Cohesive.Cli` command to generic-host lifecycle and dependency-injection scopes.
 - You need shared host abstractions for running Cohesive transitions or processes in an application host.
 - You want command arguments, environment variables, and configuration providers to flow through a single typed path.

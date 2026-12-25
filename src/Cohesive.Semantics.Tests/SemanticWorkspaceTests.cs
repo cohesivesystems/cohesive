@@ -2,10 +2,10 @@ using Cohesive.Api.Services;
 using Cohesive.Adapters.AspNet.Services;
 using Cohesive.Model;
 using Cohesive.Processes.IR;
-using Cohesive.Sdk.Discovery;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Execution;
+using Cohesive.Sdk.Discovery;
 using Cohesive.Model.Serialization;
 using Cohesive.Relations.Authoring;
 using Cohesive.Transitions.IR;
@@ -593,7 +593,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
         Assert.Contains("Identity(r => new { r.Site, r.Channel })", example.Content);
         Assert.Contains("rule == null ? -1m : rule.Maximum", example.Content);
         Assert.Contains("external-postgres", Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("typo")).Message);
-        Assert.Equal(12, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
+        Assert.Equal(13, DevelopmentMcpServer.CreateOptions(workspace, guide).ToolCollection!.Count);
         Export();
         var result = tools.Check(workspace.Describe().SnapshotId).Result.Items[0];
         Assert.False(result.GetProperty("isValid").GetBoolean());
@@ -676,6 +676,40 @@ public sealed class SemanticWorkspaceTests : IDisposable
     }
 
     [Fact]
+    public void ExplanationIsBoundedPagedAndSnapshotPinned()
+    {
+        var original = Document("mapped", "body");
+        var locations = Enumerable.Range(1, 70).Select(line => new ExecutionSourceProvenance(
+            $"source#{line}", new(["value"]), location: new($"lib/説明-{line}.cs", line, line)));
+        Export([ExecutionDefinitionDocument.Create(original.Kind, original.Metadata.DefinitionId, original.Metadata.RevisionId,
+            new { Value = "body" }, Provenance(), sourceMap: new([.. locations]))]);
+        var workspace = Open();
+        var snapshot = workspace.Describe().SnapshotId;
+        var facts = new List<string>();
+        ExplanationPage page;
+        do
+        {
+            page = WorkspaceExplanation.Explain(workspace, "mapped", snapshot, facts.Count, 1024);
+            Assert.True(JsonSerializer.SerializeToUtf8Bytes(page, JsonSerializerOptions.Web).Length < 1024);
+            Assert.Equal("declared inputs match", page.Freshness);
+            facts.AddRange(page.Facts);
+            if (page.NextOffset is null) break;
+            Assert.Equal(facts.Count, page.NextOffset);
+        } while (facts.Count < 100);
+        Assert.Equal(page.Total, facts.Count);
+        Assert.Equal(70, facts.Distinct().Count(f => f.Contains("説明")));
+        Assert.Throws<ArgumentException>(() => WorkspaceExplanation.Explain(workspace, "mapped", null, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => WorkspaceExplanation.Explain(workspace, "mapped", null, bytes: 1023));
+        Assert.Throws<KeyNotFoundException>(() => WorkspaceExplanation.Explain(workspace, "absent", snapshot));
+        File.AppendAllText(Path.Combine(root, "source.cs"), " // changed");
+        var stale = WorkspaceExplanation.Explain(workspace, "mapped", snapshot);
+        Assert.Equal("stale", stale.Freshness);
+        Assert.Equal(1, stale.ChangedInputs);
+        Export([Document("changed", "other")]);
+        Assert.Throws<InvalidOperationException>(() => WorkspaceExplanation.Explain(workspace, "mapped", snapshot));
+    }
+
+    [Fact]
     public async Task OfficialSdkClientCanDiscoverInspectCheckAndLearnOverStdio()
     {
         Export();
@@ -689,7 +723,7 @@ public sealed class SemanticWorkspaceTests : IDisposable
                 Path.Combine(basePath, "Cohesive.Adapters.Mcp.Development.dll"), root, Bundle]
         }), cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
-        Assert.Equal(["check", "compare", "compatibility", "impact", "inspect", "learn", "lookup", "lookup_many", "references", "resolve", "trace_post", "workspace"], tools.Select(t => t.Name).Order());
+        Assert.Equal(["check", "compare", "compatibility", "explain", "impact", "inspect", "learn", "lookup", "lookup_many", "references", "resolve", "trace_post", "workspace"], tools.Select(t => t.Name).Order());
         void ValidateOutput(string name, JsonElement output)
         {
             var schema = tools.Single(tool => tool.Name == name).ProtocolTool.OutputSchema!.Value;
@@ -815,6 +849,20 @@ public sealed class SemanticWorkspaceTests : IDisposable
             Assert.NotNull(result.StructuredContent);
             ValidateOutput(tool, result.StructuredContent.Value);
         }
+        var explanation = await client.CallToolAsync("explain", new Dictionary<string, object?>
+        {
+            ["id"] = "orders/cancel", ["expectedSnapshot"] = snapshot
+        }, cancellationToken: timeout.Token);
+        Assert.False(explanation.IsError ?? false, JsonSerializer.Serialize(explanation.Content));
+        var report = explanation.StructuredContent!.Value;
+        ValidateOutput("explain", report);
+        var found = await DiscoveryCommandTests.Run("resolve", "cancel", "--root", root, "--bundle", Bundle);
+        Assert.Equal(0, found.Exit);
+        Assert.Contains("orders/cancel", found.Output);
+        var cli = await DiscoveryCommandTests.Run("explain", "orders/cancel", "--root", root, "--bundle", Bundle);
+        Assert.Equal(0, cli.Exit);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(cli.Output) < 2048);
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(cli.Output), report), report.GetRawText());
         var empty = await client.CallToolAsync("resolve", new Dictionary<string, object?>
         {
             ["query"] = "no-such-order", ["expectedSnapshot"] = snapshot

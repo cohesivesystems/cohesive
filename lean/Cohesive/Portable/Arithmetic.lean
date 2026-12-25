@@ -33,6 +33,7 @@ private def selected (p : Expr s c flag) : Check s c → Check s c → Check s c
 
 /-- Every evaluated intermediate must fit, even when a later operation would cancel it. -/
 def expression : Expr s c k → Check s c
+  | .scaleBy a n => all (expression a) (some (fits (.scaleBy a n)))
   | .add a b => all (all (expression a) (expression b)) (some (fits (.add a b)))
   | .sub a b => all (all (expression a) (expression b)) (some (fits (.sub a b)))
   | .le a b | .eq a b | .cons a b | .put _ a b => all (expression a) (expression b)

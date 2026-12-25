@@ -6,7 +6,13 @@ authoring path and Rust runtime. [Orders](Examples/Orders.lean) and
 references, a typed release command, a record event and a closed result.
 [Inventory](Examples/Inventory.lean) executes reserve and release on the same stock row.
 The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
-application parity and benchmark participation.
+application parity and benchmark participation. The [C# parity matrix](PARITY.md)
+tracks implementation boundaries and links to test evidence.
+
+The [relational programming plan](design/Relational.md) tracks shared typed
+projections, materialization, temporal evidence and infrastructure qualification.
+[Page sources](design/PageSources.md) cover incremental publication, source
+guarantees and online changes of units.
 
 The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
 and prepared plans. JSON remains the default. Use `cohesive build --framed`
@@ -22,7 +28,7 @@ Deterministic CBOR is the first compact codec to evaluate.
 | Entities | [Entity IR](Cohesive/Portable/EntityIR.lean) binds exact identity, direct references, invariants, typed seeds, point reads and initializers to [checked schemas](Cohesive/Portable/SchemaIR.lean) | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
 | Decisions | [Transitions](Cohesive/Transitions) defines the reference semantics and weakest preconditions. [Portable definitions](Cohesive/Portable/TransitionIR.lean) preserve guards, snapshot reads, writes and emissions through linking | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
 | Queries | [Relations](Cohesive/Relations) defines reference behavior. [Query IR](Cohesive/Portable/QueryIR.lean) retains scoped arguments, ordered projections, joins, groups and child observations | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
-| Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows |
+| Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows. [PostgreSQL recovery](design/ProcessParity.md) also covers typed workflow continuations and multiparty protocol turns |
 | Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
 | Transport and adapters | [Application IR](Cohesive/Portable/ApplicationIR.lean) links entities, operations, workflows and protocol bindings before [publication](Cohesive/Portable/ApplicationJson.lean) | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
 
@@ -32,6 +38,22 @@ Project them at the [application encoding boundary](Cohesive/Portable/Applicatio
 checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
 once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
 TypeScript or HTTP handlers would create an additional source of behavior.
+
+## Interactions and channels
+
+The [interaction plan](design/Interactions.md) covers typed computation ports,
+named flows and channel capability matching. Use `application.interactions`,
+`graph.linkFlows` and `channel.assess` to inspect a proposed binding.
+[Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
+settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
+compose source and sink ports through [reusable transformations](Examples/Proofs/Composition.lean).
+The same filter and projection can run on a snapshot or feed a keyed command
+or workflow start from a committed publication or row change. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
+late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
+commits a destination command or a workflow admission with each receipt.
+[Flow bindings](design/Interactions.md#flow-requirements-execution-and-realization)
+separate execution policy from settlement and channel evidence. Next,
+qualify separate target authorities and bounded retention.
 
 ## Standalone fulfillment
 
@@ -54,9 +76,9 @@ stays outside the application build.
 | [Reference application #715](https://github.com/cohesivesystems/cohesive/issues/715) | Create a draft, reserve two of five, submit and create exactly one reservation. Show three available through both views. Recover after a lost reply and restart without double effects. Exercise cancellation, rejection, compensation and replay. |
 | [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
 
-Keep admission policy explicit. The reference application persists admission.
-G0 retains admissions and results for one host lifetime, with a single bounded
-worker and durable mutation receipts. Both must distinguish a rejected domain
+Keep admission policy explicit. The host-local G0 profile retains admissions
+and results for one host lifetime. [Durable fulfillment](Examples/DurableFulfillment.lean)
+persists admissions and resumes interrupted work in PostgreSQL. Both must distinguish a rejected domain
 decision from a physical failure. A disconnected client cannot cancel accepted
 work. A process spans independent commits.
 
@@ -65,10 +87,10 @@ work. A process spans independent commits.
 [Benchmark](Examples/Benchmark.lean) now supplies the workflow, dynamic stock
 commands, reservation creation and live query. [Native Lean theorems](Examples/Proofs/Benchmark.lean)
 check stock preservation and compensation. The [standalone adapter and reproduction guide](../rust/examples/fulfillment/)
-cover PostgreSQL 17, atomic step receipts, a host-local queue and all eight
-HTTP routes. The public suite currently exercises a handwritten transport
-mapping over compiled methods. Generated routes, a frozen participant SDK
-and scored evaluation remain open under #725.
+cover PostgreSQL 17, atomic step receipts and the declarative HTTP contract.
+The [generic host](../rust/src/bin/cohesive-runtime.rs) serves the compiled
+application. Run the [storage and crash tests](../rust/examples/fulfillment/check.py)
+separately from scored evaluation of a frozen SDK under #725.
 
 ### Delivery order
 
@@ -110,7 +132,9 @@ and scored evaluation remain open under #725.
    the reservation keyed by the order. Follow an explicit release edge on
    submission rejection. Compare Lean and Rust traces including the ordering
    of failures. Direct submit must bypass stock and reservation writes.
-3. **Serve the two views.** Derive order details and reservation availability
+3. **Serve the two views.** Follow the [relational programming plan](design/relational-programming.md)
+   for typed sources, correlated queries, aggregation and execution placement.
+   Derive order details and reservation availability
    from the same live facts. Compare to `Query.eval` for missing rows, empty
    arrays, joins and multiplicity. Check ordinal ordering and the exact count
    and encoded byte limits independently per endpoint. Return no partial reads.

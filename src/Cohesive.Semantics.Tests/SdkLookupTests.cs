@@ -43,13 +43,19 @@ public sealed class SdkLookupTests : IDisposable
         var tools = Tools();
         var abort = tools.Lookup("Abort").Result;
         var batch = tools.LookupMany(["Abort", "TryTransition", "Transition"]).Result;
-        Assert.Equal(abort.Guidance, Assert.Single(batch.Guidance));
-        Assert.All(batch.Symbols, page => Assert.Equal(0, page.GuidanceIndex));
-        Assert.Empty(abort.Items);
-        Assert.Equal(0, abort.Total);
+        // The service hint can vary by symbol. The batch must preserve each single lookup.
+        Assert.Equal(2, batch.Guidance.Length);
+        Assert.All(batch.Symbols, page =>
+            Assert.Equal(tools.Lookup(page.Symbol).Result.Guidance, batch.Guidance[page.GuidanceIndex!.Value]));
+        Assert.Equal("TransitionRejection.Abort", Assert.Single(abort.Items).Signature);
+        Assert.Equal(1, abort.Total);
+        var concept = tools.Lookup("AbortAtomic").Result;
+        Assert.Empty(concept.Items);
+        Assert.Equal(0, concept.Total);
         Assert.Contains("process.Transition(Confirm", abort.Guidance);
         foreach (var name in new[] { "AbortAtomic", "rollback", "TryTransition", "Transition", "ProcessContext.Transition" })
-            Assert.Equal(abort.Guidance, tools.Lookup(name).Result.Guidance);
+            Assert.EndsWith(abort.Guidance!, tools.Lookup(name).Result.Guidance);
+        Assert.Contains("atomic-service", tools.Lookup("TryTransition").Result.Guidance);
         Assert.Null(tools.Lookup("Other.Abort").Result.Guidance);
         Assert.Null(tools.Lookup("Transition", offset: 1).Result.Guidance);
     }

@@ -139,6 +139,45 @@ public sealed class PostgresLocalTransactionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task ReusedPointReadsIsolateConcurrentPartitionsAndRecoverFromAmbiguity()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING"))
+            { MaxAutoPrepare = 8, AutoPrepareMinUsages = 2, MinPoolSize = 0, MaxPoolSize = 4 };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var table = "reuse_" + Guid.NewGuid().ToString("N");
+        var account = new DomainModelBuilder().Entity<Account>("test/reuse");
+        var mapping = PostgresEntityRepositoryMapping.For(account).Table("public", table)
+            .Identity(x => x.Id, "id").Partition(x => x.Tenant, "tenant").Column(x => x.Units, "units").Build();
+        var repository = PostgresPersistenceBindings.Define(new("local"), b => b.Entity(account, mapping))
+            .Bind(db, "test").Repository(account);
+        try
+        {
+            await using (var setup = db.CreateCommand($"""
+                CREATE TABLE {table}(id text, tenant text, units integer, observation_version bigint NOT NULL,
+                    PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES('a','one',1,0),('a','two',2,0),('b','two',3,0);
+                """)) await setup.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => repository.TryGetEntity(OperationContext.Create(), "a"));
+            Assert.Equal(new Account("b", "two", 3), await repository.TryGetEntity(OperationContext.Create(), "b"));
+            await Task.WhenAll(Enumerable.Range(0, 48).Select(async i =>
+            {
+                var tenant = i % 2 == 0 ? "one" : "two";
+                var id = i % 3 == 0 ? "b" : "a";
+                var expected = id == "a" ? new Account(id, tenant, 1 + i % 2)
+                    : tenant == "two" ? new Account(id, tenant, 3) : null;
+                var read = repository.TryGetEntity(OperationContext.Create(), id, new(partitionKey: tenant));
+                Assert.Equal(expected, await read);
+                Assert.Equal(expected, await read);
+            }));
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS {table}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task TwoMappedChangesCommitOrRollBackTogether()
     {
         await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
@@ -180,11 +219,14 @@ public sealed class PostgresLocalTransactionTests
             {
                 captured = tx;
                 Assert.Null(await adjust.ApplyAsync(tx, ctx, "scope", "missing", new(3), new("missing")));
-                var debit = await adjust.ApplyAsync(tx, ctx, "scope", "a", new(-2), new("debit"));
+                var debitTask = adjust.ApplyAsync(tx, ctx, "scope", "a", new(-2), new("debit"));
+                var debit = await debitTask;
                 var credit = await adjust.ApplyAsync(tx, ctx, "scope", "b", new(2), new("credit"));
                 Assert.Equal(3, Assert.Single(await read.ReadAsync(tx, "a")).Units);
                 Assert.Equal(2, Assert.Single(await read.ReadAsync(tx, "b")).Units);
                 Assert.True(debit!.Outcome && credit!.Outcome);
+                Assert.Same(debit, await debitTask);
+                Assert.Equal(new Account("a", "scope", 3), debit.State);
                 Assert.False((await adjust.ApplyAsync(tx, ctx, "scope", "a", new(-99), new("rejected")))!.Outcome);
                 if (abort) throw new ApplicationException("after both changes");
                 return true;

@@ -139,6 +139,9 @@ var access = new IdentityServiceInvocationAuthorization("warehouse", new("Site")
 // Pass access: access to Subjects(...). BindAtomic uses the same service policy for all four operations.
 ```
 
+For a second user's current membership, use `PostAs` with `ParticipantGrant.On`.
+Run `cohesive snippet PostAs` or MCP `learn(example: "ParticipantGrant")`. The grant applies at the selected transition, so place replay handling before it only when the caller's current grant suffices.
+
 A site selection is required even with no permission claims. For a fixed site use `ClaimsIdentityContextResolver` with `SelectScopeWithoutGrants = true`. The directory policy ignores all permission claims. Do not union subjects or use this policy for delegation. Existing policies without a directory retain grant semantics.
 
 The staffing authority owns `cohesive_identity.membership(actor, scope_kind, scope_id, active, capabilities)`. Insert or update effective capabilities there. Disable or delete to revoke. Principal or site suspension must disable affected memberships in the same commit. No asynchronous mirror, lagging replica or cached entitlement is safe here. Preserve the primary key and revision trigger across migrations. Never reset the sequence or restore an older authority under live requests. Use one primary, a trusted schema owner and separate administration privileges. Command connections require SELECT and permission to lock the membership row (PostgreSQL requires UPDATE privilege on at least one column for FOR SHARE).

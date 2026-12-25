@@ -11,13 +11,13 @@ use super::strict;
 #[cfg(all(test, feature = "host"))]
 mod tests;
 
+use super::Fingerprint;
 use super::{
     Artifact, Catalog, Check, fingerprint,
     model::{EnumSchema, Target, enum_catalog},
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Deployment identity covers the complete frame or the legacy model.
@@ -78,6 +78,44 @@ fn condition(op: &Value) -> Check<Option<SubjectCondition>> {
         .transpose()
 }
 
+// Only visit workflow control edges. Payload literals
+// with a field named "atomic" must never manufacture a capability.
+fn workflow_requirements(node: &Value, tags: &mut BTreeSet<Capability>) {
+    if node.get("matchOne").is_some() {
+        tags.insert(Capability::CardinalityHandlers);
+        return;
+    }
+    if let Some(join) = node.pointer("/fork/join") {
+        workflow_requirements(&join["yes"], tags);
+        workflow_requirements(&join["no"], tags);
+        return;
+    }
+    if node.get("saga").is_some() {
+        tags.extend([Capability::AtomicWorkflows, Capability::SagaCompensation]);
+        return;
+    }
+    if node.get("atomic").is_some() {
+        tags.insert(Capability::AtomicWorkflows);
+    }
+    for (edge, count) in [
+        ("choice", 2),
+        ("perform", 2),
+        ("match", 2),
+        ("atomic", 2),
+        ("rollback", 1),
+        ("fetch", 1),
+        ("nonempty", 1),
+        ("forEach", 1),
+    ] {
+        if let Some(parts) = node.get(edge).and_then(Value::as_array) {
+            for child in parts.iter().rev().take(count) {
+                workflow_requirements(child, tags);
+            }
+            return;
+        }
+    }
+}
+
 fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTreeSet<Capability>> {
     let mut tags = BTreeSet::new();
     for group in array(model, "entities")? {
@@ -128,7 +166,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
     for query in array(model, "queries")? {
         let profile = Vec::<Capability>::deserialize(&query["requires"])
             .map_err(|e| format!("query capability profile: {e}"))?;
-        if profile != super::query::REQUIREMENTS {
+        let plan = super::codec::Node::<Vec<String>, Target>::deserialize(&query["plan"])
+            .map_err(|e| format!("query plan: {e}"))?;
+        if profile != super::query::profile(&plan) {
             return Err("unsupported query capability profile".into());
         }
         tags.extend(profile);
@@ -147,6 +187,15 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
             return Err(format!("workflow result mismatch for '{}'", target.id));
         }
         let body = pair.get_mut(1).ok_or("expected workflow body")?;
+        workflow_requirements(&body["entry"], &mut tags);
+        for block in array(body, "continuations")? {
+            workflow_requirements(&block[1], &mut tags);
+        }
+        if let Some(value) = body.get("atomicIsolation") {
+            super::codec::Isolation::deserialize(value)
+                .map_err(|_| "invalid workflow isolation")?;
+            tags.insert(Capability::AtomicWorkflows);
+        }
         if let Some(value) = body.get("durability") {
             if super::codec::WorkflowDurability::deserialize(value).ok()
                 != Some(super::codec::WorkflowDurability::Required)
@@ -157,6 +206,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
         }
         definition(body)?;
         dependencies(body, &mut tags)?;
+    }
+    if model.get("service").is_some() {
+        tags.insert(Capability::ServiceOperations);
     }
     for endpoint in array(model, "endpoints")? {
         // Match the same variants as the linker. A future transport must
@@ -173,6 +225,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
                 Capability::HttpView,
                 Capability::Navigation,
             ]),
+            Endpoint::Transaction(..) => {
+                tags.extend([Capability::Http, Capability::HttpTransaction])
+            }
             Endpoint::Admission(..) => tags.extend([Capability::Http, Capability::HttpAdmission]),
             Endpoint::Action(..) => tags.extend([
                 Capability::Http,
@@ -189,10 +244,9 @@ fn normalize(model: &mut Value, results: &[(Target, EnumSchema)]) -> Check<BTree
 // codec. String keys sort by UTF-8 bytes. Integers never pass through f64.
 pub(super) fn semantic_hash(domain: &[u8], mut value: Value) -> Check<String> {
     value.sort_all_objects();
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(serde_json::to_vec(&value).map_err(|e| e.to_string())?);
-    Ok(format!("{:x}", hash.finalize()))
+    let mut hash = Fingerprint::new(domain);
+    hash.json(&value)?;
+    Ok(hash.finish())
 }
 
 #[derive(Clone, Copy)]

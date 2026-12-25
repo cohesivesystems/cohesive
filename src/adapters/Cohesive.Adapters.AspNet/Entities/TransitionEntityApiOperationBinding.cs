@@ -74,13 +74,12 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
             var input = createTransitionInput is null
                 ? request
                 : createTransitionInput(requestContext, request);
+            var commandInput = ToPortableValue(input, plan.Definition.Input,
+                isSupplied: createTransitionInput is not null || operation.RequestType != typeof(void));
             var decision = TransitionReferenceInterpreter.DecideFullState(
                 plan,
                 options.CreateActivationId(httpContext, operation),
-                ToPortableValue(
-                    input,
-                    plan.Definition.Input,
-                    isSupplied: createTransitionInput is not null || operation.RequestType != typeof(void)),
+                commandInput,
                 PortableValue.Concrete(
                     plan.Definition.Observation,
                     ObservationValue.FromObject(state.Fields)));
@@ -120,7 +119,7 @@ sealed class TransitionEntityApiOperationBinding : EntityApiOperationBinding
             try
             {
                 updated = await EntityApiRequestSupport.CommitAsync(
-                        commitContext, options, expectedToken, envelopes)
+                        commitContext, options, expectedToken, envelopes, commandInput)
                     .ConfigureAwait(false);
             }
             catch (ObservationConcurrencyConflictException)

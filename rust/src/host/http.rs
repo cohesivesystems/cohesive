@@ -1,4 +1,9 @@
 //! Native HTTP listener and common revision-pinned replies.
+#[cfg(feature = "databases")]
+mod cursor;
+#[cfg(feature = "databases")]
+mod pages;
+
 use super::runtime::problem;
 use crate::plan::{runtime::REVISION_HEADER, valid_id};
 use crate::{
@@ -28,6 +33,15 @@ pub(super) async fn serve(router: Router, started: Instant) -> Result<(), String
         .map_err(|e| e.to_string())
 }
 
+/// Keep transport failures distinct from syntax errors in a fully read body.
+pub(super) fn body_problem(error: axum::extract::rejection::BytesRejection) -> ProblemCode {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ProblemCode::BodyTooLarge
+    } else {
+        ProblemCode::UnreadableBody
+    }
+}
+
 pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> Response {
     reply_bytes(
         code,
@@ -36,7 +50,11 @@ pub(super) fn reply(code: StatusCode, body: impl Serialize, revision: &str) -> R
     )
 }
 
-pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> Response {
+pub(super) fn reply_bytes(
+    code: StatusCode,
+    bytes: impl Into<axum::body::Body>,
+    revision: &str,
+) -> Response {
     (
         code,
         [
@@ -44,14 +62,19 @@ pub(super) fn reply_bytes(code: StatusCode, bytes: Vec<u8>, revision: &str) -> R
             (REVISION_HEADER, revision),
             ("cache-control", "no-store"),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response()
 }
 
 // Split before decoding. An escaped separator belongs to the opaque key,
 // never to route syntax. The development profile uses ASCII keys throughout.
-fn opaque_segment(raw: &str) -> Option<String> {
+pub(super) fn opaque_segment(raw: &str) -> Option<String> {
+    let value = decode(raw)?;
+    (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
+}
+
+fn decode(raw: &str) -> Option<String> {
     let mut bytes = raw.bytes();
     let mut decoded = Vec::with_capacity(raw.len());
     while let Some(b) = bytes.next() {
@@ -63,12 +86,11 @@ fn opaque_segment(raw: &str) -> Option<String> {
             b
         });
     }
-    let value = String::from_utf8(decoded).ok()?;
-    (super::storage::opaque(&value) && !matches!(value.as_str(), "." | "..")).then_some(value)
+    String::from_utf8(decoded).ok()
 }
 
 // Match complete segments only. The planner checks placeholder order and uniqueness.
-fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
+pub(super) fn key(route: &str, path: &str, opaque: bool) -> Option<(String, String)> {
     let mut parts = path.split('/');
     let (mut partition, mut id) = ("", "");
     for segment in route.split('/') {
@@ -106,6 +128,23 @@ pub(super) fn empty(status: StatusCode, revision: &str) -> Response {
         .into_response()
 }
 
+pub(super) fn failure(code: ProblemCode, rev: &str) -> Response {
+    let (status, body) = problem(code);
+    reply(status, body, rev)
+}
+
+pub(super) fn check_revision(rev: &str, headers: &HeaderMap) -> Result<(), Response> {
+    let mut pins = headers.get_all(REVISION_HEADER).iter();
+    let pin = pins.next();
+    if pins.next().is_some() {
+        return Err(failure(ProblemCode::DuplicateRevision, rev));
+    }
+    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
+        return Err(failure(ProblemCode::RevisionMismatch, rev));
+    }
+    Ok(())
+}
+
 // Only explicitly declared verbs participate, including when two verbs share a path.
 pub(super) fn select<'a>(
     app: &'a Application,
@@ -113,37 +152,28 @@ pub(super) fn select<'a>(
     method: &Method,
     uri: &Uri,
 ) -> Result<(&'a Route, String, String), Response> {
-    let rev = &app.revision;
-    let fail = |code| {
-        let (status, body) = problem(code);
-        reply(status, body, rev)
-    };
-    let mut pins = headers.get_all(REVISION_HEADER).iter();
-    let pin = pins.next();
-    if pins.next().is_some() {
-        return Err(fail(ProblemCode::DuplicateRevision));
-    }
-    if pin.is_some_and(|value| value.as_bytes() != rev.as_bytes()) {
-        return Err(fail(ProblemCode::RevisionMismatch));
-    }
+    let mut rev = app.revision.as_str();
     let mut get = false;
     let mut post = false;
     for route in &app.routes {
         let Some((partition, id)) = key(&route.path, uri.path(), app.receipts.is_some()) else {
             continue;
         };
+        rev = route.revision(app);
         get |= route.get;
         post |= !route.get;
         if method != if route.get { Method::GET } else { Method::POST } {
             continue;
         }
+        check_revision(rev, headers)?;
         return Ok((route, partition, id));
     }
+    check_revision(rev, headers)?;
     if !get && !post {
         return Err(if app.receipts.is_some() {
             not_found(rev)
         } else {
-            fail(ProblemCode::UnknownRoute)
+            failure(ProblemCode::UnknownRoute, rev)
         });
     }
     let allow = if get && post {
@@ -153,9 +183,38 @@ pub(super) fn select<'a>(
     } else {
         "POST"
     };
-    let mut response = fail(ProblemCode::MethodNotAllowed);
+    Err(method_not_allowed(allow, rev))
+}
+
+pub(super) fn method_not_allowed(allow: &'static str, rev: &str) -> Response {
+    let mut response = failure(ProblemCode::MethodNotAllowed, rev);
     response
         .headers_mut()
         .insert("allow", allow.parse().unwrap());
-    Err(response)
+    response
+}
+
+#[tokio::test]
+async fn body_failures_preserve_the_transport_status() {
+    use axum::{
+        body::{Body, Bytes},
+        extract::{FromRequest, Request},
+    };
+    use futures_util::stream;
+    let broken = Body::from_stream(stream::once(async {
+        Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+    }));
+    for (body, code) in [
+        (broken, ProblemCode::UnreadableBody),
+        (
+            Body::from(vec![0; 2 * 1024 * 1024 + 1]),
+            ProblemCode::BodyTooLarge,
+        ),
+    ] {
+        let rejection = Bytes::from_request(Request::new(body), &())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status().as_u16(), code.status());
+        assert_eq!(body_problem(rejection), code);
+    }
 }

@@ -44,6 +44,10 @@ using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes 
 {
     routes.Bind(rendering, api.Render.BindIdempotentJson(client, "render", "renders"));
     routes.Bind(publishing, api.Publish.BindIdempotentJson(client, "publish", "publications"));
+}, options: new PostgresDeliveryOptions
+{
+    // RetryAfter defaults to max(2 s, RequestTimeout + 250 ms). A cap must cover that lease.
+    RequestTimeout = TimeSpan.FromSeconds(2)
 });
 #endregion DeliverFrom
 

@@ -49,7 +49,7 @@ public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOu
         if (!IsPending(row)) throw new InvalidOperationException("The request is not eligible.");
         var key = EntityRequestDefinition.Text(row, Key);
         if (string.IsNullOrWhiteSpace(key)) throw new InvalidOperationException("Missing durable request key.");
-        return (key, EntityRequestDefinition.Project(row, Input).Deserialize<TInput>()!);
+        return (key, EntityRequestDefinition.Project(row, Input).Deserialize<TInput>(bytesEncoding: ObservationBytesJsonEncoding.Base64String)!);
     }
 
     /// <summary>Verify a decision with a retained key. For consumed keys the original input is required.</summary>
@@ -61,14 +61,19 @@ public sealed class EntityDecisionEffect<TEntity,TInput,TResult,TDisposition,TOu
     }
 
     /// <summary>Verify the terminal key policy and decision against the original, fenced request.</summary>
-    public bool Retains(TEntity state, string key, TInput input, TDisposition disposition)
+    public bool Retains(TEntity state, string key, TInput input, TDisposition disposition) =>
+        RetentionFailure(state, key, input, disposition) is null;
+
+    /// <summary>Check the terminal key policy and recorded decision without exposing their values.</summary>
+    public EffectRetentionFailure? RetentionFailure(TEntity state, string key, TInput input, TDisposition disposition)
     {
-        if (string.IsNullOrWhiteSpace(key)) return false;
+        if (string.IsNullOrWhiteSpace(key)) return EffectRetentionFailure.KeyMismatch;
         var row = ObservationValue.FromObject(state);
-        if (IsPending(row) || EntityRequestDefinition.Text(row, Key) != (ConsumesKey ? "" : key))
-            return false;
+        if (EntityRequestDefinition.Text(row, Key) != (ConsumesKey ? "" : key))
+            return EffectRetentionFailure.KeyMismatch;
+        if (IsPending(row)) return EffectRetentionFailure.DecisionMismatch;
         if (ConsumesKey) ArgumentNullException.ThrowIfNull(input);
         var actual = readback(state, key, input);
-        return EqualityComparer<TDisposition>.Default.Equals(actual, disposition);
+        return EqualityComparer<TDisposition>.Default.Equals(actual, disposition) ? null : EffectRetentionFailure.DecisionMismatch;
     }
 }

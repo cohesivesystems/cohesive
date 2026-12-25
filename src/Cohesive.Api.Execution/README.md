@@ -580,3 +580,83 @@ contract passes. A rejected decoded body yields the declared 400 problem with co
 `services.input.invalid` before projecting the Process input. Neither HTTP predicates nor claims
 mapping are part of the portable Process. Keep business invariants inside transitions or Processes
 for callers that bypass HTTP.
+
+### Return a typed view after an atomic command
+
+A reservation can be newly applied or already recorded. Both callers should receive the
+current balance. Declare the outcome table and grant once for the service.
+
+```csharp
+var service = Service.Define(new("shop/orders"), new("1"), reserve.Provenance)
+    .Subjects<Decision>(new("orders.write"), r => r
+        .Ok(Decision.Applied, Decision.Replay)
+        .NotFound(Decision.Missing)
+        .Conflict(Decision.Refused, "Unavailable"),
+        access: new("tenant", new("Tenant")))
+    .Post("reserve", "/orders/{id}/reserve", reserve, project: ReadBalance)
+    .Build();
+
+async Task<SubjectResult<Balance>> ReadBalance(OperationContext context, string id) =>
+    await balances.ReadAsync(id, context.CancellationToken) is { } row
+        ? SubjectResult<Balance>.Ok(row)
+        : SubjectResult<Balance>.NotFound();
+```
+
+The command grant must include disclosure of this view. Restrict the reader to the authorized
+scope and subject. The reader runs after commit, so it may observe later changes. A missing or
+conflicting view returns 404 or 409 without reversing the command. A failed read is safe to retry
+only if the command itself is idempotent. The typed reader belongs to HTTP binding and does not
+enter the portable Process.
+
+The default timeout is five seconds per command. Pass a timeout before the response rules to
+override it for the group. Each Process declares its isolation. A POST can override the write
+grant. With a coded conflict, an unhandled strict transition rejection or singleton cardinality
+mismatch rolls back and uses the same 409 body. Authorization and infrastructure failures remain
+distinct. A handled TryTransition result is an ordinary decision.
+
+Use `Bindings.BindAtomic(scope, service)` for a DI host. An existing ASP.NET host can instead
+register same-named policies with `AddCohesiveAuthorization()` and call
+`app.MapServices(service, persistence.ForServices(), scope)` after preparing storage.
+Both paths validate the group, bind one transaction per command and stage the routes before
+publication. The ASP.NET policy does not replace runtime ownership checks.
+
+For a command with a bounded PostgreSQL query, supply an additional grant through
+`ForServices(authorizeQuery: ...)`. Check the operation and exact query reference, and constrain
+the input and scope. A missing grant fails setup. Receipt-enabled mappings require explicit
+`atomicReceipts: AtomicReceiptPolicy.StateOnly` for existing-row commands using state for
+idempotency. This cannot bypass a receipt, history or outbox store attached to the service.
+
+### A second current grant on an atomic command
+
+Use a directory-backed subject group and an input implementing `IActorCommand` with a required
+`string Actor`. The service checks that field against the authenticated principal even for
+direct invocations. A literal command path can bind just the authenticated caller.
+It still requires a JSON object and current directory membership. Extra fields cannot replace the actor.
+
+```csharp
+.PostAs("close", "/desk/close", new CloseDesk(domain),
+    actor => new CloseDeskCommand(actor.Id), requireEmptyObject: true, write: new("desk.control"))
+```
+
+The optional `requireEmptyObject: true` accepts `{}` and rejects unknown fields before executing the command. Omit it to ignore extra fields. Both forms require a JSON object. Neither needs a request DTO or converter.
+
+For typed JSON on a literal path pass `[]` and use the route, caller and body overload.
+When the route identifies a subject, declare the required parameter names.
+
+```csharp
+.PostAs("approve", "/orders/{id}/requests/{reference}", new Approve(domain),
+    ["id", "reference"],
+    (route, caller) =>
+        new Approval(route["id"], route["reference"], caller.Id),
+    write: new("requests.approve"),
+    participant: ParticipantGrant.On(domain.Requests, domain.Approve,
+        row => row.ProposedBy, new("requests.write")))
+```
+
+The two-argument mapping accepts a JSON object and ignores its fields. To use validated body fields,
+add a typed third argument to the mapping. PostgreSQL checks the caller on every attempt. Immediately before applying the selected
+transition it reads the other user from the locked entity and holds both local membership
+locks until commit. By default the users must differ. A replay path that returns before
+that transition rechecks only the caller. Route every first acceptance through the guarded
+transition. The policy is local to this service binding and covers one existing subject,
+one direct, required text field and one grant. It cannot protect writes made outside this binding.

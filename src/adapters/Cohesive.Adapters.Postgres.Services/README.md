@@ -3,6 +3,17 @@
 Optional integration of `Cohesive.Api.Execution` service selections with PostgreSQL runtime readers and
 `Cohesive.Infra` evidence. The base PostgreSQL adapter does not depend on service hosting.
 
+## Current membership and approvals
+
+Use the same primary data source for the mapped entities and `PostgresMembershipDirectory`.
+For a command requiring two users, run `cohesive snippet PostAs` or MCP `learn(example: "ParticipantGrant")`.
+Bind the authenticated user to `IActorCommand.Actor` in `PostAs`. The directory checks that user's
+grant on every command. `ParticipantGrant.On` checks a distinct user from the locked row
+when the Process invokes the selected transition. A replay that returns earlier skips only
+the participant check. Every first approval must reach that transition.
+
+## Infrastructure
+
 For infrastructure authoring, use
 `infra.Resource(store).Persistent().Postgres(bindings, endpoints.Plan)`.
 This prepares the selected queries once, contributes provider-neutral requirements and retains the exact

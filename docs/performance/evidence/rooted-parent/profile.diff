@@ -1,0 +1,40 @@
+--- a/src/Cohesive.Relations/Authoring/RootedPage.cs
++++ b/src/Cohesive.Relations/Authoring/RootedPage.cs
+@@ -275,0 +276 @@
++        Probe.Mark();
+@@ -277,0 +279 @@
++            Probe.End(0);
+@@ -283,0 +286 @@
++            Probe.End(1);
+--- a/src/Cohesive.Relations/Authoring/RootedDifferential.cs
++++ b/src/Cohesive.Relations/Authoring/RootedDifferential.cs
+@@ -242,0 +243 @@
++        Probe.Mark();
+@@ -243,0 +245 @@
++        Probe.End(2);
+@@ -250,0 +253 @@
++        Probe.End(3);
+--- /dev/null
++++ b/src/Cohesive.Relations/Authoring/Probe.cs
+@@ -0,0 +1,9 @@
++using System.Diagnostics;
++namespace Cohesive.Relations.Authoring;
++public static class Probe
++{
++    public static readonly long[] Time=new long[4], Bytes=new long[4];
++    static long t,b;
++    public static void Mark(){t=Stopwatch.GetTimestamp();b=GC.GetAllocatedBytesForCurrentThread();}
++    public static void End(int i){Time[i]+=Stopwatch.GetTimestamp()-t; Bytes[i]+=GC.GetAllocatedBytesForCurrentThread()-b; Mark();}
++}
+--- a/src/Cohesive.Relations.Benchmarks/RootedAcquisitionProfile.cs
++++ b/src/Cohesive.Relations.Benchmarks/RootedAcquisitionProfile.cs
+@@ -125 +125 @@
+-        calls = 0;
++        calls = 0; Array.Clear(Probe.Time); Array.Clear(Probe.Bytes);
+@@ -134,0 +135 @@
++        for(int i=0;i<4;i++) Console.WriteLine($"{i},{Probe.Time[i]*1e6/Stopwatch.Frequency/count:F2},{Probe.Bytes[i]/count}");
+@@ -148,2 +149,2 @@
+-            new RootedAcquisitionProfile(size, 1, false).Measure(count);
+-            foreach (var fanout in new[] { 1, 8, 32 })
++
++            foreach (var fanout in new[] { 32 })

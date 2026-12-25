@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../adapters/Cohesive.Adapters.Postgres/Cohesive.Adapters.Postgres.csproj" />
+
+    <ProjectReference Include="../Cohesive.Application/Cohesive.Application.csproj" />
     <ProjectReference Include="../Cohesive.Api/Cohesive.Api.csproj" />
     <ProjectReference Include="../Cohesive.Processes/Cohesive.Processes.csproj" />
     <ProjectReference Include="../Cohesive.Semantics/Cohesive.Semantics.csproj" />

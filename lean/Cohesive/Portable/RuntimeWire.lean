@@ -20,6 +20,48 @@ abbrev Payload := Json
 /-- An object whose field types are supplied by a linked shape. -/
 abbrev Object := Std.TreeMap String Json
 
+/-- Direct rooted refresh. Supply at least one complete logical row. -/
+structure RootedChange where
+  /-- Logical root or child collection in the mapping. -/
+  input : String
+  /-- Required for updates and deletes, omitted on insert. -/
+  before? : Option Payload := none
+  /-- Required for updates and inserts, omitted on delete. -/
+  after? : Option Payload := none
+  deriving ToJson
+
+/-- Offline routing for one change, before resolving any reverse dependencies. -/
+structure RootedImpact where
+  /-- Distinct identities in before/after order. -/
+  keys : List String
+  /-- When present, keys name this lookup's targets. Otherwise they name roots. -/
+  lookup? : Option String := none
+  deriving ToJson
+
+/-- Durable progress of a private rooted generation. -/
+structure RootedCheckpoint where
+  /-- Opaque identifier preserved across retries and promotion. -/
+  generation : String
+  /-- Last committed root. Absent until the first page commits. -/
+  lastRoot? : Option String := none
+  /-- Inputs pinned to indexed current owners for this generation, if requested. -/
+  sourceLookups? : Option (List String) := none
+  deriving ToJson
+
+/-- One consistent observation of publication and rebuild progress. -/
+structure RootedStatus where
+  /-- Named view instance. -/
+  name : String
+  /-- Exact artifact digest identifying this projection and placement. -/
+  revision : String
+  /-- Generation visible to point reads, absent before first publication. -/
+  published? : Option String := none
+  /-- Private build, present alongside the published ID during replacement. -/
+  pending? : Option RootedCheckpoint := none
+  /-- Inputs pinned to indexed current owners for this generation, if requested. -/
+  sourceLookups? : Option (List String) := none
+  deriving ToJson
+
 /-- HTTP uses this header for the optional request pin and actual response revision. -/
 def revisionHeader := "x-cohesive-revision"
 
@@ -137,6 +179,53 @@ structure Decision (Row Events Links Token : Type) where
   references? : Option Links
   deriving ToJson, FromJson
 
+/-- Net difference from an immutable resident snapshot. Applying changes to
+the original row recovers the full Decision, including on rejection. -/
+structure Delta (Changes Events Links Token : Type) where
+  /-- Whether the transition was accepted. -/
+  applied : Bool
+  /-- Only fields whose final value differs. Empty on rejection. -/
+  changes : Changes
+  /-- Same ordered events as the full decision. -/
+  emissions : Events
+  /-- External outcome value. -/
+  outcome : Token
+  /-- Omitted only for external roots. -/
+  references? : Option Links
+  deriving ToJson, FromJson
+
+/-- Internal resident binary protocol, independent of artifact revisions. -/
+def previewVersion : Nat := 1
+
+/-- Positional encodings for a single admitted preview plan. -/
+inductive SlotKind where
+  /-- Exact JavaScript safe integer in a little-endian binary64. -/
+  | integer
+  /-- Single byte, zero or one. -/
+  | flag
+  /-- UTF-8 with a little-endian 32-bit byte count. -/
+  | text
+  /-- Little-endian 16-bit index into the external token list. -/
+  | cases : List String → SlotKind
+  deriving ToJson, FromJson
+
+/-- A private layout bound to the loaded artifact by the codec handshake.
+Slot order is local to this instance and never enters persisted identity. -/
+structure PreviewLayout where
+  /-- Binary protocol version checked before the first request. -/
+  version : Nat
+  /-- All command fields in positional order. -/
+  command : List (String × SlotKind)
+  /-- Full state schema indexed by changed field number. -/
+  state : List (String × SlotKind)
+  /-- Record fields in order, or null for text emissions. -/
+  event : Option (List (String × SlotKind))
+  /-- External tokens indexed by decision ordinal. -/
+  outcomes : List String
+  /-- Null omits references, false means an empty map, true adds a JSON tail. -/
+  references : Option Bool
+  deriving ToJson, FromJson
+
 /-- Snapshot execution takes both named arguments and caller-owned source bags. -/
 structure Snapshot (Args Sources : Type) where
   /-- Named arguments, excluding trusted partition scope. -/
@@ -149,6 +238,27 @@ structure Snapshot (Args Sources : Type) where
 structure QueryRequest where
   /-- Named arguments for the admitted statement. -/
   args : Object
+  deriving ToJson, FromJson
+
+/-- Forward navigation over one fresh observation. A missing endpoint
+cursor is explicit JSON null. Tokens stay opaque to clients. -/
+structure PageInfo where
+  /-- Another matching row existed in this observation. -/
+  hasNextPage : Bool
+  /-- Applied page size, including for a short final page. -/
+  limit : Nat
+  /-- Position of the first emitted row, if present. -/
+  startCursor : Option String
+  /-- Position to use for the next request, if present. -/
+  endCursor : Option String
+  deriving ToJson, FromJson
+
+/-- Cursor GET response. The declaration determines the item schema. -/
+structure CursorPage (Item : Type) where
+  /-- Matching rows in the declared order. -/
+  items : List Item
+  /-- Continuations for this result. -/
+  pageInfo : PageInfo
   deriving ToJson, FromJson
 
 -- The catalog owns the closed set of semantic errors. Their JSON operands

@@ -59,6 +59,9 @@ public static class DurableOperationFailureCodes
     /// <summary>A typed durable reconciliation handler could not interpret the retained canonical evidence.</summary>
     public const string TypedRequestReconciliationInvalid = "operation.typedRequest.reconciliation.invalid";
 
+    /// <summary>A restored pending Request may already have reached its target.</summary>
+    public const string HistoryLoss = "operation.historyLost";
+
     /// <summary>A claim expired before the durable dispatch boundary.</summary>
     public const string ClaimExpiredBeforeDispatch = "operation.claim.expiredBeforeDispatch";
 
@@ -1177,6 +1180,29 @@ public sealed class DurableOperationReferenceExecutor
         return new(replacement, DurableOperationClaimDisposition.Claimed, claim);
     }
 
+    /// <summary>Fence an uncertain initial Request for reconciliation without recording a physical dispatch.</summary>
+    /// <remarks>Persist only the returned state. An intermediate live claim would permit dispatch after a crash.</remarks>
+    public DurableOperationState RequireInitialReconciliation(
+        DurableOperationState state,
+        OperationAttemptId attemptId,
+        string claimant,
+        DateTimeOffset observedAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.Status != DurableOperationStatus.Pending || state.Binding.ReconciliationTarget is null)
+            throw new InvalidOperationException("Expected a pending Request with a declared reconciliation target.");
+
+        var result = Claim(state, attemptId, claimant, observedAtUtc);
+        var attempt = result.State.CurrentAttempt
+            ?? throw new InvalidOperationException("The initial recovery claim could not be acquired.");
+        var failed = new DurableOperationAttempt(
+            attempt.Ordinal, attempt.Claim, DurableOperationAttemptStage.Failed,
+            dispatchedAtUtc: null, completedAtUtc: observedAtUtc,
+            failure: new(DurableOperationFailurePhase.HistoryLoss, DurableOperationEffectEvidence.Ambiguous,
+                DurableOperationFailureDisposition.Retryable, DurableOperationFailureCodes.HistoryLoss));
+        return Replace(state, attempts: [failed], recoveryRequirement: DurableOperationRecoveryRequirement.Reconcile);
+    }
+
     /// <summary>Renews one live claimed or dispatched attempt without changing its ownership fence.</summary>
     /// <param name="state">Current durable operation state.</param>
     /// <param name="attemptId">Live physical attempt identity.</param>
@@ -1569,6 +1595,8 @@ public sealed class DurableOperationReferenceExecutor
                 outcome.ReplyOrigin,
                 observedAtUtc,
                 DurableOperationAttemptStage.Acknowledged),
+            DurableOperationFailureObservation { Failure.Phase: DurableOperationFailurePhase.HistoryLoss } =>
+                new(state, DurableOperationObservationDisposition.InvalidEvidence),
             DurableOperationFailureObservation failure => RecordFailure(
                 state,
                 current,

@@ -285,7 +285,8 @@ public sealed record ProcessActivation
                 "Activation admission operating points cannot contain null entries.",
                 nameof(admissionOperatingPoints));
         }
-        if (normalizedAdmission.GroupBy(static point => point.Node).Any(static group => group.Count() > 1))
+        if (normalizedAdmission.Length > 1
+            && normalizedAdmission.GroupBy(static point => point.Node).Any(static group => group.Count() > 1))
         {
             throw new ArgumentException(
                 "An activation cannot repeat a bounded-work admission node.",
@@ -298,8 +299,9 @@ public sealed record ProcessActivation
                 "Child cancellation-closure observations cannot contain null entries.",
                 nameof(childCancellationClosures));
         }
-        if (normalizedClosures.GroupBy(static closure => closure.IntentId, StringComparer.Ordinal)
-            .Any(static group => group.Distinct().Count() > 1))
+        if (normalizedClosures.Length > 1
+            && normalizedClosures.GroupBy(static closure => closure.IntentId, StringComparer.Ordinal)
+                .Any(static group => group.Distinct().Count() > 1))
         {
             throw new ArgumentException(
                 "One activation cannot present conflicting closure evidence for a child cancellation intent.",
@@ -312,10 +314,13 @@ public sealed record ProcessActivation
         Context = context ?? throw new ArgumentNullException(nameof(context));
         Inputs = normalized;
         Cancellation = cancellation;
-        AdmissionOperatingPoints = [.. normalizedAdmission.OrderBy(static point => point.Node.Value, StringComparer.Ordinal)];
-        ChildCancellationClosures = [.. normalizedClosures
-            .Distinct()
-            .OrderBy(static closure => closure.IntentId, StringComparer.Ordinal)];
+        // Empty and singleton arrays are already canonical after the null checks.
+        AdmissionOperatingPoints = normalizedAdmission.Length <= 1
+            ? normalizedAdmission
+            : [.. normalizedAdmission.OrderBy(static point => point.Node.Value, StringComparer.Ordinal)];
+        ChildCancellationClosures = normalizedClosures.Length <= 1
+            ? normalizedClosures
+            : [.. normalizedClosures.Distinct().OrderBy(static closure => closure.IntentId, StringComparer.Ordinal)];
     }
 
     /// <summary>Caller-assigned stable activation identity.</summary>

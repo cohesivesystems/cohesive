@@ -25,8 +25,8 @@ pub(super) struct Plan<'a> {
 
 fn grouped(n: &Prepared) -> bool {
     match n {
-        Node::Group(..) => true,
-        Node::Filter(x, _) | Node::Project(x, _) => grouped(x),
+        Node::Join(..) | Node::SumOver(..) | Node::Group(..) => true,
+        Node::Page(x, _) | Node::Filter(x, _) | Node::Project(x, _) => grouped(x),
         Node::LeftJoin(_, x, y, ..) | Node::Bind(_, x, y, ..) => grouped(x) || grouped(y),
         Node::Scan(_) => false,
     }
@@ -138,7 +138,13 @@ impl Resolve<'_> {
         }
         let input = selected?;
         fields.insert(input.key);
-        input.validate(self.q, &fields)?;
+        // A terminal page also reports missing scoped indexes. Defer that
+        // check until all source mappings and the grouped order are known.
+        if matches!(self.q.plan, Node::Page(..)) {
+            input.validate_mapping(self.q, &fields)?;
+        } else {
+            input.validate(self.q, &fields)?;
+        }
         let binding = input.binding;
         let (_, table) = binding.adapter.native().ok_or_else(|| {
             reject(
@@ -183,6 +189,13 @@ impl Resolve<'_> {
         let mut read = |e, slots: &mut Fields| demand(e, path, slots, params);
         let input = format!("{path}.input");
         match n {
+            Page(x, _) if path == "root" => self.visit(x, &input, fields, params),
+            Join(..) | SumOver(..) => Err(reject(
+                RejectionCode::AggregateExpression,
+                path,
+                "requires a window-capable relational binding",
+            )),
+            Page(..) => Err(placement::unsupported_page(path)),
             Scan(_) => Err(reject(
                 RejectionCode::AggregateScope,
                 path,

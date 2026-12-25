@@ -64,7 +64,10 @@ Lean's JSON reader supports inspection. Rust admits the deployment and
 computes the physical pin. The host accepts only a fresh plan matching
 the approved pin. SQL text in a saved explanation is never execution input.
 
-Valid v4 reports retain their fingerprints. Omit `maxAggregateRows` to use
+The [SQL renderer migration](SQL.md#compatibility-with-existing-deployments)
+changes physical pins for composed aggregate statements within v4. Re-run
+`explain` and approve the new pins before deploying affected queries.
+Omit `maxAggregateRows` to use
 the planner bound. Explicit `null` is invalid. Supply consistency,
 guarantees and column encodings as string tokens.
 
@@ -84,8 +87,9 @@ guarantees and column encodings as string tokens.
   deployment separately from the model. A domain identifies one execution
   and snapshot boundary. Two servers running PostgreSQL need separate IDs.
 - `stages` exposes the actual statement with positional parameters, projected
-  fields, batch size and enforced limits. `$1` is the trusted partition and
-  `$2` the named key argument. Bind both as text. `rejected` records why
+  fields, batch size and enforced limits. Bind in the reported parameter
+  order. Scoped lookups use `$1` for the trusted partition and `$2` for
+  the text key. Pages may also bind signed integers. `rejected` records why
   an alternative was unavailable. Match its stable `code` and logical `node`
   when tooling needs to distinguish a missing mapping from a policy failure.
   The [v4 rejection codes](../lean/Cohesive/Portable/PlacementWire.lean)
@@ -116,6 +120,16 @@ Both sources need a declared index beginning with partition and lookup key.
 Database execution requires one domain and the same adapter profile.
 Index evidence checks access eligibility. Each engine still chooses its own
 physical access path. The compiler does not promise a particular index scan.
+
+For [ordered pages](../lean/design/Storage.md#native-page-placement),
+supply `pageAccess` on a native adapter to attest uniqueness and text
+ordering. Inspect [pageIndex](../lean/design/Storage.md#reading-the-index-advice)
+for the equality prefix, varying directions and quoted physical terms.
+[Joined and grouped pages](../lean/design/Storage.md#paging-joined-rows-and-totals)
+also report `pageInputs` by scan occurrence. A right lookup can require
+uniqueness in addition to its index. Grouped output gets input advice
+only, since an aggregate can change every output rank.
+Only a complete single-statement lowering qualifies for live execution.
 
 [Adapter profiles](src/plan/query/adapter.rs) distinguish statement
 compilers from batch readers. The [SQL renderer](src/plan/query/sql.rs)

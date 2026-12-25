@@ -11,7 +11,7 @@ intermediate layout, including columns later hidden by another projection.
 namespace Cohesive.Portable.IR.Query
 
 private def term (e : Expr l r (.scalar k)) : Lower (Term k) :=
-  Expression.lower (fun p => pure (.left p.segments)) (fun p => pure (.right p.segments)) useEnum e
+  Expression.paths useEnum e
 
 private def nested : Expr l r k → Lower Field
   | .left p => pure (.left p.segments)
@@ -20,7 +20,7 @@ private def nested : Expr l r k → Lower Field
 
 private def column : {k : Contract} → Expr l r k → Lower (Column k)
   | .scalar _, e => term e
-  | .object _, e | .optional _, e | .collection _, e => nested e
+  | .object _, e | .nullable _, e | .optional _, e | .collection _, e => nested e
 
 private def projection (lower : ∀ {k}, f k → Lower (g k)) :
     Projection f s → Lower (Projection g s)
@@ -46,6 +46,21 @@ private def measure : Catalog.Measure r a g k → Lower (Measure k)
 
 private def tree : Catalog.Plan db a r → Lower (Node a r)
   | .scan root _ => pure (.scan ⟨root.id, root.revision⟩)
+  | .sumOver name input value byKey order _ => do
+    if name.isEmpty then throw "empty window label"
+    match Catalog.checkWindow byKey order with
+    | .error err => throw err
+    | .ok _ => pure ()
+    return .sumOver name (← tree input) value.segments (Catalog.orderColumns byKey) (Catalog.orderColumns order)
+  | .join (out := out) left right test matched fallback => do
+    checkNames out
+    return .join (← tree left) (← tree right) (← term test) (← projection column matched)
+      (← fallback.mapM (projection column))
+  | .page input p => do
+    let spec ← match p.resolve with
+      | .ok spec => pure spec
+      | .error reason => throw reason
+    return .page (← tree input) spec
   | .filter input pred => return .filter (← tree input) (← term pred)
   | .project (out := out) input cols => do
     checkNames out
