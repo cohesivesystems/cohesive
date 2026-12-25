@@ -23,6 +23,7 @@ public sealed class PropertyHandle<TSelection> where TSelection : class
     ExecutionDefinitionDocument? predicate;
     ExecutionDefinitionDocument? assumptions;
     readonly List<FieldPath> subjects = [];
+    (FieldPath Path, string Format)? cursor;
     FieldPath? start;
     FieldPath? end;
     TemporalBoundaryInclusion endInclusion;
@@ -121,17 +122,36 @@ public sealed class PropertyHandle<TSelection> where TSelection : class
     public PropertyHandle<TSelection> Boundary(string value)
     { Owner.Mutable(); boundaryName = value; boundaryRequest = null; return this; }
 
+    /// <summary>Scopes the property to one page selected by an opaque continuation.
+    /// A null selection starts at the first page. The source defines continuation semantics.</summary>
+    /// <param name="after">Direct or nested selector of the input cursor, before URL encoding.</param>
+    /// <param name="format">Stable identity of the source cursor format.</param>
+    /// <returns>This property handle.</returns>
+    /// <exception cref="ArgumentException">The format or field selector is invalid.</exception>
+    /// <exception cref="InvalidOperationException">The model is frozen or a scope was already selected.</exception>
+    public PropertyHandle<TSelection> Cursor(Expression<Func<TSelection, string?>> after, string format)
+    {
+        Owner.Mutable();
+        if (start is not null || cursor is not null)
+            throw new InvalidOperationException($"Property '{name}' already has an interval or cursor.");
+        IngestionLedgerAddress.Require(format);
+        cursor = (Capture(after), format);
+        return this;
+    }
+
     /// <summary>Declares an inclusive date start and explicitly bounded date end.</summary>
     /// <param name="from">Selection property containing the first date.</param>
     /// <param name="to">Selection property containing the final bound.</param>
     /// <param name="end">Whether the final bound belongs to the interval.</param>
     /// <returns>This property handle.</returns>
-    /// <exception cref="InvalidOperationException">The model is frozen.</exception>
+    /// <exception cref="InvalidOperationException">The model is frozen or a cursor was already selected.</exception>
     /// <exception cref="ArgumentException">A selector is unsupported or the inclusion value is unknown.</exception>
     public PropertyHandle<TSelection> Interval(Expression<Func<TSelection, DateOnly>> from,
         Expression<Func<TSelection, DateOnly>> to, TemporalBoundaryInclusion end)
     {
         Owner.Mutable();
+        if (cursor is not null)
+            throw new InvalidOperationException($"Property '{name}' already has a cursor.");
         if (!Enum.IsDefined(end)) throw new ArgumentOutOfRangeException(nameof(end));
         start = Capture(from); this.end = Capture(to); endInclusion = end; return this;
     }
@@ -145,26 +165,45 @@ public sealed class PropertyHandle<TSelection> where TSelection : class
     internal ExecutionDefinitionDocument Lower(ExecutionDefinitionDocument selection,
         IReadOnlyDictionary<IntegrationRequest, RequestContractReference> requests, List<ExecutionDefinitionDocument> documents)
     {
-        if (predicate is null || assumptions is null || subjects.Count == 0 || start is null || end is null
-            || string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(keyDomain) || string.IsNullOrWhiteSpace(timeBasis)
+        var basis = timeBasis ?? (cursor is null ? null : "source cursor");
+        if (predicate is null || assumptions is null || subjects.Count == 0
+            || string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(keyDomain)
             || boundaryRequest is null && string.IsNullOrWhiteSpace(boundaryName))
-            throw new InvalidOperationException($"Property '{name}' needs kind, predicate, assumptions, subjects, key domain, boundary, interval and time basis.");
-        var first = DateOnly.Parse(Read(selection.Definition, start.Value).GetString()!, CultureInfo.InvariantCulture);
-        var last = DateOnly.Parse(Read(selection.Definition, end.Value).GetString()!, CultureInfo.InvariantCulture);
-        if (last < first || last == first && endInclusion == TemporalBoundaryInclusion.Exclusive)
-            throw new InvalidOperationException($"Property '{name}' has an empty or reversed interval.");
+            throw new InvalidOperationException($"Property '{name}' needs kind, predicate, assumptions, subjects, key domain and boundary.");
+        if (string.IsNullOrWhiteSpace(basis))
+            throw new InvalidOperationException($"Property '{name}' needs a cursor or a date interval with a time basis.");
         var prefix = "selections/" + selection.Metadata.Fingerprint.Value + "/properties/" + name;
-        var interval = ContractPropertyDocuments.DeclareContext(Owner.Identity(prefix + "/interval"), Owner.Revision,
-            new IntegrationDateInterval(first, last, endInclusion), Owner.Origin("properties/" + name + "/interval"));
+        var interval = LowerScope(selection.Definition, prefix);
         var boundary = boundaryRequest is null ? boundaryName! :
             requests[boundaryRequest].Definition.DefinitionId.Value + "/" + requests[boundaryRequest].Definition.RevisionId.Value
                 + "/" + requests[boundaryRequest].Definition.Fingerprint.Value + "/results/" + boundaryRequest.ResultName;
         var property = ContractPropertyDocuments.Declare(Owner.Identity(prefix), Owner.Revision,
             new(kind, classifications, predicate.Reference,
-                new([.. subjects.Select(path => Read(selection.Definition, path).GetString()!)], keyDomain, boundary, interval.Reference, timeBasis),
+                new([.. subjects.Select(path => Read(selection.Definition, path).GetString()!)], keyDomain, boundary, interval.Reference, basis),
                 selection.Reference, assumptions.Reference), Owner.Origin("properties/" + name));
         documents.Add(predicate); documents.Add(assumptions); documents.Add(interval); documents.Add(property);
         return property;
+    }
+
+    ExecutionDefinitionDocument LowerScope(JsonElement selection, string prefix)
+    {
+        if (cursor is { } page)
+        {
+            var token = Read(selection, page.Path).GetString();
+            // Reuse the ledger's wire constraints. A page selector is distinct from committed progress.
+            if (token is not null && !IngestionLedgerDocuments.ValidatePosition(new IngestionCursorPosition(page.Format, token)).IsValid)
+                throw new InvalidOperationException($"Property '{name}' has an invalid input cursor.");
+            return ContractPropertyDocuments.DeclareContext(Owner.Identity(prefix + "/cursor"), Owner.Revision,
+                new IntegrationCursorPage(page.Format, token), Owner.Origin("properties/" + name + "/cursor"));
+        }
+        if (start is null || end is null)
+            throw new InvalidOperationException($"Property '{name}' needs a date interval or cursor.");
+        var first = DateOnly.Parse(Read(selection, start.Value).GetString()!, CultureInfo.InvariantCulture);
+        var last = DateOnly.Parse(Read(selection, end.Value).GetString()!, CultureInfo.InvariantCulture);
+        if (last < first || last == first && endInclusion == TemporalBoundaryInclusion.Exclusive)
+            throw new InvalidOperationException($"Property '{name}' has an empty or reversed interval.");
+        return ContractPropertyDocuments.DeclareContext(Owner.Identity(prefix + "/interval"), Owner.Revision,
+            new IntegrationDateInterval(first, last, endInclusion), Owner.Origin("properties/" + name + "/interval"));
     }
 
     // Reuse the core path capture and its explicit rejection of arbitrary expressions.
@@ -190,3 +229,8 @@ public sealed class PropertyHandle<TSelection> where TSelection : class
 /// <param name="End">Last boundary date, interpreted by EndInclusion.</param>
 /// <param name="EndInclusion">Whether the end date belongs to the interval.</param>
 public sealed record IntegrationDateInterval(DateOnly StartInclusive, DateOnly End, TemporalBoundaryInclusion EndInclusion);
+
+/// <summary>One requested page. A page selection alone provides no evidence of delivery or coverage.</summary>
+/// <param name="Format">Identity of the source's opaque cursor format.</param>
+/// <param name="After">Exact input token, or null to request the first page.</param>
+public sealed record IntegrationCursorPage(string Format, string? After);

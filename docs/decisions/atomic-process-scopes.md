@@ -66,11 +66,26 @@ even when the tenant matches and the actor has the required capability. The targ
 attachments such as transition receipts, history and outbox on mutations. Native relation queries,
 entity creation, arbitrary SQL and interaction delivery still need their own qualification.
 
+## PostgreSQL creation batches
+
+At registration the adapter follows direct transition continuations from each chain head.
+Canonical node IDs determine storage order and have no execution semantics. The planner
+starts each eligible batch at the earliest available creation in the chain and resumes
+after the batch when the command length or parameter limit is reached. A condition or
+read ends the chain. Where paths converge, only the first planned path can claim a shared
+suffix. Entering the middle of a batch executes those operations individually.
+
+The reducer still visits each operation in process order. A failed write must roll back
+all earlier changes, including earlier batches, while preserving the completed prefix
+and the exact failure node in the execution evidence.
+
 ## Completion and evidence
 
 - The executor commits only after validating a completed activation and checking for cancellation.
-  Applied and unchanged transitions may continue. Admission or domain rejection, conflict and a missing
-  subject fail the operation. A successful value such as `false` carries no implicit failure semantics.
+  Applied and unchanged transitions may continue. Ordinary `Transition` fails on admission or domain rejection.
+  `TryTransition` lets the Process consume a non-writing rejection through the declared outcome contract.
+  Terminal success can commit earlier writes even when that outcome was `false`. Missing subjects and conflicts
+  always fail the operation. This policy belongs to the invocation and requires the typed rejection capability.
 - An authored failure, denied row, projection exception or interruption before commit abandons the
   transaction. Earlier host results are provisional evidence. They cannot certify a committed effect.
 - A lost commit acknowledgement leaves the outcome uncertain. No automatic retry or compensation runs.

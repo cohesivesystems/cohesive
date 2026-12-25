@@ -10,7 +10,7 @@ internal static class Program
 
     internal static CliApplication Create(CommandIo? io = null)
     {
-        var app = new CliApplication($"Offline Cohesive SDK discovery {SdkCatalog.Version}", io)
+        var app = new CliApplication($"Cohesive SDK tools {SdkCatalog.Version}", io)
             .WithoutEnvironmentVariables();
         app.Command("capabilities", new Dictionary<string, CliOption>(), "List SDK topics and packages")
             .OnExecute(context => Print(context.Io, () => SdkCatalog.Index()));
@@ -18,11 +18,57 @@ internal static class Program
             .OnExecute(context => Print(context.Io, () => SdkCatalog.Index(examples: true)));
         TextCommand("find", "query", "Search by goal, API or package", query => SdkCatalog.Index(query));
         TextCommand("learn", "topic", "Read a guide including any sample source", topic => SdkCatalog.Learn(topic));
+        TextCommand("snippet", "name", "Show a focused SDK example by API name", name => SdkCatalog.FindExample(name).Snippet);
         TextCommand("example", "topic", "Print only the runnable C# source", topic =>
         {
             var example = SdkCatalog.Get(topic).Source ?? throw new ArgumentException("No runnable example. See examples.");
             return SdkCatalog.Read(example);
         });
+
+        app.Command("check", new Dictionary<string, CliOption>
+        {
+            ["project"] = CliOption.For<string>(description: "Trusted, restored app project with CohesiveCheck enabled") with { Required = true }
+        }, "Build a project and run its declared preflight checks")
+            .OnExecute(async context => await ProjectCheck.RunAsync(
+                Required(context.Configuration, "project"), context.Io, context.CancellationToken));
+
+        var explain = app.Command("explain", WorkspaceOptions("id", "Exact exported definition identity", explain: true),
+            "Explain an exported definition and its direct consumers without executing the app");
+        explain.Argument("id");
+        explain.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = InspectionWorkspace.Open(Required(options, "root"), Required(options, "bundle"));
+            return JsonSerializer.Serialize(WorkspaceExplanation.Explain(workspace, Required(options, "id"), options.Get<string?>("snapshot"),
+                options.Get<int>("offset"), options.Get<int>("bytes")), JsonSerializerOptions.Web);
+        }));
+
+        var resolve = app.Command("resolve", WorkspaceOptions("query", "Part of a definition id, name or source"),
+            "Find exported identities to use with explain");
+        resolve.Argument("query");
+        resolve.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = InspectionWorkspace.Open(Required(options, "root"), Required(options, "bundle"));
+            var snapshot = options.Get<string?>("snapshot") ?? workspace.Describe(limit: 1).SnapshotId;
+            var page = workspace.Resolve(Required(options, "query"), snapshot, options.Get<int>("offset"), 10);
+            return JsonSerializer.Serialize(page, JsonSerializerOptions.Web);
+        }));
+
+        var trace = app.Command("trace-post", new Dictionary<string, CliOption>
+        {
+            ["route"] = CliOption.For<string>() with { Required = true },
+            ["bundle"] = CliOption.For(defaultValue: "workspace.json", description: "Relative semantic workspace export"),
+            ["snapshot"] = CliOption.For<string>(description: "Require this exact snapshot")
+        }, "Trace a POST route template to its atomic process graph and HTTP outcomes");
+        trace.Argument("route");
+        trace.OnExecute(context => Print(context.Io, () =>
+        {
+            var options = context.Configuration;
+            var workspace = new Cohesive.Semantics.SemanticWorkspace(Directory.GetCurrentDirectory(), Required(options, "bundle"));
+            return JsonSerializer.Serialize(AtomicPostTrace.Read(workspace, Required(options, "route"),
+                options.Get<string>("snapshot")), JsonSerializerOptions.Web);
+        }));
 
         var lookup = app.Command("lookup", new Dictionary<string, CliOption>
         {
@@ -46,6 +92,21 @@ internal static class Program
             command.Argument(key);
             command.OnExecute(context => Print(context.Io, () => execute(Required(context.Configuration, key))));
         }
+    }
+
+    static Dictionary<string, CliOption> WorkspaceOptions(string name, string description, bool explain = false)
+    {
+        var options = new Dictionary<string, CliOption>
+        {
+            [name] = CliOption.For<string>(description: description) with { Required = true },
+            ["root"] = CliOption.For(defaultValue: ".", description: "Repository root"),
+            ["bundle"] = CliOption.For(defaultValue: "artifacts/development.json", description: "Export relative to root"),
+            ["snapshot"] = CliOption.For<string>(description: "Pin snapshotId from the first page"),
+            ["offset"] = CliOption.For(defaultValue: 0)
+        };
+        if (explain)
+            options["bytes"] = CliOption.For(defaultValue: WorkspaceExplanation.DefaultBytes);
+        return options;
     }
 
     static string Required(CliValues values, string name) => values.Get<string>(name)

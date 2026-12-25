@@ -85,9 +85,21 @@ public sealed class SemanticWorkspace
     /// <param name="limit">Page size from 1 through 100.</param>
     /// <returns>Counts and page over the same revision as the returned snapshot ID.</returns>
     public WorkspaceResult<WorkspaceInventory> DescribeInventory(int offset = 0, int limit = 20)
-        => Read(null, snapshot => new WorkspaceInventory(
-            Page(snapshot.Documents.Select(Subject), offset, limit),
+        => DescribeInventory(null, offset, limit);
+
+    /// <summary>Filters by exact exported kind before paging, preserving whole-snapshot counts.</summary>
+    /// <param name="kind">Ordinal kind, or null for all kinds. An absent kind yields an empty page.</param>
+    /// <param name="offset">Zero-based index within the matching subjects.</param>
+    /// <param name="limit">Page size from 1 through 100.</param>
+    /// <returns>Matching subjects and global counts from a single snapshot.</returns>
+    public WorkspaceResult<WorkspaceInventory> DescribeInventory(string? kind, int offset = 0, int limit = 20)
+    {
+        if (kind is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(kind);
+        return Read(null, snapshot => new WorkspaceInventory(
+            Page(snapshot.Documents.Where(d => kind is null || d.Kind == kind).Select(Subject), offset, limit),
             snapshot.Documents.CountBy(d => d.Kind, StringComparer.Ordinal).ToImmutableDictionary(StringComparer.Ordinal)));
+    }
 
     /// <summary>Finds all identity, display-name, or source-reference matches without selecting an ambiguous winner.</summary>
     /// <param name="query">Nonempty case-insensitive substring.</param>
@@ -349,6 +361,13 @@ public sealed class SemanticWorkspace
         return result;
     }
 
+    // Resolve linked declarations inside one snapshot and one freshness check.
+    internal WorkspaceResult<T> InspectExecutions<T>(string? expectedSnapshot,
+        Func<IEnumerable<ExecutionDefinitionDocument>, T> inspect) =>
+        Read(expectedSnapshot, snapshot => snapshot.Fingerprint is null
+            ? throw new InvalidOperationException("Inspection requires valid document integrity.")
+            : inspect(snapshot.Documents.Select(d => d.Execution).OfType<ExecutionDefinitionDocument>()));
+
     WorkspaceResult<T> Read<T>(string? expectedSnapshot, Func<Snapshot, T> operation)
     {
         lock (gate)
@@ -450,6 +469,7 @@ public sealed class SemanticWorkspace
             JsonSerializer.Deserialize<JsonElement>(ExecutionDefinitionJsonSerializer.Serialize(document)), document.Metadata.Provenance.Source,
             document.Metadata.SourceMap, integrity, available, null, hasReader && additionalReferences is null && document.Extensions.IsDefaultOrEmpty)
         {
+            Execution = document,
             ValidateDomain = Validate,
             ReadDependencies = hasReader || additionalReferences is not null ? () =>
             {
@@ -460,6 +480,16 @@ public sealed class SemanticWorkspace
             } : null
         };
     }
+
+    // A single integrity-checked snapshot supplies the subject, reverse edges and freshness.
+    internal WorkspaceResult<T> InspectSubject<T>(string id, string? expectedSnapshot,
+        Func<WorkspaceDocument, ImmutableArray<WorkspaceReference>, int, ImmutableArray<WorkspaceDocument>, T> project) =>
+        Read(expectedSnapshot, snapshot =>
+        {
+            var subject = FindDocument(snapshot, id);
+            var graph = Graph(snapshot);
+            return project(subject, graph.Edges, graph.Incomplete.Length, snapshot.Documents);
+        });
 
     static WorkspaceSubject Subject(WorkspaceDocument d) => new(d.Reference.DefinitionId.Value, d.Kind,
         d.DisplayName, d.Reference.Fingerprint?.Value ?? "", d.Source?.Reference ?? "");

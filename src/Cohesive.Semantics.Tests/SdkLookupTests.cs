@@ -12,24 +12,47 @@ public sealed class SdkLookupTests : IDisposable
     const string Lock = "packages.lock.json";
     const string Bundle = "workspace.json";
 
-    string Export(string version, bool corrupt = false)
+    string Export(string version, bool corrupt = false, bool processes = false)
     {
-        var file = $"Cohesive.Semantics.{version}.nupkg";
+        var assembly = processes ? typeof(Cohesive.Processes.Authoring.ProcessContext).Assembly : typeof(SemanticWorkspace).Assembly;
+        var package = assembly.GetName().Name!;
+        var file = $"{package}.{version}.nupkg";
         var path = Path.Combine(root, file);
-        var dll = typeof(SemanticWorkspace).Assembly.Location;
+        var dll = assembly.Location;
         using (var archive = ZipFile.Open(path, ZipArchiveMode.Create))
         {
-            archive.CreateEntryFromFile(dll, "lib/net10.0/Cohesive.Semantics.dll");
-            archive.CreateEntryFromFile(Path.ChangeExtension(dll, ".xml"), "lib/net10.0/Cohesive.Semantics.xml");
+            archive.CreateEntryFromFile(dll, $"lib/net10.0/{package}.dll");
+            archive.CreateEntryFromFile(Path.ChangeExtension(dll, ".xml"), $"lib/net10.0/{package}.xml");
         }
         var hash = Convert.ToBase64String(SHA512.HashData(File.ReadAllBytes(path)));
         var packages = new Dictionary<string, object>
         {
-            ["Cohesive.Semantics"] = new { resolved = version, contentHash = corrupt ? "bad" : hash }
+            [package] = new { resolved = version, contentHash = corrupt ? "bad" : hash }
         };
         File.WriteAllText(Path.Combine(root, Lock), JsonSerializer.Serialize(new { dependencies = new { net10 = packages } }));
         SemanticWorkspaceExport.Write(root, Bundle, [Lock, file], "tests", _ => []);
         return path;
+    }
+
+    [Fact]
+    public void RollbackGuidanceRequiresProcessMetadataAndPreservesSymbolCounts()
+    {
+        Export("1.0.0");
+        Assert.Null(Tools().Lookup("Abort").Result.Guidance);
+        Export("1.0.0", processes: true);
+        var tools = Tools();
+        var abort = tools.Lookup("Abort").Result;
+        Assert.Equal("TransitionRejection.Abort", Assert.Single(abort.Items).Signature);
+        Assert.Equal(1, abort.Total);
+        var concept = tools.Lookup("AbortAtomic").Result;
+        Assert.Empty(concept.Items);
+        Assert.Equal(0, concept.Total);
+        Assert.Contains("process.Transition(Confirm", abort.Guidance);
+        foreach (var name in new[] { "AbortAtomic", "rollback", "TryTransition", "Transition", "ProcessContext.Transition" })
+            Assert.EndsWith(abort.Guidance!, tools.Lookup(name).Result.Guidance);
+        Assert.Contains("atomic-service", tools.Lookup("TryTransition").Result.Guidance);
+        Assert.Null(tools.Lookup("Other.Abort").Result.Guidance);
+        Assert.Null(tools.Lookup("Transition", offset: 1).Result.Guidance);
     }
 
     DevelopmentTools Tools() => new(new SemanticWorkspace(root, Bundle), new("example", "guide"));

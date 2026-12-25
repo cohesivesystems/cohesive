@@ -743,11 +743,30 @@ public sealed partial class ProcessDurableRuntime
     /// <returns>A committed, replayed, rejected, or fenced cooperative cancellation result.</returns>
     /// <exception cref="ArgumentNullException">Any argument is <see langword="null"/>.</exception>
     /// <exception cref="OperationCanceledException">The host operation is cancelled before a physical boundary.</exception>
-    public async Task<ProcessDurableControlResult> CancelAsync(
+    public Task<ProcessDurableControlResult> CancelAsync(
         OperationContext context,
         CompiledProcessPlan plan,
         CancelProcessCommand command,
         ProcessActivationContext activationContext)
+        => CancelCoreAsync(context, plan, command, activationContext, null);
+
+    /// <summary>Cancel only while the specified request is still outstanding. Check under the
+    /// acquired worker fence so that a racing reply cannot cancel the next step instead.</summary>
+    /// <param name="context">Physical operation context.</param>
+    /// <param name="plan">Exact compiled Process.</param>
+    /// <param name="command">Authorized and revision-bound cancellation.</param>
+    /// <param name="activationContext">Stable host activation evidence.</param>
+    /// <param name="pending">Observed request to settle before unwinding.</param>
+    /// <returns>The original decision on replay, or Rejected if the wait changed.</returns>
+    public Task<ProcessDurableControlResult> CancelIfPendingAsync(
+        OperationContext context, CompiledProcessPlan plan, CancelProcessCommand command,
+        ProcessActivationContext activationContext, ProcessOutstandingRequest pending)
+        => CancelCoreAsync(context, plan, command, activationContext,
+            pending ?? throw new ArgumentNullException(nameof(pending)));
+
+    async Task<ProcessDurableControlResult> CancelCoreAsync(
+        OperationContext context, CompiledProcessPlan plan, CancelProcessCommand command,
+        ProcessActivationContext activationContext, ProcessOutstandingRequest? pending)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(plan);
@@ -842,6 +861,8 @@ public sealed partial class ProcessDurableRuntime
             {
                 return ResolveCancellationReplay(snapshot, command, activationContext, decision);
             }
+            if (pending is not null && !checkpoint.Continuation.OutstandingRequests.Contains(pending))
+                return new(ProcessDurableRuntimeDisposition.Rejected, snapshot);
             if (decision.Disposition == ProcessControlDecisionDisposition.AlreadySatisfied)
             {
                 var controlCommittedAtUtc = context.UtcNow;

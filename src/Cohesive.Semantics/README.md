@@ -147,3 +147,24 @@ the workspace. A new public transition property then contributes its original
 execution document on the next export. Discovery is scoped to the declared group
 type and reads only public instance getters typed as `IExecutionDefinitionModel`.
 Select other groups explicitly. Static helpers and indexers are excluded.
+
+### Export a composed application
+
+A trusted build can supply initialized declarations without starting a host or opening a database.
+
+```csharp
+var executions = SemanticWorkspaceExport.ExecutionCatalog(domain,
+    [new CheckoutProcess(domain)],
+    [new CheckoutApi(domain), new ShippingProvider()]);
+```
+
+The catalog reads direct execution members and one level of public declaration groups.
+Service bindings contribute their original service declarations and the atomic subject
+Processes attached to those endpoints. Integration models contribute their declared
+request protocols. Reading them completes authoring. Equal references are deduplicated
+and conflicting revisions for one identity fail the export.
+
+Choose the model instances in the application exporter. Supply standalone Processes
+explicitly. Continue to include entity, shape, relationship and query documents in
+the same bundle. A fresh snapshot describes only the selected declarations. It cannot
+prove the absence of an unexported service, integration or Process.

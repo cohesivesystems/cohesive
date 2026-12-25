@@ -152,6 +152,32 @@ def Result.isComplete : Result p rows → Bool
   | .complete .. => true
   | .limited .. => false
 
+section
+variable {p rows}
+
+/-- Three-way membership at the selected budget. A witnessed tuple is
+sound even when more rounds are needed. Only closure certifies absence
+from the derivation, and says nothing about completeness of the inputs. -/
+def Result.lookup (result : p.Result rows) (z : Record f) : Option Bool :=
+  match result with
+  | .complete facts _ => some (decide (z ∈ facts))
+  | .limited facts _ => if z ∈ facts then some true else none
+
+/-- A definitive answer agrees with the least fixed point of this snapshot. -/
+theorem Result.lookup_sound (result : p.Result rows) (z : Record f) {answer : Bool}
+    (h : result.lookup z = some answer) : answer = true ↔ p.lfp rows z := by
+  cases result with
+  | complete facts exactFacts =>
+    simp only [lookup, Option.some.injEq] at h
+    rw [← h, decide_eq_true_eq, exactFacts]
+  | limited facts valid =>
+    simp only [lookup] at h
+    split at h
+    · next hz => simp [← Option.some.inj h, valid z hz]
+    · contradiction
+
+end
+
 private theorem loop_complete (k n : Nat)
     (valid : ∀ z ∈ p.stage rows n, p.lfp rows z)
     (exactAt : ∀ z, z ∈ p.stage rows (n + k) ↔ p.lfp rows z) :

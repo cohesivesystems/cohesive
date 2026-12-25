@@ -112,7 +112,10 @@ then check the existing reference interpreter and materializer with valid and fa
 
 `TransitionAuthoring.Create<TEntity, TInput, TOutcome>(shape, id, revision, configure)`
 derives the body identity and generated producer provenance from the explicit definition identity.
-`Requires(predicate, rejection)`, `Set(property, constant)` and `Return(outcome)` omit node IDs.
+`Requires(predicate, rejection)`, `Set(property, constant)`, `Set(property, expression)` and `Return(outcome)` omit node IDs.
+For example, `.Set(row => row.Paused, (_, input) => input.Paused)` copies a command field
+and `.Set(row => row.Credits, (row, input) => row.Credits - input.Amount)` uses both arguments.
+The same restricted expression rules apply as with explicit IDs.
 Return uses the Applied disposition; use the explicit overload for other dispositions.
 
 Implicit IDs use a per-authoring-session ordinal beneath `<definition-id>/body/auto/<kind>/<ordinal>`.

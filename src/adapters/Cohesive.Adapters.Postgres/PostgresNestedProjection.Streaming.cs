@@ -38,7 +38,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
         var create = Expression.Call(Expression.Constant(this), nameof(CreateAccumulator), [itemType],
             Expression.Constant(factory), Expression.Lambda(key, item), Expression.Lambda(parent, row, list),
             Expression.Lambda(Expression.Block(typeof(void), restore), item, values));
-        begin = Expression.Lambda<Func<Accumulator<TResult>>>(create).Compile();
+        begin = Expression.Lambda<Func<Func<Accumulator<TResult>>>>(create).Compile()();
 
         Expression Assign(int index, Expression value) => Expression.Assign(
             Expression.ArrayAccess(values, Expression.Constant(index)), Expression.Convert(value, typeof(object)));
@@ -49,9 +49,14 @@ internal sealed partial class PostgresNestedProjection<TResult>
         public override Expression? Visit(Expression? node) => ReferenceEquals(node, source) ? target : base.Visit(node);
     }
 
-    Accumulator<TResult> CreateAccumulator<T>(Func<Row, T> child, Func<T, string> key,
-        Func<Row, List<T>, TResult> parent, Action<T, object?[]> restore) =>
-        new Items<T, TResult>(this, child, key, parent, restore);
+    Func<Accumulator<TResult>> CreateAccumulator<T>(Func<ProjectionRow, T> child, Func<T, string> key,
+        Func<ProjectionRow, List<T>, TResult> parent, Action<T, object?[]> restore)
+    {
+        // Adapt object-backed streaming rows once per plan, never per read.
+        Func<Row, T> readChild = row => child(row);
+        Func<Row, List<T>, TResult> readParent = (row, items) => parent(row, items);
+        return () => new Items<T, TResult>(this, readChild, key, readParent, restore);
+    }
 
     internal abstract class Accumulator<TOutput>
     {
@@ -203,7 +208,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
         }
     }
 
-    static bool Valid(Field[] fields, Row row)
+    static bool Valid(Field[] fields, ProjectionRow row)
     {
         foreach (var field in fields)
             // A missing join binding is distinct from an explicit SQL NULL.

@@ -1,0 +1,537 @@
+//! A generation is either building (last committed identity, initially
+//! empty) or published (NULL). Readers see one revision in one statement.
+//! The source must stay stable across pages, including retries.
+mod acquisition;
+mod dependencies;
+#[cfg(feature = "mongodb")]
+mod migration;
+mod session;
+use super::{
+    ConnectOptions, Json, Result, database, postgres_options, qualification::verify_table,
+};
+#[cfg(feature = "mongodb")]
+use crate::host::mongo;
+use crate::{
+    BackfillPlan,
+    plan::{
+        rooted::RootedImpact,
+        runtime::{RootedCheckpoint, RootedStatus},
+    },
+};
+use dependencies::Generation;
+pub use session::BackfillSession;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
+use std::collections::BTreeMap;
+
+const INSTALL: &str = r#"
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_generations(
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text COLLATE "C" NOT NULL,
+    revision text COLLATE "C" NOT NULL,
+    last_root text COLLATE "C"
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cohesive_paged_build
+    ON public.cohesive_paged_generations(name,revision) WHERE last_root IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS cohesive_paged_live
+    ON public.cohesive_paged_generations(name,revision) WHERE last_root IS NULL;
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_documents(
+    scope bigint REFERENCES public.cohesive_paged_generations ON DELETE CASCADE,
+    root text COLLATE "C",
+    body jsonb NOT NULL,
+    PRIMARY KEY(scope,root)
+);
+ALTER TABLE public.cohesive_paged_generations
+    ADD COLUMN IF NOT EXISTS indexed boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS source_lookups text[] NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_dependencies(
+    scope bigint NOT NULL,
+    input_id text COLLATE "C" NOT NULL,
+    lookup text COLLATE "C" NOT NULL,
+    root text COLLATE "C" NOT NULL,
+    PRIMARY KEY(scope,input_id,lookup,root),
+    FOREIGN KEY(scope,root) REFERENCES public.cohesive_paged_documents ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS cohesive_paged_owner
+    ON public.cohesive_paged_dependencies(scope,root);"#;
+
+const INSTALL_GROUPS: &str = r#"
+CREATE TABLE IF NOT EXISTS public.cohesive_paged_groups(
+    scope bigint NOT NULL, root text COLLATE "C" NOT NULL, keys text[] COLLATE "C" NOT NULL,
+    PRIMARY KEY(scope,root),
+    FOREIGN KEY(scope,root) REFERENCES public.cohesive_paged_documents ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS cohesive_paged_members ON public.cohesive_paged_groups
+    USING gin(keys) WITH (fastupdate=off);"#;
+
+/// Only a private page scanned strictly beyond its locked checkpoint
+/// can assume that none of its owners have previously been written.
+#[derive(Clone, Copy)]
+enum PageWrite {
+    Append,
+    Refresh,
+}
+
+async fn connect(url: &str) -> Result<PgConnection> {
+    postgres_options(url)?.connect().await.map_err(database)
+}
+
+// A NULL cursor promotes the candidate. Check the actual new value in
+// the page transaction so a suppressed update cannot silently retire the
+// previous publication or cause an endless replay of the same page.
+async fn checkpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    generation: i64,
+    next: Option<&str>,
+) -> Result<()> {
+    let saved: Option<Option<String>> = sqlx::query_scalar(
+        "UPDATE public.cohesive_paged_generations SET last_root=$2
+         WHERE id=$1 AND last_root IS NOT NULL RETURNING last_root",
+    )
+    .bind(generation)
+    .bind(next)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database)?;
+    if saved.as_ref().map(|cursor| cursor.as_deref()) != Some(next) {
+        return Err("rooted checkpoint was not persisted".into());
+    }
+    Ok(())
+}
+
+impl BackfillPlan {
+    /// Install generation storage and mark pre-index generations for rebuild.
+    /// Upgrade all writers together before using reverse lookup delivery.
+    /// # Errors
+    /// Returns a diagnostic if connection or DDL fails.
+    pub async fn initialize(&self, url: &str) -> Result<()> {
+        let mut db = connect(url).await?;
+        sqlx::raw_sql(INSTALL)
+            .execute(&mut db)
+            .await
+            .map_err(database)?;
+        if self.grouped() {
+            sqlx::raw_sql(INSTALL_GROUPS)
+                .execute(&mut db)
+                .await
+                .map_err(database)?;
+        }
+        Ok(())
+    }
+
+    /// Observe the published and pending generations of this exact revision
+    /// in one statement. No source tables or MongoDB bindings are consulted.
+    /// This observation is advisory. A build always reads its own locked cursor.
+    /// # Errors
+    /// Fails for a blank instance name or an unavailable generation store.
+    pub async fn status(&self, url: &str, name: &str) -> Result<Json> {
+        if name.trim().is_empty() {
+            return Err("expected a named view".into());
+        }
+        let mut db = connect(url).await?;
+        let generations: Vec<(String, Option<String>, Vec<String>)> = sqlx::query_as(
+            "SELECT id::text,last_root,source_lookups FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_all(&mut db)
+        .await
+        .map_err(database)?;
+        let mut status = RootedStatus {
+            name: name.into(),
+            revision: self.revision().into(),
+            published: None,
+            source_lookups: None,
+            pending: None,
+        };
+        for (generation, cursor, sources) in generations {
+            let source_lookups = (!self.candidates.is_empty()).then_some(sources);
+            match cursor {
+                None => {
+                    status.published = Some(generation);
+                    status.source_lookups = source_lookups;
+                }
+                Some(key) => {
+                    status.pending = Some(RootedCheckpoint {
+                        generation,
+                        source_lookups,
+                        last_root: (!key.is_empty()).then_some(key),
+                    })
+                }
+            }
+        }
+        Ok(serde_json::json!(status))
+    }
+
+    /// Read one published document without consulting any input. A missing
+    /// key returns None even when the published generation is empty.
+    /// # Errors
+    /// Fails if no generation of this exact revision has been published.
+    pub async fn get(&self, url: &str, name: &str, key: &str) -> Result<Option<Json>> {
+        let mut db = connect(url).await?;
+        sqlx::query_scalar(
+            "SELECT d.body FROM public.cohesive_paged_generations g
+             LEFT JOIN public.cohesive_paged_documents d ON d.scope=g.id AND d.root=$3
+             WHERE g.name=$1 AND g.revision=$2 AND g.last_root IS NULL",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .bind(key)
+        .fetch_optional(&mut db)
+        .await
+        .map_err(database)?
+        .ok_or_else(|| "no published generation for this revision".into())
+    }
+
+    fn validate_refresh(
+        &self,
+        _resources: &BTreeMap<String, String>,
+        name: &str,
+        size: i64,
+    ) -> Result<()> {
+        if name.trim().is_empty() || !(1..=self.max_roots).contains(&size) {
+            return Err("expected a named view and a page size within maxRoots".into());
+        }
+        #[cfg(not(feature = "mongodb"))]
+        if !_resources.is_empty() || !self.documents.is_empty() {
+            return Err("document lookups require the mongodb feature".into());
+        }
+        Ok(())
+    }
+
+    async fn verify_root(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        // A non-unique ordering key could silently skip roots across LIMIT.
+        verify_table(
+            tx,
+            "public",
+            &self.table,
+            vec![self.key.clone()],
+            vec![(self.key.clone(), "text")],
+        )
+        .await
+    }
+
+    /// Refresh direct or reverse-dependent roots from current committed inputs. The caller delivers
+    /// complete logical images after the source commit and retries failures.
+    /// One delivery owns the published generation across all acquisition pages.
+    /// A pending rebuild must finish first. MongoDB reads are independent.
+    /// # Errors
+    /// Invalid changes, missing publication, bad bindings or failed acquisition
+    /// abort the transaction. A lost commit acknowledgement is safe to retry.
+    pub async fn apply_change(
+        &self,
+        resources: &BTreeMap<String, String>,
+        url: &str,
+        name: &str,
+        size: i64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let impact = self.impact(bytes)?;
+        let mut session = self.session(resources, url, name, size).await?;
+        let result = session.run(Some(impact)).await;
+        session.close().await;
+        result
+    }
+
+    async fn refresh(
+        &self,
+        db: &mut PgConnection,
+        name: &str,
+        size: i64,
+        impact: &RootedImpact,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
+        // The gate and the following reads need separate statement snapshots
+        // even when the server defaults to a stronger isolation level.
+        let mut tx = db
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(database)?;
+        let (id, indexed, sources): (i64, bool, Vec<String>) = sqlx::query_as(
+            "SELECT id,indexed,source_lookups FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2 AND last_root IS NULL FOR UPDATE",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?
+        .ok_or("no published generation for this revision")?;
+        if !indexed && self.tracks_dependencies() {
+            return Err("rebuild required for lookup dependencies".into());
+        }
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.cohesive_paged_generations
+             WHERE name=$1 AND revision=$2 AND last_root IS NOT NULL)",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        if pending {
+            return Err("rebuild in progress for this revision".into());
+        }
+        self.verify_root(&mut tx).await?;
+        self.check_routes(&mut tx, &sources).await?;
+        let generation = Generation { id, sources };
+        let owners = match &impact.lookup {
+            Some(input) => Some(
+                self.owners(&mut tx, &generation, input, &impact.keys, size)
+                    .await?,
+            ),
+            None => None,
+        };
+        let mut direct = impact.keys.chunks(size as usize);
+        let mut cursor = String::new();
+        loop {
+            let batch: Vec<String>;
+            let page = if let Some(owners) = &owners {
+                batch = owners.next(&mut tx, &cursor).await?;
+                let Some(last) = batch.last() else { break };
+                if batch.len() > size as usize
+                    || batch[0] <= cursor
+                    || batch.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err("unordered or oversized owner page".into());
+                }
+                cursor.clone_from(last);
+                batch.as_slice()
+            } else if let Some(ids) = direct.next() {
+                ids
+            } else {
+                break;
+            };
+            let roots: Vec<Json> = sqlx::query_scalar(AssertSqlSafe(self.by_keys.as_str()))
+                .bind(page)
+                .bind(page.len() as i64 + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(database)?;
+            let ids = self.keys(&roots)?;
+            // Direct pages have at most two keys in change order. Reverse
+            // pages and point results are both sorted under C collation.
+            let requested = |id| {
+                if impact.lookup.is_some() {
+                    page.binary_search(id).is_ok()
+                } else {
+                    page.contains(id)
+                }
+            };
+            if ids.iter().any(|id| !requested(id)) || ids.windows(2).any(|w| w[0] >= w[1]) {
+                return Err("unexpected or repeated root in refresh".into());
+            }
+            let missing: Vec<_> = page
+                .iter()
+                .filter(|id| ids.binary_search(id).is_err())
+                .collect();
+            if !missing.is_empty() {
+                sqlx::query(
+                    "DELETE FROM public.cohesive_paged_documents WHERE scope=$1 AND root=ANY($2)",
+                )
+                .bind(generation.id)
+                .bind(missing)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+            }
+            if !ids.is_empty() {
+                self.replace(
+                    PageWrite::Refresh,
+                    &mut tx,
+                    &generation,
+                    &ids,
+                    roots,
+                    #[cfg(feature = "mongodb")]
+                    readers,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await.map_err(database)
+    }
+
+    /// Build or continue a named view with stable inputs. Each nonempty page
+    /// commits its documents and cursor together. A final empty scan promotes
+    /// the candidate and retires its predecessor in one transaction.
+    /// Supply MongoDB URLs by logical resource name in `resources`.
+    /// Each directory read occurs while the page owns the generation lock.
+    /// # Errors
+    /// Bounds, invalid input or database failures stop the build. Retry
+    /// against the same inputs to continue from durable progress.
+    pub async fn rebuild(
+        &self,
+        resources: &BTreeMap<String, String>,
+        url: &str,
+        name: &str,
+        size: i64,
+    ) -> Result<()> {
+        let mut session = self.session(resources, url, name, size).await?;
+        let result = session.rebuild().await;
+        session.close().await;
+        result
+    }
+
+    async fn build(
+        &self,
+        db: &mut PgConnection,
+        name: &str,
+        size: i64,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
+        let mut tx = db.begin().await.map_err(database)?;
+        self.verify_root(&mut tx).await?;
+        let available = self.qualified(&mut tx).await?;
+        // Only the first creator chooses. A retry cannot start omitting
+        // edges halfway through an already committed generation.
+        let (generation, indexed, cursor, sources): (i64, bool, String, Vec<String>) = sqlx::query_as(
+            "INSERT INTO public.cohesive_paged_generations(name,revision,last_root,indexed,source_lookups)
+             VALUES($1,$2,'',true,$3)
+             ON CONFLICT (name,revision) WHERE last_root IS NOT NULL
+             DO UPDATE SET name=excluded.name RETURNING id,indexed,last_root,source_lookups",
+        )
+        .bind(name)
+        .bind(self.revision())
+        .bind(&available)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database)?;
+        if !indexed && self.tracks_dependencies() {
+            return Err("legacy partial build requires a fresh view name".into());
+        }
+        if sources != available {
+            self.check_routes(&mut tx, &sources).await?;
+        }
+        // The upsert holds the candidate lock. A separate statement now
+        // sees the last committed page even if we waited for another worker.
+        // This indexed boundary check is independent of source availability.
+        let last: Option<String> = sqlx::query_scalar(
+            "SELECT root FROM public.cohesive_paged_documents
+             WHERE scope=$1 ORDER BY root DESC LIMIT 1",
+        )
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?;
+        if last.as_deref().unwrap_or_default() != cursor {
+            return Err("rooted checkpoint does not match staged documents".into());
+        }
+        tx.commit().await.map_err(database)?;
+        let generation = Generation {
+            id: generation,
+            sources,
+        };
+        while self
+            .page(
+                db,
+                &generation,
+                size,
+                #[cfg(feature = "mongodb")]
+                readers,
+            )
+            .await?
+        {}
+        Ok(())
+    }
+
+    async fn page(
+        &self,
+        db: &mut PgConnection,
+        generation: &Generation,
+        size: i64,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<bool> {
+        let mut tx = db.begin().await.map_err(database)?;
+        // Competing workers acquire the same row *before* reading its cursor.
+        // A retired or already published generation cannot accept more pages.
+        let cursor: Option<String> = sqlx::query_scalar(
+            "SELECT last_root FROM public.cohesive_paged_generations
+             WHERE id=$1 AND last_root IS NOT NULL FOR UPDATE",
+        )
+        .bind(generation.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database)?;
+        let Some(cursor) = cursor else {
+            return Ok(false);
+        };
+        let query = if cursor.is_empty() {
+            sqlx::query_scalar(AssertSqlSafe(self.first.as_str()))
+        } else {
+            sqlx::query_scalar(AssertSqlSafe(self.after.as_str())).bind(cursor)
+        };
+        let roots: Vec<Json> = query
+            .bind(size)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(database)?;
+        if roots.is_empty() {
+            self.check_routes(&mut tx, &generation.sources).await?;
+            sqlx::query(
+                "DELETE FROM public.cohesive_paged_generations old
+                         USING public.cohesive_paged_generations new
+                         WHERE new.id=$1 AND old.name=new.name AND old.revision=new.revision
+                         AND old.last_root IS NULL",
+            )
+            .bind(generation.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+            checkpoint(&mut tx, generation.id, None).await?;
+            tx.commit().await.map_err(database)?;
+            // Statistics for the retired scope can favor scanning all
+            // groups. Maintenance must never invalidate a committed switch.
+            if self.grouped() && generation.sources.len() < self.lookup_count {
+                let result = sqlx::raw_sql("ANALYZE (SKIP_LOCKED) public.cohesive_paged_groups")
+                    .execute(&mut *db)
+                    .await;
+                if let Err(err) = result {
+                    eprintln!("group statistics after publication: {}", database(err));
+                }
+            }
+            return Ok(false);
+        }
+        let ids = self.keys(&roots)?;
+        self.replace(
+            PageWrite::Append,
+            &mut tx,
+            generation,
+            &ids,
+            roots,
+            #[cfg(feature = "mongodb")]
+            readers,
+        )
+        .await?;
+        checkpoint(&mut tx, generation.id, ids.last().map(String::as_str)).await?;
+        tx.commit().await.map_err(database)?;
+        Ok(true)
+    }
+
+    // Pages and deliveries have different transaction boundaries, but hydration,
+    // row limits, ordering, optional joins and document writes must agree.
+    async fn replace(
+        &self,
+        mode: PageWrite,
+        tx: &mut Transaction<'_, Postgres>,
+        generation: &Generation,
+        ids: &[String],
+        roots: Vec<Json>,
+        #[cfg(feature = "mongodb")] readers: &[mongo::Reader<'_>],
+    ) -> Result<()> {
+        let mut dependencies = Vec::new();
+        let (children, snapshot) = self
+            .hydrate(
+                tx,
+                &generation.sources,
+                ids,
+                &roots,
+                &mut dependencies,
+                #[cfg(feature = "mongodb")]
+                readers,
+            )
+            .await?;
+        let rows = self.project(roots, children, snapshot)?;
+        self.persist(mode, tx, generation, ids, rows, &mut dependencies)
+            .await
+    }
+}

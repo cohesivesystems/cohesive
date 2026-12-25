@@ -64,6 +64,11 @@ theorem reachable_terminates (g : List (Record Edge)) :
     cases eq
     exact List.mem_flatMap.mpr ⟨x, hx, List.mem_map.mpr ⟨_, h, rfl⟩⟩
 
+-- A budget is not negative evidence. Direct facts can already be known.
+#guard (reachable.saturate chain 1).lookup (1, 2, ()) == some true
+#guard (reachable.saturate chain 1).lookup (1, 4, ()) == none
+#guard (reachable.saturate chain 4).lookup (1, 4, ()) == some true
+#guard (reachable.saturate chain 4).lookup (4, 1, ()) == some false
 #guard (reachable.saturate chain 4).isComplete
 #guard !(reachable.saturate chain 2).isComplete
 #guard (reachable.saturate [] 1).isComplete

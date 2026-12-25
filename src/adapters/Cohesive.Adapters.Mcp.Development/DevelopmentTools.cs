@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Cohesive.Processes.IR;
 using Cohesive.Transitions.IR;
 using Cohesive.Model.Serialization;
@@ -16,11 +17,28 @@ namespace Cohesive.Adapters.Mcp.Development;
 // Keep this bounded index ahead of possibly long subject lists in the MCP response.
 internal sealed record AuthoringCapability(string Kind, int ExportedCount, string Guidance, string? LearnTopic);
 
+// Identities are enough to page and inspect. Keep provenance opt-in for broad discovery.
+internal sealed record WorkspaceEntry(string Id, string Kind, string? DisplayName)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Fingerprint { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Source { get; init; }
+
+    public static WorkspaceEntry From(WorkspaceSubject subject, bool full) =>
+        new(subject.Id, subject.Kind, full || subject.DisplayName != subject.Id ? subject.DisplayName : null)
+        {
+            Fingerprint = full ? subject.Fingerprint : null,
+            Source = full ? subject.Source : null
+        };
+}
+
 internal sealed record WorkspaceDiscovery(
     ImmutableArray<AuthoringCapability> AuthoringCapabilities,
-    ImmutableArray<WorkspaceSubject> Items, int Total, int? NextOffset)
+    ImmutableArray<WorkspaceEntry> Items, int Total, int? NextOffset)
 {
-    public static WorkspaceDiscovery From(WorkspaceInventory inventory)
+    public static WorkspaceDiscovery From(WorkspaceInventory inventory, bool full)
     {
         AuthoringCapability Entry(string kind, string guidance, string? topic = null)
             => new(kind, inventory.CountsByKind.GetValueOrDefault(kind), guidance, topic);
@@ -41,7 +59,8 @@ internal sealed record WorkspaceDiscovery(
             Entry(Cohesive.Api.Services.ServiceDefinitionDocuments.Kind.Value,
                 "Subjects + BindAtomic for atomic commands, creation and protected reads in an existing host.",
                 SdkCatalog.AtomicService)
-        ], inventory.Page.Items, inventory.Page.Total, inventory.Page.NextOffset);
+        ], [.. inventory.Page.Items.Select(subject => WorkspaceEntry.From(subject, full))],
+            inventory.Page.Total, inventory.Page.NextOffset);
     }
 }
 
@@ -49,12 +68,15 @@ internal sealed record WorkspaceDiscovery(
 internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentGuide guide)
 {
     [McpServerTool(Name = "workspace", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Start here; page with nextOffset.")]
-    public WorkspaceResult<WorkspaceDiscovery> Workspace(int offset = 0, int limit = 20)
+    [Description("Discover the exported semantic scope, exact snapshot, declared-source freshness, and definition identities. Use kind to narrow the page, then nextOffset with the same kind.")]
+    public WorkspaceResult<WorkspaceDiscovery> Workspace(
+        [Range(0, int.MaxValue)] int offset = 0, [Range(1, 100)] int limit = 10,
+        [Description("Include each subject's fingerprint and source. Use resolve for a single identity.")] bool full = false,
+        [Description("Exact exported kind, e.g. transition, service, interaction, process, entity-state or relation-query. Counts stay global.")] string? kind = null)
     {
-        var inventory = Invoke(() => workspace.DescribeInventory(offset, limit));
+        var inventory = Invoke(() => workspace.DescribeInventory(kind, offset, limit));
         return new(inventory.SnapshotId, inventory.InputRevision, inventory.SemanticFingerprint,
-            inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result));
+            inventory.ChangedInputs, inventory.Limitations, WorkspaceDiscovery.From(inventory.Result, full));
     }
 
     readonly SdkLookup lookup = new();
@@ -69,10 +91,28 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
             (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
 
+    [McpServerTool(Name = "trace_post", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Trace an exact POST route template to its atomic process graph, rollback and response rules. Use workspace first for expectedSnapshot. Graph edges are possible paths, not observed execution.")]
+    public WorkspaceResult<JsonElement> TracePost(string route, string expectedSnapshot) => Invoke(() =>
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedSnapshot);
+        return AtomicPostTrace.Read(workspace, route, expectedSnapshot);
+    });
+
     [McpServerTool(Name = "resolve", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find definition identities by identity, display name or owning source reference. Returns all matching candidates; never silently chooses an ambiguous name.")]
     public WorkspaceResult<WorkspacePage<WorkspaceSubject>> Resolve(string query, string expectedSnapshot, int offset = 0, int limit = 20)
         => Invoke(() => workspace.Resolve(query, expectedSnapshot, offset, limit));
+
+    [McpServerTool(Name = "explain", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Summarize one exact id, its exported behavior, consumers, sources and freshness. Follow nextOffset with the same snapshot or use inspect for omitted details.")]
+    public ExplanationPage Explain(string id, string expectedSnapshot, [Range(0, int.MaxValue)] int offset = 0,
+        [Range(1024, WorkspaceExplanation.MaximumBytes)] int bytes = WorkspaceExplanation.DefaultBytes)
+        => Invoke(() =>
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(expectedSnapshot);
+            return WorkspaceExplanation.Explain(workspace, id, expectedSnapshot, offset, bytes);
+        });
 
     [McpServerTool(Name = "inspect", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Read original domain semantics or explicitly scoped inspection projections and sourceMappings with optional repository-relative line spans by exact definition identity. pointer is an RFC 6901 path in the complete document; empty selects the root. Large values return child pointers. Child offset/limit and sourceOffset/sourceLimit page independently. Edit owning source, never this derived JSON.")]
@@ -101,9 +141,12 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Discover SDK features with topic=capabilities and an optional query in ordinary words. Use a returned topic for a focused guide. Examples include external-postgres for typed queries, provider-requests for HTTP, entity-delivery for durable work and atomic-service for transactional commands and reads. Omit both for host guidance. No snapshot required.")]
-    public DevelopmentGuide Learn(string? topic = null, string? query = null) =>
-        topic is null && query is null ? guide : Invoke(() => DevelopmentMcpServer.Learn(topic ?? "capabilities", query));
+    [Description("Use example for one SDK snippet. Names grouped together are aliases for the same code. Preview a topic or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
+    public DevelopmentGuide Learn(string? topic = null, string? query = null, bool full = false,
+        [Description("One API name such as Subjects, PointRead, RequestEffect, DeliverFrom, BindIdempotentJson or GroupBy. Can be used alone.")] string? example = null) =>
+        topic is null && query is null && example is null
+            ? guide
+            : Invoke(() => DevelopmentMcpServer.Learn(topic, query, full, example));
 
     [McpServerTool(Name = "references", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Find direct consumers of a definition identity in the expected snapshot. Expected is the authored exact reference; Available null means missing, and IsContentMatch verifies content; IsExactMatch also requires revision equality. Missing revisions are unknown, not stale. Review IncompleteDefinitions; this is not transitive impact or compatibility analysis.")]

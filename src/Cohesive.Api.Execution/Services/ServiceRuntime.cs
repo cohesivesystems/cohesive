@@ -85,11 +85,22 @@ public static class ServiceBindingDiagnosticCodes
 }
 
 /// <summary>Structured declaration/binding diagnostics retained for human and agent inspection.</summary>
-public sealed class ServiceBindingValidationException : ArgumentException
+public sealed class ServiceBindingValidationException : ArgumentException, Prelude.IPreparationDiagnostic
 {
+    /// <summary>Primary diagnostic for preflight. Validation retains the complete set.</summary>
+    public string Code => Validation.Diagnostics.FirstOrDefault()?.Code ?? "services.invalidBinding";
+
     /// <summary>Retains the existing document-validation result without flattening diagnostic evidence.</summary>
     public ServiceBindingValidationException(DocumentValidationResult validation)
-        : base(string.Join("; ", validation.Diagnostics.Select(d => $"{d.Code}: {d.Message}"))) => Validation = validation;
+        : base(string.Join("; ", validation.Diagnostics.Select(Describe))) => Validation = validation;
+    static string Describe(DocumentValidationDiagnostic diagnostic)
+    {
+        var reference = diagnostic.Evidence?.SourceReferences.FirstOrDefault() ?? diagnostic.Location;
+        return string.IsNullOrWhiteSpace(reference)
+            ? $"{diagnostic.Code}: {diagnostic.Message}"
+            : $"{diagnostic.Code} at {reference}: {diagnostic.Message}";
+    }
+
     /// <summary>Canonical diagnostics identifying the invalid declaration or unsupported binding guarantee.</summary>
     public DocumentValidationResult Validation { get; }
     internal static ServiceBindingValidationException Error(string code, string message, string location) =>
@@ -179,6 +190,9 @@ public sealed partial class ServiceRuntime
         internal ServiceBinding Binding => Resolution.Value;
     }
     readonly IServiceInvocationAuthorization authorization;
+
+    /// <summary>True when authorization denials must conceal results even after HTTP preflight.</summary>
+    public bool UsesCurrentMembership => authorization is IdentityServiceInvocationAuthorization { Directory: not null };
     readonly IServiceInvocationAuthorization discoveryAuthorization;
     readonly ExecutionDefinitionReference definitionReference;
 
@@ -417,7 +431,7 @@ public sealed partial class ServiceRuntime
             context.ThrowIfCancellationRequested();
             try
             {
-                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken)).ConfigureAwait(false);
+                var committed = await repository.Upsert(context, new(next.Snapshot, snapshot.ConcurrencyToken) { Decision = decision, CommandInput = input }).ConfigureAwait(false);
 
                 evidence.Record("commitCompleted");
                 return Complete(ApiResultKind.Success, committed, decision, []);

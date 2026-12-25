@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Cohesive.Relations.Compilation;
 using Property = System.Collections.Generic.KeyValuePair<string, Cohesive.Model.ObservationValue>;
 using Cohesive.Relations.Execution;
@@ -33,14 +34,46 @@ public sealed partial class RootedRelation<TResult>
         public int Next(int index) => next[index];
     }
 
+    internal readonly record struct CachedChild(int Position, ObservationValue Input, string Key, ObservationValue Row);
+
+    // Each differential page has exactly one root. Keep only the last successful page,
+    // and never mutate the previous snapshot during an attempted refresh.
+    internal sealed class ProjectionCache
+    {
+        internal ImmutableDictionary<(int Collection, string Source), CachedChild> Rows;
+        internal List<ChildSequence<(string Key, long Rank)>> Orders;
+        internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs;
+
+        internal ProjectionCache()
+        {
+            Rows = ImmutableDictionary<(int, string), CachedChild>.Empty;
+            Orders = [];
+            Inputs = [];
+        }
+
+        // Only published caches may be shared. A normal page projection always
+        // builds fresh containers, including when it follows a parent patch.
+        internal ProjectionCache(ProjectionCache prior, RelationQueryInputId input, AcquiredInput replacement)
+        {
+            Rows = prior.Rows;
+            Orders = prior.Orders;
+            Inputs = new(prior.Inputs) { [input] = replacement };
+            Occurrences = prior.Occurrences;
+            Reused = Rows.Count;
+        }
+
+        internal long Occurrences;
+        internal int Reused;
+    }
+
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
     sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
-        ShapeGraph graph, Shape shape)
+        ShapeGraph graph, Shape shape, CompiledRelationQueryPlan plan)
     {
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
-            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 2 } result }
+            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 1 } result }
                 || plan.ExecutionSlice.RelationOutput is not { KeySite: null, Invariants.IsEmpty: true } output
                 || output.Definition.Mode != RelationOutputMode.ManyPerRoot
                 || plan.InputContract.Sources.Length != 1 || !plan.InputContract.Parameters.IsEmpty
@@ -115,19 +148,33 @@ public sealed partial class RootedRelation<TResult>
             }
             if (branches.Values.Distinct().Count() != children.Count + 1) return null;
             var graph = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == result.Shape.GraphId).Graph;
-            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId));
+            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId), plan);
+        }
+
+        // In an optional lookup chain, only edges leaving the changed binding
+        // can redirect a descendant. Equal keys preserve hits and misses alike.
+        static bool StableReferences(Branch branch, ValueBindingId binding,
+            ObservationValue before, ObservationValue after)
+        {
+            foreach (var edge in branch.Lookups)
+                if (edge.From == binding && Reference(before, edge) != Reference(after, edge))
+                    return false;
+            return true;
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
         // still go through canonical acquisition and gap analysis.
         internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
-            int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation)
+            int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation,
+            ProjectionCache? prior, ProjectionCache? next, Action<ObservationValue>? captureSingle)
         {
+            if (next is null && children.Length == 1) return null;
             var roots = inputs[parent.Start].Rows.Materialize();
             long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
                 occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
+            var retained = next?.Rows.ToBuilder();
 
             // Group positions, keeping each admitted value in its original snapshot.
             var byOwner = children.Select(c =>
@@ -161,18 +208,45 @@ public sealed partial class RootedRelation<TResult>
                     ref var group = ref byOwner[i];
                     for (var child = group.Positions.First(root.Id); child >= 0; child = group.Positions.Next(child))
                     {
-                        if (!Read(branch, group.Input.Rows[child].Value)) return null;
+                        var source = group.Input.Rows[child];
+                        // During general refresh a target may have changed independently.
+                        // Only direct branches can reuse an item from its source alone.
+                        if (next is not null && branch.Lookups.Count == 0 && prior is not null
+                            && prior.Rows.TryGetValue((i, source.Id), out var old)
+                            && ObservationChangeStructure.Same(old.Input, source.Value))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            items[i].Add(old.Key, old.Row);
+                            retained!.Add((i, source.Id), new(child, source.Value, old.Key, old.Row));
+                            next.Reused++;
+                            continue;
+                        }
+                        if (!Read(branch, source.Value)) return null;
                         var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
-                        if (key is not null)
-                            items[i].Add(key, Project(branch, ref group.Fields, 0).Finish());
+                        if (key is null) continue;
+                        var row = Project(branch, ref group.Fields, 0).Finish();
+                        if (next is not null)
+                        {
+                            // A retained child must not pin the projection buffer of its former siblings.
+                            row = ObservationValue.FromOwnedObject(new(row.Fields!, StringComparer.Ordinal));
+                            retained!.Add((i, source.Id), new(child, source.Value, key, row));
+                        }
+                        items[i].Add(key, row);
                     }
                     var collection = assembly.Collections[i];
-                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection));
+                    var order = prior is not null && i < prior.Orders.Count ? prior.Orders[i] : default;
+                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection, order, next?.Orders));
                 }
                 var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
                 documents[position++] = document;
             }
+            if (next is not null)
+            {
+                next.Rows = retained!.ToImmutable();
+                next.Occurrences = occurrences;
+            }
+            if (documents is [var single]) captureSingle?.Invoke(single);
             var results = new TResult[documents.Length];
             for (var i = 0; i < results.Length; i++)
             {

@@ -1,69 +1,21 @@
 //! Execute an acyclic activation table lowered by Lean. State labels are opaque.
 //! The adapter owns observation decoding and pending effect envelopes. Only the
 //! artifact selects successor states and terminal results.
-use super::{Artifact, Catalog, Check, Kind, Object, Shape, expect, valid_id};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value as Json, json};
+use super::{
+    Artifact, Catalog, Check, Kind,
+    application::check_target,
+    codec::process::{EffectPolicy, Observation, Ownership, Spec, Table},
+    expect,
+    journal::{Action, Pending, Record, ScheduleStatus},
+    valid_id,
+};
 use std::collections::BTreeSet;
-
-use super::application::{Target, check_target};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Child {
-    process: Target,
-    contract: Target,
-    returned: String,
-    failed: String,
-    cancellation: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Observation {
-    Accept,
-    Refuse,
-    Published,
-    Delivered,
-    Expired,
-    Cancel,
-    Cleaned,
-    Reconcile,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Table {
-    initial: String,
-    states: Vec<(String, Vec<(Observation, String)>)>,
-    exits: Vec<(String, String)>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Spec {
-    workflow: Target,
-    source: String,
-    input: Shape,
-    deadline: String,
-    delivery_first: bool,
-    retention_ms: u64,
-    scope: String,
-    request: Target,
-    accept: String,
-    refuse: String,
-    receipt: Target,
-    event: Target,
-    signal: Target,
-    cleanup: Child,
-    machine: Table,
-}
 
 /// A revision-pinned request, publication and timed interaction schedule.
 /// Load once per model. Replay consumes only recorded adapter observations.
 pub struct Schedule {
     pub(crate) revision: String,
-    spec: Spec,
+    pub(super) spec: Spec,
 }
 
 impl Table {
@@ -147,7 +99,7 @@ impl Schedule {
             || p.accept.is_empty()
             || p.refuse.is_empty()
             || p.accept == p.refuse
-            || p.cleanup.cancellation != "propagate"
+            || p.cleanup.cancellation != Ownership::Propagate
             || p.cleanup.returned == p.cleanup.failed
             || p.cleanup.returned.is_empty()
             || p.cleanup.failed.is_empty()
@@ -157,6 +109,11 @@ impl Schedule {
         p.input.validate(&Catalog::new(), false)?;
         expect(p.input.resolve(&p.deadline)?.1, Kind::Integer)?;
         p.machine.validate()?;
+        if let Some(roles) = &p.effects {
+            for policy in [&roles.request, &roles.publication, &roles.compensation] {
+                policy.validate()?;
+            }
+        }
         Ok(Self {
             revision: artifact.sha256,
             spec: p,
@@ -164,35 +121,8 @@ impl Schedule {
     }
 }
 
-/// One delivery identity belongs to one instance. Reusing it with a different
-/// payload is an error. The journal stores inputs, never derived phase labels.
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Record {
-    pub(crate) id: String,
-    action: Action,
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-enum Action {
-    Start(Object),
-    Settle {
-        case: String,
-        receipt: Option<String>,
-    },
-    Published,
-    Delivered {
-        contract: Target,
-        at: i64,
-    },
-    Clock(i64),
-    Cancel,
-    Finalize(String),
-}
-
 impl Schedule {
-    pub(crate) fn replay(&self, instance: &str, history: &[Record]) -> Check<Json> {
+    pub(crate) fn replay(&self, instance: &str, history: &[Record]) -> Check<ScheduleStatus> {
         use Observation::*;
         let p = &self.spec;
         let mut ids = BTreeSet::new();
@@ -260,18 +190,37 @@ impl Schedule {
         let key = |role: &str| format!("{}:{instance}:{role}", self.revision);
         for (k, _) in p.machine.edges(phase) {
             let effect = match k {
-                Accept => json!({"key":key("request"),"request":p.request,"input":input,
-                    "scope":p.scope,"accept":p.accept,"refuse":p.refuse,"receiptSchema":p.receipt}),
-                Published => {
-                    json!({"key":key("event"),"event":p.event,"receipt":receipt.ok_or("missing receipt")?})
-                }
-                Delivered => json!({"key":key("wait"),"signal":p.signal,"dueAt":due,
-                    "deliveryFirst":p.delivery_first,"retentionMs":p.retention_ms}),
-                Cleaned => {
-                    json!({"key":key("cleanup"),"child":p.cleanup.process,"contract":p.cleanup.contract,
-                    "receipt":receipt.ok_or("missing receipt")?,"scope":p.scope,
-                    "returned":p.cleanup.returned,"failed":p.cleanup.failed})
-                }
+                Accept => Pending::Request {
+                    key: key("request"),
+                    request: p.request.clone(),
+                    input: input.clone(),
+                    scope: p.scope.clone(),
+                    accept: p.accept.clone(),
+                    refuse: p.refuse.clone(),
+                    receipt_schema: p.receipt.clone(),
+                    reply: None,
+                },
+                Published => Pending::Event {
+                    key: key("event"),
+                    event: p.event.clone(),
+                    receipt: receipt.ok_or("missing receipt")?.clone(),
+                },
+                Delivered => Pending::Signal {
+                    key: key("wait"),
+                    signal: p.signal.clone(),
+                    due_at: due,
+                    delivery_first: p.delivery_first,
+                    retention_ms: p.retention_ms,
+                },
+                Cleaned => Pending::Child {
+                    key: key("cleanup"),
+                    child: p.cleanup.process.clone(),
+                    contract: p.cleanup.contract.clone(),
+                    receipt: receipt.ok_or("missing receipt")?.clone(),
+                    scope: p.scope.clone(),
+                    returned: p.cleanup.returned.clone(),
+                    failed: p.cleanup.failed.clone(),
+                },
                 Refuse | Expired | Cancel | Reconcile => continue,
             };
             pending.push(effect);
@@ -282,9 +231,104 @@ impl Schedule {
             .iter()
             .find(|(s, _)| s == phase)
             .map(|(_, v)| v);
-        Ok(
-            json!({"revision":self.revision,"workflow":p.workflow,"instance":instance,
-            "phase":phase,"outcome":outcome,"pending":pending,"version":history.len()}),
-        )
+        Ok(ScheduleStatus {
+            revision: self.revision.clone(),
+            workflow: p.workflow.clone(),
+            instance: instance.into(),
+            phase: phase.clone(),
+            outcome: outcome.cloned(),
+            pending,
+            version: history.len(),
+        })
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl Schedule {
+    // Only source location and a forward workflow version may change.
+    pub(crate) fn permits_upgrade(&self, next: &Self) -> bool {
+        if self.spec.workflow.revision >= next.spec.workflow.revision {
+            return false;
+        }
+        let Ok(mut old) = serde_json::to_value(&self.spec) else {
+            return false;
+        };
+        old["workflow"]["revision"] = next.spec.workflow.revision.into();
+        old["source"] = next.spec.source.clone().into();
+        serde_json::to_value(&next.spec).is_ok_and(|new| old == new)
+    }
+}
+
+impl EffectPolicy {
+    pub(crate) fn validate(&self) -> Check<()> {
+        if !(1..=64).contains(&self.max_attempts)
+            || self.initial_delay_ms == 0
+            || self.initial_delay_ms > self.max_delay_ms
+            || self.max_delay_ms > 86_400_000
+            || self
+                .retryable
+                .iter()
+                .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
+            || self.retryable.iter().collect::<BTreeSet<_>>().len() != self.retryable.len()
+        {
+            return Err("invalid external effect policy".into());
+        }
+        Ok(())
+    }
+}
+
+impl Schedule {
+    #[cfg(unix)]
+    pub(crate) fn managed(&self) -> bool {
+        self.spec.effects.is_some()
+    }
+
+    // A lost worker consumes a lease even when it never reports a failure.
+    // An explicit application failure must also be on the retry allowlist.
+    #[cfg(all(feature = "databases", unix))]
+    pub(crate) fn next_delay(
+        &self,
+        work: &Pending,
+        attempt: i32,
+        code: Option<&str>,
+    ) -> Check<Option<i32>> {
+        let Some(roles) = &self.spec.effects else {
+            return Ok(Some(0));
+        };
+        let policy = match work {
+            Pending::Request { .. } => &roles.request,
+            Pending::Event { .. } => &roles.publication,
+            Pending::Child { .. } => &roles.compensation,
+            Pending::Signal { .. } => return Err("signal is not an effect".into()),
+        };
+        policy.delay(attempt, code)
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl EffectPolicy {
+    pub(crate) fn delay(&self, attempt: i32, code: Option<&str>) -> Check<Option<i32>> {
+        let policy = self;
+        let n = u64::try_from(attempt).map_err(|_| "invalid attempt")?;
+        if n == 0 || n > policy.max_attempts {
+            return Err("invalid attempt".into());
+        }
+        if n == policy.max_attempts
+            || code.is_some_and(|c| !policy.retryable.iter().any(|s| s == c))
+        {
+            return Ok(None);
+        }
+        let delay = policy
+            .initial_delay_ms
+            .saturating_mul(1u64 << (n - 1))
+            .min(policy.max_delay_ms);
+        Ok(Some(i32::try_from(delay).map_err(|_| "delay overflow")?))
+    }
+}
+
+#[cfg(all(feature = "databases", unix))]
+impl super::Target {
+    pub(crate) fn effect_contract(&self) -> (&str, u64) {
+        (&self.id, self.revision)
     }
 }

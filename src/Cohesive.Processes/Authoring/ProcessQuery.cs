@@ -8,7 +8,8 @@ using Cohesive.Relations.Serialization;
 
 namespace Cohesive.Processes.Authoring;
 
-/// <summary>A bounded native query attached to an observational Process read.</summary>
+/// <summary>A bounded native query attached to an observational Process read. Use ProcessQuery.Match for
+/// distinct missing and ambiguous branches, or ProcessQuery.ExactlyOne to abort on either.</summary>
 /// <typeparam name="TInput">Canonical invocation projection.</typeparam>
 /// <typeparam name="TResult">Complete result projection.</typeparam>
 /// <remarks>The original query owns row semantics. The explicit revision also covers its CLR result projection.
@@ -44,7 +45,10 @@ public sealed class ProcessQuery<TInput, TResult> where TInput : notnull where T
         var native = new ExecutionDefinitionReference(new(definition.Id.Value), revision,
             new(fingerprint.Algorithm, fingerprint.Canonicalization, fingerprint.Value));
         var id = new ExecutionDefinitionId(definition.Id.Value + "/process-read");
-        Contract = HostedQuery<TInput, TResult>.Create(id, revision, new("cohesive.processes.native-query", "1"),
+        // The scalar projection has a distinct portable contract even for the same native row query.
+        var implementation = query.ClassifiesMatches ? "cohesive.processes.match" :
+            query.RequiresExactlyOne ? "cohesive.processes.exactly-one" : "cohesive.processes.native-query";
+        Contract = HostedQuery<TInput, TResult>.Create(id, revision, new(implementation, "1"),
             new ProcessQueryConfiguration(maximumRows, maximumBytes, consistency),
             new(new("cohesive.processes.native-query/v1"), new(id.Value), DocumentOrigin.Generated),
             dependencies: [new("query", native)]);
@@ -67,3 +71,37 @@ public sealed class ProcessQuery<TInput, TResult> where TInput : notnull where T
 }
 
 internal sealed record ProcessQueryConfiguration(int MaximumRows, long MaximumBytes, RelationQueryConsistency Consistency);
+
+
+/// <summary>Cardinality-specific process reads.</summary>
+public static class ProcessQuery
+{
+    /// <summary>
+    /// Distinguish zero, one and many matches from an unpaged direct row query in one snapshot.
+    /// Check IsAmbiguous first, then Row == null for absence. Only a singleton supplies Row.
+    /// PostgreSQL probes two rows without OrderBy or Take. Authorization and byte errors remain faults.
+    /// </summary>
+    /// <param name="rows">Filtered direct row query without paging.</param>
+    /// <param name="revision">Query and projection revision.</param>
+    /// <param name="maximumBytes">Positive decoded byte limit across the probe.</param>
+    public static ProcessQuery<TInput, QueryMatch<TRow>> Match<TInput, TRow>(RelationQuery<TInput, TRow[]> rows,
+        ExecutionRevisionId revision, long maximumBytes) where TInput : notnull where TRow : class =>
+        new(QueryMatch<TRow>.From(rows), revision, 2, maximumBytes, RelationQueryConsistency.SingleSnapshot);
+
+    /// <summary>
+    /// Require one flat row from a direct array query. Zero or multiple matches roll back the atomic process and
+    /// set IsCardinalityMismatch. Authorization and byte-limit failures remain faults. Use ProcessQuery.Match to
+    /// distinguish absence from ambiguity.
+    /// </summary>
+    /// <typeparam name="TInput">Query input.</typeparam>
+    /// <typeparam name="TRow">Individual row type.</typeparam>
+    /// <param name="rows">Unmodified direct array query.</param>
+    /// <param name="revision">Revision covering the query and its projection.</param>
+    /// <param name="maximumBytes">Positive decoded byte budget.</param>
+    /// <returns>A scalar, single-snapshot dependency with a one-row bound.</returns>
+    /// <exception cref="ArgumentException">Invalid projection, revision or budget.</exception>
+    public static ProcessQuery<TInput, TRow> ExactlyOne<TInput, TRow>(RelationQuery<TInput, TRow[]> rows,
+        ExecutionRevisionId revision, long maximumBytes) where TInput : notnull where TRow : notnull =>
+        new(RelationQuery<TInput, TRow>.ExactlyOne(rows), revision, maximumRows: 1, maximumBytes,
+            RelationQueryConsistency.SingleSnapshot);
+}
