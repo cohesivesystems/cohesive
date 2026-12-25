@@ -46,6 +46,9 @@ public sealed partial class RootedRelation<TResult>
             foreach (var (name, index) in parent.Outputs)
             {
                 var slot = parent.Slots[index];
+                // A patch cannot determine the winner without the other image.
+                if (slot.Fallback is { } fallback && (slot.Binding == edge.Result || fallback.Binding == edge.Result))
+                    return false;
                 if (slot.Binding != edge.Result) continue;
                 if (!before.TryGetField(slot.Path, out var old) || !after.TryGetField(slot.Path, out var value))
                     return false;

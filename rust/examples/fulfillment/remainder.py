@@ -505,6 +505,12 @@ def picking(args, tmp):
         cwd=ROOT / "lean", text=True).splitlines()
     subprocess.run([args.host, "recommend-indexes", package(tmp, history)], env={}, check=True,
                    stdout=subprocess.DEVNULL)
+
+    def rejects(model, reason):
+        path = package(tmp, json.dumps(model, separators=(",", ":")))
+        result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
     for change, reason in [
         (dict(maxRate=0), b"backfill controls"),
         (dict(path="/locations/{id}/pick-list"), b"overlapping backfill"),
@@ -516,9 +522,7 @@ def picking(args, tmp):
     ]:
         model = json.loads(history)
         model["infrastructure"]["backfill"].update(change)
-        path = package(tmp, json.dumps(model, separators=(",", ":")))
-        result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
-        assert result.returncode and reason in result.stderr, result.stderr
+        rejects(model, reason)
     subprocess.run([args.host, "recommend-indexes", package(tmp, raw)], env={}, check=True,
                    stdout=subprocess.DEVNULL)
     for change, reason in [
@@ -531,9 +535,15 @@ def picking(args, tmp):
     ]:
         model = json.loads(raw)
         model["infrastructure"]["readTables"][0].update(change)
-        path = package(tmp, json.dumps(model, separators=(",", ":")))
-        result = subprocess.run([args.host, "recommend-indexes", path], env={}, capture_output=True)
-        assert result.returncode and reason in result.stderr, result.stderr
+        rejects(model, reason)
+
+    # Repeat the Lean missing-source cases after bypassing the authoring checks.
+    model = json.loads(raw)
+    tables = model["infrastructure"].pop("readTables")
+    rejects(model, b"unbound query source 'warehouse/assignment'")
+    for i, table in enumerate(tables):
+        model["infrastructure"]["readTables"] = tables[:i] + tables[i + 1:]
+        rejects(model, f"unbound query source '{table['subject']['id']}'".encode())
     return package(tmp, raw)
 
 

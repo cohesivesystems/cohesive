@@ -1,14 +1,17 @@
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Text.Json;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Cohesive.Relations.IR;
+using Cohesive.Relations.Execution;
 using Cohesive.Model;
 using Cohesive.Adapters.Sql;
 using Cohesive.Relations.Authoring;
 using Cohesive.Relations.Compilation;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace Cohesive.Adapters.Postgres;
 
@@ -45,9 +48,9 @@ public sealed class RootedViewOperatorMismatchException : InvalidOperationExcept
 
 /// <summary>PostgreSQL document index for one rooted relation over a table with a unique nonempty text key.
 /// Use a dedicated open connection per worker and a stable source partition per view name.</summary>
-public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : class where TDocument : class
+public sealed partial class PostgresRootedView<TRoot, TDocument> : IMaterializedView<TDocument> where TRoot : class where TDocument : class
 {
-    enum WriteMode { Scan, Replay, Atomic }
+    enum WriteMode { FreshScan, Scan, Replay, Atomic }
 
     /// <summary>Use the schema-wide grouped layout. Defaults to individual dependency rows.</summary>
     public bool GroupDependenciesByRoot { get; init; }
@@ -60,31 +63,60 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
 
     readonly Func<RelationQueryInputId, bool>? retainDependency;
 
-    internal ImmutableSortedDictionary<string, SourceQuery> SourceQueries
+    readonly bool sourceOnlyStore;
+    string Documents => sourceOnlyStore ? "cohesive_root_source_documents" : "cohesive_root_documents";
+
+    internal (ImmutableSortedDictionary<string, SourceQuery> Queries, bool SeparateDocuments) SourceStorage
     {
         init
         {
-            sourceQueries = value;
+            sourceQueries = value.Queries;
+            sourceOnlyStore = value.SeparateDocuments && !StoresDependencies;
             // A persisted writer must never bind to a generation that omitted its dependency rows.
-            if (value.Count == 0) return;
-            retainDependency = value.Count == routes.Count ? static _ => false : input => !value.ContainsKey(input.Value);
+            if (sourceQueries.Count == 0) return;
+            retainDependency = !StoresDependencies ? static _ => false : input => !sourceQueries.ContainsKey(input.Value);
+            var profile = sourceOnlyStore ? "cohesive/rooted/source/isolated/v1" : "cohesive/rooted/source/v1";
             revision = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-                new { Profile = "cohesive/rooted/source/v1", revision, Queries = value })));
+                new { Profile = profile, revision, Queries = sourceQueries })));
         }
     }
 
-    bool StoresDependencies => sourceQueries.Count == 0 || sourceQueries.Count < routes.Count;
+    bool StoresDependencies => composition != null || sourceQueries.Count == 0 || sourceQueries.Count < routes.Count;
+
+    readonly PostgresRootedTables<TRoot>.PagePlan? composition;
+    internal PostgresRootedTables<TRoot>.PagePlan? Composition
+    {
+        init
+        {
+            if (value == null) return;
+            composition = value;
+            var fingerprint = value.Fingerprint;
+            revision = IncludePlan(revision);
+            DependencyFingerprint = IncludePlan(DependencyFingerprint);
+
+            string IncludePlan(string original) => Convert.ToHexStringLower(SHA256.HashData(
+                JsonSerializer.SerializeToUtf8Bytes(new { Profile = "cohesive/rooted/page/v1", original, fingerprint })));
+        }
+    }
 
     readonly NpgsqlConnection sql;
     readonly Dictionary<string, RelationQueryTraversalInputContract> routes;
     readonly Func<NpgsqlConnection, PostgresRootedView<TRoot, TDocument>> onSession;
     readonly RootedRelation<TDocument> relation;
     readonly RootedPageSources sources;
+
+    /// <summary>Whether this view consumes changes to this physical source.</summary>
+    public bool HandlesChange<T>() where T : class => typeof(T) == typeof(TRoot) ||
+        sources.Readers.ContainsKey(typeof(T)) || composition?.Routes.ContainsKey(typeof(T)) == true;
+
+
+
     readonly Func<NpgsqlDataReader, TRoot> read;
     readonly Func<TDocument, string> documentId;
     readonly long buildLock;
     readonly long writeLock;
     readonly string view;
+    readonly string relationRevision;
     readonly string revision;
     /// <summary>Compiled fingerprint used to select a binding after cutover.</summary>
     public string Revision => revision;
@@ -94,7 +126,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// field selection alone can change without invalidating a retained source position.</summary>
     /// <remarks>Callers must separately verify provider identity, retention and the behavior of
     /// application-supplied readers and key selectors. This does not identify a published revision.</remarks>
-    public string DependencyFingerprint { get; }
+    public string DependencyFingerprint { get; private init; }
     readonly NpgsqlDataSource? operatorDataSource;
     readonly string store;
     readonly string table;
@@ -132,15 +164,22 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         table = Quote(schema) + "." + Quote(rootTable);
         key = Quote(rootKey);
         keyColumn = rootKey;
-        routes = CompileRoutes(relation.Plan.InputContract.Traversals);
+        routes = CompileRoutes(relation.PageTraversals);
         onSession = session => new(session, name, relation, sources, rootTable, rootKey, read, documentId,
-            limits, schema, storageSchema, maxReplayRounds) { GroupDependenciesByRoot = GroupDependenciesByRoot, SourceQueries = sourceQueries, ChangeSource = ChangeSource };
+            limits, schema, storageSchema, maxReplayRounds)
+        {
+            GroupDependenciesByRoot = GroupDependenciesByRoot,
+            Composition = composition,
+            SourceStorage = (sourceQueries, sourceOnlyStore),
+            ChangeSource = ChangeSource
+        };
         var plan = RelationQueryCompiledPlanReference.From(relation.Plan);
         view = name;
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"cohesive/rooted/{store}/{view}"));
         buildLock = BinaryPrimitives.ReadInt64LittleEndian(hash);
         writeLock = BinaryPrimitives.ReadInt64LittleEndian(hash.AsSpan(8));
-        revision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        relationRevision = RelationQueryCompiledPlanReferenceFingerprinter.Compute(plan).Value;
+        revision = relationRevision;
         var inputs = relation.Plan.InputContract;
         DependencyFingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -240,6 +279,24 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             throw new InvalidOperationException($"Unsupported rooted view schema version {version}.");
         if (GroupDependenciesByRoot && version is not 4)
             await InstallGroupedDependencies(ct);
+        // Keep the dependency FK on the standard table. Fully source-backed generations
+        // need only one cascade from the generation, with no per-document child probes.
+        if (sourceOnlyStore)
+        {
+            await using var install = Command($"""
+                create table if not exists {store}.cohesive_root_source_documents (
+                    scope uuid references {store}.cohesive_root_generations on delete cascade,
+                    root text collate "C", body jsonb, primary key(scope, root));
+                """);
+            await install.ExecuteNonQueryAsync(ct);
+        }
+        await using var checkpoints = Command($"""
+            create table if not exists {store}.cohesive_root_checkpoints (
+                name text not null, feed text not null, dependencies text not null,
+                domain text not null, revision text not null, checkpoint_id text not null,
+                checkpoint text not null, primary key(name, feed))
+            """);
+        await checkpoints.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
     }
 
@@ -341,8 +398,12 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
 
     async Task<long> Build(CancellationToken ct)
     {
-        var (generation, cursor) = await BeginBuild(ct);
-        var count = await Scan(generation, cursor, WriteMode.Scan, ct);
+        // Registration returns the existing ID on resume. A cursor alone cannot
+        // prove freshness because replay may already have written beyond it.
+        var proposed = Guid.NewGuid();
+        var (generation, cursor) = await BeginBuild(proposed, ct);
+        var mode = sourceOnlyStore && generation == proposed ? WriteMode.FreshScan : WriteMode.Scan;
+        var count = await Scan(generation, cursor, mode, ct);
         for (var round = 0; round < maxReplayRounds; round++)
         {
             await ReplayRound(generation, WriteMode.Replay, ct);
@@ -381,19 +442,20 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         }
     }
 
-    async Task<(Guid Id, string Cursor)> BeginBuild(CancellationToken ct)
+    async Task<(Guid Id, string Cursor)> BeginBuild(Guid proposed, CancellationToken ct)
     {
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         await Gate(ct);
         // Register the candidate's lookup paths before scanning. A writer can then use both
         // source images to invalidate the new owner keys even when its own plan uses other keys.
         var lookupRoutes = routes.Values.ToDictionary(ShapeKey, LookupRoute.From);
+        if (composition != null) lookupRoutes.Add("page", new("page", null));
         await using var begin = Command($"""
             insert into {store}.cohesive_root_generations as g (id,name,revision,last_root,lookup_routes)
             values ($1,$2,$3,'',$4::jsonb)
             on conflict (name, (last_root is null)) do update set lookup_routes=excluded.lookup_routes
             where g.revision=excluded.revision returning id,last_root
-            """, Guid.NewGuid(), view, revision, JsonSerializer.Serialize(lookupRoutes));
+            """, proposed, view, revision, JsonSerializer.Serialize(lookupRoutes));
         (Guid, string) build;
         await using (var reader = await begin.ExecuteReaderAsync(ct))
         {
@@ -485,12 +547,47 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// Rebind to the indicated revision and retry the unacknowledged delivery.</exception>
     public async Task<long> ApplyAsync<T>(T? before, T? after, CancellationToken ct = default) where T : class
     {
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
+
         if (ChangeSource.MaxCachedRoots > 0)
             return await ApplyOrderedAsync(before, after, ct);
         await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
         var count = await ApplyInTransactionAsync(transaction, before, after, ct);
         await transaction.CommitAsync(ct);
         return count;
+    }
+
+    /// <summary>Apply a nonempty batch of committed changes for one input type in one transaction.
+    /// Refresh each affected root once using current source data. Use individual calls when each
+    /// delivery must produce its own write. Acknowledge the batch only after commit.</summary>
+    /// <returns>Distinct affected roots, including requested root deletions.</returns>
+    public async Task<long> ApplyBatchAsync<T>(IReadOnlyList<(T? Before, T? After)> changes,
+        CancellationToken ct = default) where T : class
+    {
+        var batch = Snapshot(changes, ct);
+        if (!HandlesChange<T>()) return 0;
+        await using var transaction = await sql.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, ct);
+        var count = await ApplyCore(transaction, null, null, batch, ct);
+        await transaction.CommitAsync(ct);
+        return count;
+    }
+
+    /// <summary>Stage one input batch alongside a checkpoint in a caller-owned read-committed transaction.
+    /// Roll back the entire transaction on failure. Keep the supplied images immutable until completion.</summary>
+    /// <returns>Distinct affected roots, including requested root deletions.</returns>
+    public Task<long> ApplyBatchInTransactionAsync<T>(NpgsqlTransaction transaction,
+        IReadOnlyList<(T? Before, T? After)> changes, CancellationToken ct = default) where T : class =>
+        ApplyCore(transaction, null, null, Snapshot(changes, ct), ct);
+
+    static (T? Before, T? After)[] Snapshot<T>(IReadOnlyList<(T? Before, T? After)> changes,
+        CancellationToken ct) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        ct.ThrowIfCancellationRequested();
+        if (changes.Count == 0)
+            throw new ArgumentException("Supply at least one change.", nameof(changes));
+        return changes.ToArray();
     }
 
     /// <summary>Stage a refresh alongside a checkpoint in a caller-owned transaction.
@@ -506,29 +603,50 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     /// <exception cref="ArgumentException">The transaction belongs to another connection or uses another isolation level.</exception>
     /// <exception cref="RootedViewRevisionChangedException">Rebind to the published revision and retry the delivery.</exception>
     public Task<long> ApplyInTransactionAsync<T>(NpgsqlTransaction transaction, T? before, T? after,
-        CancellationToken ct = default) where T : class
-        => ApplyCore(transaction, before, after, null, ct);
+        CancellationToken ct = default) where T : class =>
+        ApplyCore(transaction, before, after, null, ct);
 
     async Task<long> ApplyCore<T>(NpgsqlTransaction transaction, T? before, T? after,
-        OrderedDelivery? delivery, CancellationToken ct) where T : class
+        (T? Before, T? After)[]? batch, CancellationToken ct, OrderedDelivery? delivery = null) where T : class
     {
         ArgumentNullException.ThrowIfNull(transaction);
         if (transaction.Connection != sql || transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted)
             throw new ArgumentException("Use a read-committed transaction on the rooted view connection.", nameof(transaction));
-        var keys = relation.ChangeKeys(before, after);
+        // Keep single deliveries allocation-free apart from the existing key extraction.
+        // Validate every pair before deduplicating, even when a previous pair has the same owner.
+        PageRoute? pageRoute = null;
+        composition?.Routes.TryGetValue(typeof(T), out pageRoute);
+        ct.ThrowIfCancellationRequested();
+        if (!HandlesChange<T>()) return 0;
+        var keys = pageRoute != null ? PageKeys(pageRoute, before, after, batch, ct)
+            : batch is null ? relation.ChangeKeys(before, after) : BatchKeys(batch, null, ct);
         RelationQueryTraversalInputContract? edge = null;
-        if (typeof(T) != typeof(TRoot))
+        if (pageRoute == null && typeof(T) != typeof(TRoot))
         {
             var input = relation.TraversalInput<T>();
             edge = relation.Plan.InputContract.Traversals.Single(t => t.Input.Id == input);
         }
+        var publication = await LockPublicationAsync(transaction, edge, ct, delivery, pageRoute);
+        if (edge is not null && delivery is not null && before is not null && after is not null && keys.Length == 1
+            && !relation.SharesLookup(edge.ResultShape))
+            delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
+        string[] ReplayKeys(LookupRoute route) => batch is null
+            ? relation.LookupKeys(before, after, route.Owner)
+            : BatchKeys(batch, route, ct);
+        return await ApplyKeysAsync(publication, edge, keys, ReplayKeys, ct, delivery, pageRoute);
+    }
+
+    // The transaction holds the gate across every delivery in this page.
+    async Task<(Guid Generation, Guid? Building, LookupRoute? Candidate)> LockPublicationAsync(
+        NpgsqlTransaction transaction, RelationQueryTraversalInputContract? edge, CancellationToken ct, OrderedDelivery? delivery = null, PageRoute? pageRoute = null)
+    {
         // Keep separate READ COMMITTED statements so a queued writer takes its
         // generation snapshot after the lock is granted, even in a single batch.
         await using var current = new NpgsqlBatch(sql, transaction);
         Add(current, WriteGateSql, writeLock);
         Add(current, $"""
             select live.id, live.revision, build.id, build.lookup_routes is not null,
-                   build.lookup_routes ->> $2::text{(delivery is null ? "" : ", pg_current_xact_id()::text::bigint")}
+                   build.lookup_routes ->> $2::text, build.revision, build.lookup_routes ->> 'page'{(delivery is null ? "" : ", pg_current_xact_id()::text::bigint")}
             from {store}.cohesive_root_generations live
             left join {store}.cohesive_root_generations build on build.name=live.name and build.last_root is not null
             where live.name=$1 and live.last_root is null
@@ -547,12 +665,18 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             if (delivery is not null)
             {
                 delivery.Generation = generation;
-                delivery.Transaction = reader.GetInt64(5);
+                delivery.Transaction = reader.GetInt64(7);
             }
             building = reader.IsDBNull(2) ? null : reader.GetGuid(2);
             // A resumed v2 build has no metadata until its first v3 registration. Retain
             // the old invalidation so optimistic replay can repair it outside the gate.
-            if (edge == null)
+            // Application-composed paths cannot be translated across revisions from
+            // persisted column metadata. Do not acknowledge an unreplayable delivery.
+            if (building != null && (composition != null || !reader.IsDBNull(6)) && reader.GetString(5) != revision)
+                throw new InvalidOperationException("Pause deliveries during a cross-revision composed rebuild and retry after cutover.");
+            if (pageRoute != null)
+                candidateRoute = new(pageRoute.Id, null);
+            else if (edge == null)
                 candidateRoute = new("", null);
             else if (!reader.GetBoolean(3))
                 candidateRoute = LookupRoute.From(edge);
@@ -561,10 +685,19 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
                     : JsonSerializer.Deserialize<LookupRoute>(reader.GetString(4))
                         ?? throw new InvalidOperationException("Invalid build lookup metadata.");
         }
+        return (generation, building, candidateRoute);
+    }
+
+    async Task<long> ApplyKeysAsync((Guid Generation, Guid? Building, LookupRoute? Candidate) publication,
+        RelationQueryTraversalInputContract? edge, string[] keys, Func<LookupRoute, string[]> replayKeys, CancellationToken ct,
+        OrderedDelivery? delivery = null, PageRoute? pageRoute = null)
+    {
+        var (generation, building, candidateRoute) = publication;
         if (building is Guid target && candidateRoute != null)
         {
+            // A build can group the very same input by an entirely different field.
             var pendingKeys = edge != null && candidateRoute != LookupRoute.From(edge)
-                ? relation.LookupKeys(before, after, candidateRoute.Owner)
+                ? replayKeys(candidateRoute)
                 : keys;
             await using var log = Command($"""
                 insert into {store}.cohesive_root_pending(scope, route, lookup)
@@ -573,6 +706,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
                 """, target, candidateRoute.Id, pendingKeys);
             await log.ExecuteNonQueryAsync(ct);
         }
+        if (pageRoute != null)
+            return keys.Length == 0 ? 0 : await Refresh(generation, pageRoute.Id, keys, WriteMode.Atomic, ct);
         long count;
         if (edge is null)
         {
@@ -582,11 +717,48 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         }
         else
         {
-            if (delivery is not null && before is not null && after is not null && keys.Length == 1)
-                delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
             count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct, delivery);
         }
         return count;
+    }
+
+    static string[] PageKeys<T>(PageRoute route, T? before, T? after,
+        (T? Before, T? After)[]? batch, CancellationToken ct) where T : class
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        void Collect(T? oldRow, T? newRow)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (oldRow == null && newRow == null) throw new ArgumentException("Supply a change image.");
+            if (route.History is { } version)
+            {
+                foreach (var window in HistoryKey.Windows(oldRow, newRow, version))
+                    keys.Add(JsonSerializer.Serialize(window));
+                return;
+            }
+            if (oldRow != null && route.ChangeKey(oldRow) is { } oldKey) keys.Add(oldKey);
+            if (newRow != null && route.ChangeKey(newRow) is { } newKey) keys.Add(newKey);
+        }
+        if (batch == null) Collect(before, after);
+        else foreach (var change in batch) Collect(change.Before, change.After);
+        return [.. keys];
+    }
+
+    string[] BatchKeys<T>((T? Before, T? After)[] batch, LookupRoute? candidate, CancellationToken ct)
+        where T : class
+    {
+        var owner = candidate is null ? relation.ChangeOwner<T>() : candidate.Owner;
+        var readKey = relation.PrepareLookup<T>(owner);
+        var keys = new HashSet<string>(batch.Length, StringComparer.Ordinal);
+        foreach (var (before, after) in batch)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (before is null && after is null)
+                throw new ArgumentException("At least one change image is required.");
+            if (before != null) keys.Add(readKey(before));
+            if (after != null) keys.Add(readKey(after));
+        }
+        return [.. keys];
     }
 
     async Task ReplayRound(Guid generation, WriteMode mode, CancellationToken ct)
@@ -599,7 +771,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         // An owner key from a changed relationship may have no meaning in the new plan.
         // One scan covers all such invalidations. Root changes still need individual replay
         // because a scan of current rows cannot remove a deleted root.
-        string[] known = ["", .. routes.Keys];
+        string[] known = ["", .. routes.Keys, .. composition?.Routes.Values.Select(r => r.Id) ?? []];
         var unmatched = $"from {store}.cohesive_root_pending where scope=$1 and receipt <= $2 and route <> all($3)";
         await using var check = Command($"select 1 {unmatched} limit 1", generation, through, known);
         if (await check.ExecuteScalarAsync(ct) != null)
@@ -632,6 +804,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         }
         if (route.Length == 0)
             await Replace(generation, [lookup], mode, ct);
+        else if (composition?.Routes.Values.Any(r => r.Id == route) == true)
+            await Refresh(generation, route, [lookup], mode, ct);
         else
         {
             var edge = routes[route];
@@ -648,7 +822,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
     {
         await using var command = Command($"""
             select d.body::text from {store}.cohesive_root_generations g
-            left join {store}.cohesive_root_documents d on d.scope=g.id and d.root=$3
+            left join {store}.{Documents} d on d.scope=g.id and d.root=$3
             where g.name=$1 and g.revision=$2 and g.last_root is null
             """, view, revision, root);
         return await command.ExecuteScalarAsync(ct) switch
@@ -721,6 +895,16 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         long count = 0;
         var cursor = "";
         var direct = sourceQueries.GetValueOrDefault(input);
+        // A direct inverse key already identifies its only possible root. A missing
+        // owner matches no source rows. Only a root change should delete its document.
+        if (delivery is null && direct is { DirectOwner: true })
+        {
+            if (keys.Length <= pageSize)
+                return await RefreshOwners(generation, keys, mode, ct);
+            foreach (var chunk in keys.Chunk(pageSize))
+                count += await RefreshOwners(generation, chunk, mode, ct);
+            return count;
+        }
         var query = direct is null ? ReversePageSql(keys.Length)
             : keys.Length == 1 ? direct.Single : direct.Multiple;
         while (true)
@@ -736,7 +920,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
             }
             if (ids.Count == 0)
                 return count;
-            if (delivery is not null && ids.Count == 1)
+            // A composed reader must acquire and retain its external memberships on each refresh.
+            if (composition is null && delivery is not null && ids.Count == 1)
                 await RefreshOrdered(generation, ids[0], delivery, ct);
             else
                 await Replace(generation, ids, mode, ct);
@@ -745,27 +930,51 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         }
     }
 
+    async Task<int> RefreshOwners(Guid generation, string[] keys, WriteMode mode, CancellationToken ct)
+    {
+        // A direct inverse lookup can match only a subset of the requested owners.
+        // Read IDs and rows in the same statement, including when a source delete races delivery.
+        var matched = new List<string>(keys.Length);
+        var roots = await ReadOwners(keys, ct, matched);
+        if (matched.Count > 0)
+            await ReplacePage(generation, matched, roots, mode, ct);
+        return matched.Count;
+    }
+
     async Task Replace(Guid generation, List<string> ids, WriteMode mode, CancellationToken ct)
     {
-        var roots = await ReadRoots(ids, ct);
+        var roots = await ReadOwners(ids.ToArray(), ct);
         await ReplacePage(generation, ids, roots, mode, ct);
     }
 
-    async Task<List<TRoot>> ReadRoots(List<string> ids, CancellationToken ct)
+    async Task<List<TRoot>> ReadOwners(string[] ids, CancellationToken ct, List<string>? matched = null)
     {
-        var roots = new List<TRoot>();
-        await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids.ToArray(), (long)ids.Count + 1))
+        var roots = new List<TRoot>(ids.Length);
+        await using (var query = Command($"select * from {table} where {key} = any($1) limit $2", ids, (long)ids.Length + 1))
         await using (var reader = await query.ExecuteReaderAsync(ct))
         {
+            var ordinal = matched == null ? -1 : reader.GetOrdinal(keyColumn);
             while (await reader.ReadAsync(ct))
+            {
+                matched?.Add(reader.GetString(ordinal));
                 roots.Add(read(reader));
+            }
         }
         return roots;
     }
 
     async Task ReplacePage(Guid generation, List<string> ids, List<TRoot> roots, WriteMode mode, CancellationToken ct)
     {
-        var page = await relation.ReadPageAsync(roots, sources, limits, retainDependency, ct);
+        var prepared = composition == null ? null : await composition.Prepare(sql, roots.AsReadOnly(), sources, ct);
+        var remaining = limits.Dependencies - (prepared?.DependencyCount ?? 0);
+        if (prepared != null && remaining <= 0) throw new InvalidOperationException("Page dependency limit exceeded.");
+        var page = await relation.ReadPageAsync(roots, prepared?.Sources ?? sources,
+            prepared == null ? limits : limits with { Dependencies = remaining }, retainDependency, ct);
+        if (prepared is not null)
+        {
+            prepared.Dependencies.UnionWith(page.Dependencies);
+            page = page with { Dependencies = prepared.Dependencies };
+        }
         await PersistPage(generation, ids, mode, page, ct);
     }
 
@@ -782,6 +991,70 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         await Persist(generation, ids, mode, present, bodies, page.Dependencies, ct);
     }
 
+    // One idle buffer per view. Active commands own their memory until Npgsql finishes
+    // writing the batch. A failed or cancelled batch never returns its buffer.
+    DocumentBuffer? idleDocuments;
+
+    internal sealed class DocumentBuffer
+    {
+        readonly ArrayBufferWriter<byte> bytes = new(32 * 1024);
+        readonly Utf8JsonWriter writer;
+
+        internal DocumentBuffer() => writer = new(bytes);
+
+        internal bool CanReuse => bytes.Capacity <= 128 * 1024;
+
+        internal ReadOnlyMemory<byte>?[] Encode(string[] roots, Dictionary<string, TDocument> bodies)
+        {
+            bytes.ResetWrittenCount();
+            var values = new ReadOnlyMemory<byte>?[roots.Length];
+            for (var i = 0; i < roots.Length; i++)
+            {
+                if (!bodies.TryGetValue(roots[i], out var document)) continue;
+                var offset = bytes.WrittenCount;
+                writer.Reset(bytes);
+                JsonSerializer.Serialize(writer, document);
+                writer.Flush();
+                // Each slice keeps its own backing array alive if a later document grows the buffer.
+                var value = bytes.WrittenMemory[offset..];
+                if (!value.Span.SequenceEqual("null"u8)) values[i] = value;
+            }
+            return values;
+        }
+    }
+
+    internal DocumentBuffer? AddDocuments(NpgsqlBatch batch, Guid generation, HashSet<string> present,
+        Dictionary<string, TDocument> bodies, bool freshScan)
+    {
+        // Only a new source-only generation scans keys exactly once before replay.
+        var roots = present.ToArray();
+        var conflict = freshScan ? "" : "on conflict (scope, root) do update set body=excluded.body";
+        var command = Add(batch, $"""
+            insert into {store}.{Documents}
+            select $1, root, body::jsonb from unnest($2::text[], $3::text[]) d(root, body)
+            {conflict}
+            """, generation, roots);
+
+        // Raw text parameters bypass driver transcoding. Keep the string path for other
+        // session encodings. In both paths a filtered root retains a SQL NULL anchor.
+        if (sql.PostgresParameters.TryGetValue("client_encoding", out var encoding) && encoding == "UTF8")
+        {
+            var buffer = Interlocked.Exchange(ref idleDocuments, null) ?? new DocumentBuffer();
+            command.Parameters.AddWithValue(NpgsqlDbType.Array | NpgsqlDbType.Text, buffer.Encode(roots, bodies));
+            return buffer;
+        }
+
+        var documents = new string?[roots.Length];
+        for (var i = 0; i < roots.Length; i++)
+            if (bodies.TryGetValue(roots[i], out var document))
+            {
+                var json = JsonSerializer.Serialize(document);
+                documents[i] = json == "null" ? null : json;
+            }
+        command.Parameters.AddWithValue(documents);
+        return null;
+    }
+
     async Task Persist(Guid generation, List<string> ids, WriteMode mode, HashSet<string> present,
         Dictionary<string, TDocument> bodies, IReadOnlyCollection<RootDependency> dependencies, CancellationToken ct)
     {
@@ -791,20 +1064,18 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         // missing documents so the foreign key retains dependencies for surviving roots.
         await using var batch = new NpgsqlBatch(sql);
         if (present.Count != ids.Count)
-            Add(batch, $"delete from {store}.cohesive_root_documents where scope=$1 and root=any($2)",
+            Add(batch, $"delete from {store}.{Documents} where scope=$1 and root=any($2)",
                 generation, ids.Except(present, StringComparer.Ordinal).ToArray());
-        Add(batch, $"""
-            insert into {store}.cohesive_root_documents
-            select $1, root, body from jsonb_to_recordset($2::jsonb) d(root text, body jsonb)
-            on conflict (scope, root) do update set body=excluded.body
-            """, generation, JsonSerializer.Serialize(present.Select(root => new { root, body = bodies.GetValueOrDefault(root) })));
+        var buffer = AddDocuments(batch, generation, present, bodies, mode == WriteMode.FreshScan);
 
         if (StoresDependencies)
             AddDependencies(batch, mode, generation, present, dependencies);
-        var advance = mode == WriteMode.Scan ? Add(batch, $"""
+        var advance = mode is WriteMode.Scan or WriteMode.FreshScan ? Add(batch, $"""
             update {store}.cohesive_root_generations set last_root=$2 where id=$1 and last_root is not null
             """, generation, ids[^1]) : null;
         await batch.ExecuteNonQueryAsync(ct);
+        if (buffer is { CanReuse: true })
+            Interlocked.CompareExchange(ref idleDocuments, buffer, null);
         if (advance is not null && advance.Rows != 1)
             throw new InvalidOperationException("Cannot checkpoint an inactive build.");
         if (transaction != null)

@@ -127,7 +127,7 @@ internal static class ValueContractSemantics
         ? ValueConstantCompatibility.Compatible
         : ValueConstantCompatibility.Incompatible;
 
-    static bool MatchesScalar(ScalarTypeKind kind, ObservationValue value) => kind switch
+    internal static bool MatchesScalar(ScalarTypeKind kind, ObservationValue value) => kind switch
     {
         ScalarTypeKind.Bool => value.Kind == ObservationValueKind.Bool,
         ScalarTypeKind.Int32 => MatchesInt32(value),

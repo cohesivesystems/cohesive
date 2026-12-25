@@ -28,10 +28,56 @@ static class RootedInputAdmission<T> where T : notnull
         };
     }
 
-    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1)
+    // One sequential change reader owns the scratch row. Only the selected scalar
+    // leaves this closure, so no observation or page can alias the next image.
+    internal static Func<T, ObservationValue> PrepareKeyField(GraphShapeId shape, FieldPath path)
+    {
+        var reader = GetReader(shape);
+        if (reader is null || !path.TryGetDirectFieldName(out var name)
+            || !reader.Admission.Layout.TryGetOrdinal(name, out var ordinal))
+            return General;
+
+        var slots = new ObservationValue[reader.Admission.Layout.Count];
+        return row =>
+        {
+            if (row.GetType() != typeof(T)) return General(row);
+            reader.Project(row, slots, 0);
+            reader.Admission.ValidateRow(slots, 0);
+            return slots[ordinal];
+        };
+
+        ObservationValue General(T row)
+        {
+            var value = Observation.Create(shape, ObservationValue.FromObject(row)).Value;
+            return value.TryGetField(path, out var field) ? field : default;
+        }
+    }
+
+    internal static Func<T, ObservationValue> PrepareValue(GraphShapeId shape, int count = 1, bool compact = false)
     {
         var reader = GetReader(shape);
         var width = reader?.Admission.Layout.Count ?? 0;
+        if (compact && reader is not null && width > 0)
+        {
+            var scratch = new ObservationValue[width];
+            ObservationValue.ScalarPage? buffer = null;
+            return value =>
+            {
+                ArgumentNullException.ThrowIfNull(value);
+                if (value.GetType() != typeof(T))
+                    return Observation.Create(shape, ObservationValue.FromObject(value)).Value;
+                reader.Project(value, scratch, 0);
+                reader.Admission.ValidateRow(scratch, 0);
+                // Decimal fields retain their exact representation on the ordinary path.
+                foreach (var field in scratch)
+                    if (field.Kind == ObservationValueKind.Decimal)
+                        return reader.Admission.AdmitValue([.. scratch]);
+                if (buffer is null || buffer.Full)
+                    buffer = new(reader.Admission.Layout, Math.Max(1, Math.Min(count, 1024 / width)));
+                count--;
+                return buffer.Append(scratch);
+            };
+        }
         var rows = new PageFieldRows<ObservationValue>(width, count);
         ObservationValue.OrdinalPage? page = null;
         return value =>

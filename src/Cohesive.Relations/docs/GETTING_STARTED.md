@@ -524,3 +524,5 @@ Use the next layer only when the application needs it:
 
 The expression author, structural builder, persisted document, compiled plan, and backend artifact are successive
 representations of one semantic definition—not competing APIs that must be kept in sync.
+
+For a runnable example with two sibling collections and an optional child lookup, see [the catalog page](../../../eng/examples/rooted-page/README.md).
