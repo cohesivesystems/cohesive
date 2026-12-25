@@ -50,6 +50,7 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
     readonly PostgresProcessDurableStore store;
     readonly CompiledProcessPlan plan;
     readonly DurableProcessRequests requests;
+    readonly Cohesive.Storage.KeyedAsyncLock<string> withdrawals = new();
     readonly string owner = Guid.NewGuid().ToString("N");
 
     internal PostgresProcessMonitor(PostgresCommandStore source, PostgresCommandStore.Subscriber binding,
@@ -141,6 +142,9 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
         ArgumentException.ThrowIfNullOrWhiteSpace(actor);
         ArgumentException.ThrowIfNullOrWhiteSpace(evidence);
         ArgumentNullException.ThrowIfNull(pending);
+        // Coalesce competing control attempts locally without waiting for provider I/O.
+        // The durable fence still arbitrates with the worker and any replacement host.
+        using var gate = await withdrawals.AcquireAsync(eventId, context.CancellationToken).ConfigureAwait(false);
         var current = await HeadAsync(context, subject).ConfigureAwait(false);
         if (current is null) return ReactionCancellation.Missing;
         if (current != eventId) return ReactionCancellation.Conflict;
@@ -160,11 +164,30 @@ public sealed class PostgresProcessMonitor<TInput, TResult>
             new(checkpoint.ContinuationIdentity, checkpoint.Control.Revision), new("subscription.cancel"));
         var activation = new ProcessActivationContext(source.AuthorityScope, new(eventId),
             new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), provenance);
-        var decision = await Runtime(new(eventId)).CancelIfPendingAsync(context, plan, command, activation, wait)
-            .ConfigureAwait(false);
-        if (decision.Disposition is not (ProcessDurableRuntimeDisposition.Applied or ProcessDurableRuntimeDisposition.Replayed))
-            return ReactionCancellation.Retry;
-        return decision.Snapshot?.Checkpoint.Control.Mode switch
+        var runtime = Runtime(new(eventId));
+        // A physical revision may change while the same request is awaiting a reply.
+        // Never rebase cancellation onto another continuation, wait or control revision.
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            var decision = await runtime.CancelIfPendingAsync(context, plan, command, activation, wait)
+                .ConfigureAwait(false);
+            if (decision.Disposition is ProcessDurableRuntimeDisposition.Applied or ProcessDurableRuntimeDisposition.Replayed)
+                return Status(decision.Snapshot?.Checkpoint.Control.Mode);
+
+            var observed = await CheckpointAsync(context, eventId).ConfigureAwait(false);
+            var status = Status(observed.Control.Mode);
+            if (status != ReactionCancellation.Retry) return status;
+            if (!observed.Continuation.OutstandingRequests.Contains(wait)) return ReactionCancellation.Conflict;
+            if (attempt >= maxAttempts ||
+                decision.Disposition is not (ProcessDurableRuntimeDisposition.RevisionConflict or
+                    ProcessDurableRuntimeDisposition.StaleFence or ProcessDurableRuntimeDisposition.LeaseExpired) ||
+                observed.ContinuationIdentity != checkpoint.ContinuationIdentity ||
+                observed.Control.Revision != checkpoint.Control.Revision)
+                return ReactionCancellation.Retry;
+        }
+
+        static ReactionCancellation Status(ProcessControlMode? mode) => mode switch
         {
             ProcessControlMode.Cancelling => ReactionCancellation.Pending,
             ProcessControlMode.Cancelled => ReactionCancellation.Cancelled,

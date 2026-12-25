@@ -262,7 +262,10 @@ public sealed partial class AtomicPublicationTests
                     Assert.Equal(ReactionCancellation.Conflict, await Cancel("sku", "stale", contracts.Hold));
                     Assert.Equal(ReactionCancellation.Conflict, await Cancel("sku", id, contracts.Finish));
                     Assert.False((await monitor.ReadAsync(context, "sku"))!.Cancelling);
-                    Assert.Equal(ReactionCancellation.Pending, await Cancel("sku", id, contracts.Hold));
+                    // Racing withdrawals all address the same exact pending request.
+                    var replies = await Task.WhenAll(Enumerable.Range(0, 6)
+                        .Select(_ => Cancel("sku", id, contracts.Hold)));
+                    Assert.All(replies, reply => Assert.Equal(ReactionCancellation.Pending, reply));
                     Assert.True((await monitor.ReadAsync(context, "sku"))!.Cancelling);
                     Assert.Equal(ReactionCancellation.Pending, await Cancel("sku", id, contracts.Hold));
                 }
