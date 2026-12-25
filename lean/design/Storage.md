@@ -768,6 +768,17 @@ it with `readTable` under `Infrastructure.readTables?`. Only the service's
 own mutable roots need entity modules and seed imports. Register the
 resulting `CatalogQuery` in `Application.queries`.
 
+Run `#eval IO.ofExcept deployment.checkLinks` before exporting. Lean checks
+every catalog entry of every registered query, including private queries.
+Each source must match a resolved entity root or a read table by ID and
+revision. For example, the order ledger supplies `Purchase` while three
+external tables supply `Assignment`, `Line` and `Stock`. Omitting the stock
+table reports the query location, `warehouse/pick-list@1` and the missing
+`warehouse/stock` revision. An entity reference alone supplies no storage.
+The linker checks the full schema and key selectors. The Rust host repeats
+the storage check when loading the artifact. Physical table and column
+checks still require a live connection.
+
 These excerpts from [Picking](../Examples/Picking.lean) show the three
 steps. Group quantities before checking stock so two lines for one SKU
 consume their combined demand. Apply the top-50 cutoff after eligibility.
