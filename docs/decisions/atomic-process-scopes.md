@@ -66,6 +66,19 @@ even when the tenant matches and the actor has the required capability. The targ
 attachments such as transition receipts, history and outbox on mutations. Native relation queries,
 entity creation, arbitrary SQL and interaction delivery still need their own qualification.
 
+## PostgreSQL creation batches
+
+At registration the adapter follows direct transition continuations from each chain head.
+Canonical node IDs determine storage order and have no execution semantics. The planner
+starts each eligible batch at the earliest available creation in the chain and resumes
+after the batch when the command length or parameter limit is reached. A condition or
+read ends the chain. Where paths converge, only the first planned path can claim a shared
+suffix. Entering the middle of a batch executes those operations individually.
+
+The reducer still visits each operation in process order. A failed write must roll back
+all earlier changes, including earlier batches, while preserving the completed prefix
+and the exact failure node in the execution evidence.
+
 ## Completion and evidence
 
 - The executor commits only after validating a completed activation and checking for cancellation.

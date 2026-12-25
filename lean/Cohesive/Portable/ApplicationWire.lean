@@ -26,6 +26,9 @@ inductive Endpoint where
       IR.Application.RequestBody → ErrorBody → Endpoint
   /-- GET of a bounded single-root catalog projection. -/
   | view : String → String → IR.Ref → IR.Application.ViewPolicy → Endpoint
+  /-- Keyed transaction, workflow outcome table and final singleton query. -/
+  | transaction : String → IR.Application.Method → String → IR.Ref →
+      List IR.Application.Status → IR.Ref → Endpoint
   /-- One POST and its exclusive GET projection share a workflow target. -/
   | admission : String → String → IR.Ref → IR.Application.AdmissionPolicy → Endpoint
   /-- Line-oriented method with no HTTP response policy. -/
@@ -61,6 +64,8 @@ structure ApplicationSpec (Q W : Type) where
   workflows : Array (IR.Ref × W)
   /-- Public bindings in declaration order. -/
   endpoints : Array Endpoint
+  /-- Independent application interface, omitted by legacy producers. -/
+  service? : Option IR.Application.ServiceDefinition := none
   deriving Lean.ToJson
 
 /-- Verified publication input to the framing driver. M is the application

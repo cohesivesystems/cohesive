@@ -1040,7 +1040,7 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
                     != ProcessStorageContentFingerprints.Envelope(candidate.Request)
                 || !CanonicalEquals(state.Binding, candidate.Binding)
                 || state.CreatedAtUtc != candidate.CreatedAtUtc
-                || !IsAttemptHistorySuccessor(state.Attempts, candidate.Attempts)
+                || !IsOperationAttemptSuccessor(state, candidate)
                 || !IsCanonicalPrefix(state.Reconciliations, candidate.Reconciliations)
                 || (state.Acknowledgement is not null
                     && (candidate.Acknowledgement is null
@@ -1077,6 +1077,18 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
         || replacement.Reconciliations.Length > current.Reconciliations.Length
         || (current.Acknowledgement is null && replacement.Acknowledgement is not null)
         || (current.Admission is null && replacement.Admission is not null);
+
+    static bool IsOperationAttemptSuccessor(DurableOperationState current, DurableOperationState replacement)
+    {
+        // A host can fence an existing pending Request in one cut. Never allow this shortcut for emissions.
+        if (current.Status == DurableOperationStatus.Pending
+            && replacement.Attempts is [{ Failure.Phase: DurableOperationFailurePhase.HistoryLoss }])
+        {
+            return replacement.Status == DurableOperationStatus.ReconciliationRequired
+                && replacement.Reconciliations.IsEmpty;
+        }
+        return IsAttemptHistorySuccessor(current.Attempts, replacement.Attempts);
+    }
 
     static bool IsAttemptHistorySuccessor(
         ImmutableArray<DurableOperationAttempt> current,
@@ -1154,7 +1166,7 @@ public sealed class InMemoryProcessDurableStore : IProcessDurableStore, IProcess
             (DurableOperationAttemptStage.Claimed, DurableOperationAttemptStage.Claimed) => true,
             (DurableOperationAttemptStage.Claimed, DurableOperationAttemptStage.Dispatched) => true,
             (DurableOperationAttemptStage.Claimed, DurableOperationAttemptStage.Failed) =>
-                replacement.DispatchedAtUtc is null,
+                replacement.DispatchedAtUtc is null && replacement.Failure?.Phase == DurableOperationFailurePhase.PreCall,
             (DurableOperationAttemptStage.Dispatched, DurableOperationAttemptStage.Dispatched) => true,
             (DurableOperationAttemptStage.Dispatched, DurableOperationAttemptStage.Failed
                 or DurableOperationAttemptStage.Acknowledged) => true,

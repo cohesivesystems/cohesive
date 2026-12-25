@@ -103,7 +103,7 @@ def test(directory):
     run(CLI, "inspect", path, error="unsupported verification")
     # Change only the workflow lifetime. Keep the same target revision here to
     # prove that the requirement itself affects its semantic fingerprint.
-    run("lake", "build", "Examples.Benchmark")
+    run("lake", "build", "Examples.Benchmark", "Examples.Shared.DurablePacking")
     def fulfillment(demand):
         source.write_text("import Examples.Benchmark\nopen Benchmark\n"
                           f"def main : IO Unit := (serviceFor 3 {{ fulfill with durability := .{demand} }}).exportVerified\n")
@@ -128,6 +128,17 @@ def test(directory):
     assert body["durability"] == "required" and body["recovery"] == "continueAttempt"
     assert "durability" not in local["model"]["workflows"][0][1]
     run(RUNTIME, "stdio", path, error="requires a durable workflow deployment")
+
+    # Change one cardinality exit without changing the selected outcome.
+    # Its rollback behavior must be visible even outside the HTTP host.
+    review = Path("Examples/OrderQueries.lean").read_text()
+    run(CLI, "build", "--framed", "Examples/OrderQueries.lean", path)
+    original, plain = check(path)
+    source.write_text(review.replace("| .many => return .multiple", "| .many => abort .multiple"))
+    run(CLI, "build", "--framed", source, path)
+    changed, handled = check(path)
+    assert set(handled["requires"]) - set(plain["requires"]) == {"cardinality-handlers"}
+    assert original["manifest"]["semanticSha256"] != changed["manifest"]["semanticSha256"]
 
     for example in ["Store", "BenchmarkApplication", "DurablePacking"]:
         run(CLI, "build", "--framed", f"Examples/{example}.lean", path)

@@ -88,6 +88,60 @@ impl Node<Names, Target> {
                     .ok_or_else(|| format!("unresolved source '{}@{}'", t.id, t.revision))?;
                 (Scan(slot), sources[slot].entity.fields.clone())
             }
+            Join(left, right, test, matched, fallback) => {
+                let (left, l) = prepare(left)?;
+                let (right, r) = prepare(right)?;
+                let both = bind(&l, &r);
+                let test = both.checked(test, Kind::Flag)?;
+                let (cols, out) = columns(matched, |e| both.bind(e))?;
+                let fallback = if let Some(fields) = fallback {
+                    let empty = Shape(vec![]);
+                    let (cols, s) = columns(fields, |e| bind(&l, &empty).bind(e))?;
+                    if s != out {
+                        return Err("join fallback must match the projection".into());
+                    }
+                    Some(cols)
+                } else {
+                    None
+                };
+                (
+                    Join(Box::new(left), Box::new(right), test, cols, fallback),
+                    out,
+                )
+            }
+            SumOver(name, input, field, parts, order) => {
+                use crate::plan::codec::{Direction, PageColumn};
+                let (x, s) = prepare(input)?;
+                let (field, Kind::Integer) = field.resolve(&s)? else {
+                    return Err("expected integer window operand".into());
+                };
+                let mut seen = BTreeSet::new();
+                let mut key = |k: PageColumn<Names>| {
+                    let (field, kind) = k.field.resolve(&s)?;
+                    if k.boundary.is_some()
+                        || !matches!(kind, Kind::Integer | Kind::Text)
+                        || !seen.insert(field.clone())
+                    {
+                        return Err("invalid or repeated window key".to_string());
+                    }
+                    Ok(PageColumn {
+                        field,
+                        direction: k.direction,
+                        boundary: None,
+                    })
+                };
+                if parts.iter().any(|k| k.direction != Direction::Asc) {
+                    return Err("unexpected partition direction".into());
+                }
+                let parts = parts.into_iter().map(&mut key).collect::<Check<_>>()?;
+                let order = order.into_iter().map(key).collect::<Check<_>>()?;
+                let out = prepend(&name, Kind::Integer, s)?;
+                (SumOver(name, Box::new(x), field, parts, order), out)
+            }
+            Page(input, spec) => {
+                let (x, s) = prepare(input)?;
+                (Page(Box::new(x), spec.prepare(&s, params)?), s)
+            }
             Filter(input, p) => {
                 let (x, s) = prepare(input)?;
                 let test = bind(&s, params).checked(p, Kind::Flag)?;

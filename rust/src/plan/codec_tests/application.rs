@@ -68,6 +68,71 @@ fn same_command_has_independent_protocol_bindings() {
 }
 
 #[test]
+fn service_membership_includes_result_authority_and_unbound_members() {
+    let original = model("protocols");
+    let load = |m: &Value| Application::load(package(&m.to_string()).unwrap().as_bytes());
+    let mut unbound = original.clone();
+    unbound["endpoints"] = json!([]);
+    let interface = load(&unbound).unwrap();
+    assert!(interface.routes.is_empty() && interface.lines.is_empty());
+    let reject = |m: &Value, reason: &str| {
+        let error = load(m).err().expect("invalid service accepted");
+        assert!(error.contains(reason), "{error}");
+    };
+
+    let mut changed = unbound.clone();
+    changed["service"]["operations"][0][1]["decision"]["revision"] = json!(99);
+    reject(&changed, "unresolved target");
+    let mut changed = unbound.clone();
+    changed["service"]["operations"][1][1]["action"][1] =
+        json!({"id": "inventory/summary", "revision": 1});
+    reject(&changed, "incompatible service operation");
+    let mut changed = original.clone();
+    changed["service"]["operations"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    reject(&changed, "noncanonical");
+    changed["service"]["operations"] = json!([]);
+    reject(&changed, "expected a named service");
+    let mut changed = original.clone();
+    changed["service"]["operations"][1][0] = json!("inspect");
+    reject(&changed, "noncanonical");
+    let mut changed = original.clone();
+    changed["service"]["operations"][1][1] = changed["service"]["operations"][0][1].clone();
+    reject(&changed, "ambiguous");
+    for i in 0..4 {
+        let mut missing = original.clone();
+        missing["service"]["operations"]
+            .as_array_mut()
+            .unwrap()
+            .remove(i);
+        reject(&missing, "undeclared service operation");
+    }
+    // A perfectly valid direct read still needs its own public declaration.
+    let mut leaked = original.clone();
+    leaked["endpoints"].as_array_mut().unwrap().push(json!({
+        "jsonLines": ["stock", {"id": "inventory/summary", "revision": 1}]
+    }));
+    reject(&leaked, "undeclared service operation");
+    leaked["service"] = Value::Null;
+    assert!(load(&leaked).is_err());
+}
+
+#[test]
+fn service_membership_is_manifested_and_inspectable() {
+    let mut raw: Value = serde_json::from_str(&payload("protocols")).unwrap();
+    let frame = frame::package_application(&raw.to_string()).unwrap();
+    let report = Application::inspect(frame.as_bytes()).unwrap();
+    assert_eq!(report["service"], raw["model"]["service"]);
+    raw["requires"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c != "service-operations");
+    assert!(frame::package_application(&raw.to_string()).is_err());
+}
+
+#[test]
 fn embedded_query_retains_original_bytes() {
     let mut raw = model("queryOnly");
     let query = raw["queries"][0].take();
@@ -185,4 +250,30 @@ fn query_profile_order_is_independent_of_manifest_order() {
     // The same set in manifest order still violates the query profile.
     let err = frame::package_application(&body.to_string()).unwrap_err();
     assert!(err.contains("query capability profile"), "{err}");
+}
+
+#[test]
+fn point_expressions_check_both_branches_before_execution() {
+    let mut body = model("store");
+    let query = &mut body["entities"][0]["queries"][0];
+    query["columns"] = json!([]);
+    query["computed"] = json!([
+        ["id", {"entity": "id"}],
+        ["phase", {"choose": [{"lit":true}, {"entity":"status"}, {"entity":"status"}]}]
+    ]);
+    let _: Catalog = round_trip(&body);
+    let load = |m: &Value| Application::load(package(&m.to_string()).unwrap().as_bytes());
+    load(&body).unwrap();
+    for (field, reason) in [
+        (json!({"lit":"Draft"}), "expected Enum"),
+        (json!({"entity":"unknown"}), "unknown field"),
+        (json!({"command":"id"}), "unknown field"),
+    ] {
+        let mut invalid = body.clone();
+        invalid["entities"][0]["queries"][0]["computed"][1][1]["choose"][2] = field;
+        let err = load(&invalid).err().expect("invalid projection");
+        assert!(err.contains(reason), "{err}");
+    }
+    body["entities"][0]["queries"][0]["columns"] = json!([["id", "id"]]);
+    assert!(load(&body).err().unwrap().contains("exactly one"));
 }

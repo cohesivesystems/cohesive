@@ -110,6 +110,7 @@ public static class ProcessContinuationValidator
         readonly Dictionary<EmissionId, (ProcessBufferedInput Input, int Index)> bufferedInputs = [];
         readonly Dictionary<EmissionId, (ProcessInputReceipt Receipt, int Index)> inputReceipts = [];
         readonly Dictionary<EmissionId, (ProcessOutstandingRequest Request, int Index)> requests = [];
+        ProcessExpressionReferenceEvaluation? expressions;
         static readonly PortableExpressionReferenceEvaluator ExpressionEvaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process continuation validator");
@@ -2179,7 +2180,7 @@ public static class ProcessContinuationValidator
                 "ForEachPartition retained capacity identity");
         }
 
-        static bool PartitionIdentityMatches(
+        bool PartitionIdentityMatches(
             Expr expression,
             ImmutableArray<ProcessBindingValue> ownerBindings,
             ValueBindingId partitionBinding,
@@ -2189,7 +2190,7 @@ public static class ProcessContinuationValidator
         {
             try
             {
-                var evaluated = ProcessExpressionReferenceEvaluation.Evaluate(
+                var evaluated = (expressions ??= new()).Evaluate(
                         ExpressionEvaluator,
                         expression,
                         ownerBindings,

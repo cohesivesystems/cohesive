@@ -143,23 +143,13 @@ public sealed class ServiceApiBindingsBuilder
         ArgumentNullException.ThrowIfNull(authorization);
         ArgumentNullException.ThrowIfNull(group);
         authorization = group.ResolveAuthorization(authorization);
-        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
-            .Concat(group.Reads.Select(read => read.Endpoint))
-            .Concat(group.Collections.Select(read => read.Endpoint)).ToArray();
+        var endpoints = SubjectEndpoints(group);
         var definition = new ApiDefinition(endpoints);
         return Implement(group, definition, _ =>
         {
             var policies = new Dictionary<ApiEndpoint, AspNetAuthorizationPolicyResolver>();
             void Register(ApiEndpoint endpoint, ServiceOperation operation)
             {
-                var http = endpoint.Operation.Http!;
-                if (operation is ServiceQueryOperation)
-                {
-                    if (Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(http.Route).Parameters.Count != 0)
-                        throw new ArgumentException("A scoped collection route cannot accept caller parameters.");
-                }
-                else
-                    ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
                 ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
                     services, endpoint, operation, authorization)));
             }
@@ -180,36 +170,52 @@ public sealed class ServiceApiBindingsBuilder
                 Plan.ImplementRead(definition, read);
                 Register(read.Endpoint, read.Operation);
             }
-            Add(storage =>
-            {
-                var runtime = group.BindAtomic(storage, scope, authorization);
-                return new(endpoints, routes =>
-                {
-                    foreach (var command in group.Commands)
-                        routes.MapServiceSubjectProcess(command, runtime, policies[command.Responses.Endpoint])
-                            .WithMetadata(command.Operation);
-                    foreach (var collection in group.Collections)
-                    {
-                        routes.MapApiEndpoint(collection.Endpoint, async (OperationContext context) =>
-                        {
-                            var result = await runtime.ReadCollectionAsync(context, collection.Operation.Id).ConfigureAwait(false);
-                            return ReadResponse(result);
-                        }, authorizationPolicyResolver: policies[collection.Endpoint]).WithMetadata(group.Declaration, collection.Operation);
-                    }
-                    foreach (var read in group.Reads)
-                    {
-                        var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;
-                        routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
-                        {
-                            var subject = http.Request.RouteValues[parameter]?.ToString();
-                            if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
-                            var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
-                            return ReadResponse(result);
-                        }, authorizationPolicyResolver: policies[read.Endpoint]).WithMetadata(group.Declaration, read.Operation);
-                    }
-                }, []);
-            });
+            Add(storage => PrepareSubjects(group, endpoints, storage, scope, authorization, endpoint => policies[endpoint]));
         });
+    }
+
+    internal static ApiEndpoint[] SubjectEndpoints<T>(ServiceSubjectGroup<T> group) where T : struct, Enum
+    {
+        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
+            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+        foreach (var endpoint in endpoints)
+            foreach (var parameter in endpoint.Operation.Http!.Parameters)
+                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(endpoint.Operation.Http.Route, parameter.Name);
+        foreach (var collection in group.Collections)
+            if (Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(collection.Endpoint.Operation.Http!.Route).Parameters.Count != 0)
+                throw new ArgumentException("A scoped collection route cannot accept caller parameters.");
+        return [.. endpoints, .. group.Collections.Select(read => read.Endpoint)];
+    }
+
+    internal static PreparedApiContribution PrepareSubjects<T>(ServiceSubjectGroup<T> group, ApiEndpoint[] endpoints,
+        IServicePersistence storage, InteractionAuthorityScope scope, IServiceInvocationAuthorization authorization,
+        Func<ApiEndpoint, AspNetAuthorizationPolicyResolver> policies) where T : struct, Enum
+    {
+        var runtime = group.BindAtomic(storage, scope, authorization);
+        return new(endpoints, routes =>
+        {
+            foreach (var command in group.Commands)
+                routes.MapServiceSubjectProcess(command, runtime, policies(command.Responses.Endpoint))
+                    .WithMetadata(command.Operation);
+            foreach (var collection in group.Collections)
+            {
+                routes.MapApiEndpoint(collection.Endpoint, async (OperationContext context) =>
+                {
+                    var result = await runtime.ReadCollectionAsync(context, collection.Operation.Id).ConfigureAwait(false);
+                    return ReadResponse(result);
+                }, authorizationPolicyResolver: policies(collection.Endpoint)).WithMetadata(group.Declaration, collection.Operation);
+            }
+            foreach (var read in group.Reads)
+            {
+                routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
+                {
+                    var subject = read.Key(new(http.Request.RouteValues));
+                    if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
+                    var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
+                    return ReadResponse(result);
+                }, authorizationPolicyResolver: policies(read.Endpoint)).WithMetadata(group.Declaration, read.Operation);
+            }
+        }, []);
     }
 
     internal void Add(Func<IServicePersistence, PreparedApiContribution> prepare) => state.Edit(() => { contributions.Add((_, persistence) => prepare(persistence)); return this; });

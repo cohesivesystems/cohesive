@@ -31,8 +31,9 @@ def markReleased : Transition Reservation MarkReleased ReleaseResult Reservation
     return .marked
   }
 
-def reservations := entityModule Reservation references [reservationOrder, reservationItem] {
-  invariant := transitionExpr% 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
+def reservations := entityModule Reservation {
+  references { orderId → Order, sku → InventoryItem }
+  invariant := 1 <= entity.quantity && entity.quantity <= lit(Int32.maxValue.toInt)
   seeds := [sample "west", sample "east"]
   transitions := [markReleased]
 }

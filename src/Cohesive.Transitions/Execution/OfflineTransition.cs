@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using Cohesive.Prelude;
 using Cohesive.Execution;
 using Cohesive.Model;
@@ -57,7 +58,7 @@ public static class OfflineTransition
         var compiled = transition.Compile();
         if (!compiled.IsSuccessful)
             throw new ArgumentException(string.Join("; ", compiled.Validation.Diagnostics), nameof(transition));
-        return new(compiled.Plan!);
+        return new(compiled.Plan!, transition.EntityId);
     }
 }
 
@@ -68,11 +69,29 @@ public static class OfflineTransition
 public sealed class OfflineTransition<TEntity, TInput, TOutcome> where TEntity : notnull
 {
     readonly CompiledTransitionPlan plan;
-    internal OfflineTransition(CompiledTransitionPlan plan) => this.plan = plan;
+    internal ShapeId EntityId { get; }
+    internal OfflineTransition(CompiledTransitionPlan plan, ShapeId entityId) =>
+        (this.plan, EntityId) = (plan, entityId);
     /// <summary>Compiled exact model available for other non-executing interpretations.</summary>
     public CompiledTransitionPlan Plan => plan;
     /// <summary>Exact definition/revision/fingerprint authority.</summary>
     public ExecutionDefinitionReference Reference => plan.DefinitionReference;
+
+    /// <summary>Derive a possible event from a net field change without modifying the canonical transition.</summary>
+    /// <typeparam name="TValue">Type of the watched field.</typeparam>
+    /// <typeparam name="TFact">Record-shaped event payload.</typeparam>
+    /// <param name="field">Field to compare between the original state and final candidate.</param>
+    /// <param name="fact">Declared event on this entity.</param>
+    /// <param name="payload">Portable expression over the before and after states, in that order.</param>
+    /// <returns>A reusable single-execution preview. No outbox or delivery binding is created.</returns>
+    /// <exception cref="ArgumentException">An argument is missing, belongs to another entity or fails validation.</exception>
+    /// <exception cref="Cohesive.Authoring.ExpressionAuthoringException">An expression is not portable.</exception>
+    public OfflineChangePreview<TEntity, TInput, TOutcome, TFact> WhenChanged<TValue, TFact>(
+        Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
+        Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull
+    {
+        return new(this, fact, field, payload);
+    }
 
     /// <summary>Inspects domain and machine acceptance for one complete input against a supplied snapshot.</summary>
     /// <remarks>Runs the non-committing interpreter. A later invocation must recheck the current state and authorization.</remarks>
@@ -87,11 +106,16 @@ public sealed class OfflineTransition<TEntity, TInput, TOutcome> where TEntity :
     /// <returns>Applied, NoChange or rejected decision with projected state and typed outcome.</returns>
     /// <exception cref="InvalidOperationException">Execution fails outside domain semantics or has no typed outcome.</exception>
     /// <exception cref="NotSupportedException">A value cannot be converted to the typed observation contract.</exception>
-    public OfflineTransitionResult<TEntity, TOutcome> Execute(TEntity before, TInput input, ActivationId invocation)
+    public OfflineTransitionResult<TEntity, TOutcome> Execute(TEntity before, TInput input, ActivationId invocation) =>
+        Execute(before, input, invocation, out _, out _);
+
+    internal OfflineTransitionResult<TEntity, TOutcome> Execute(TEntity before, TInput input, ActivationId invocation,
+        out ObservationValue observation, out ObservationValue candidate)
     {
-        var observation = ObservationValue.FromObject(before);
+        observation = ObservationValue.FromObject(before);
         var decision = Decide(observation, input, invocation);
-        var state = TransitionStateProjector.Apply(observation, decision).Deserialize<TEntity>()
+        candidate = TransitionStateProjector.Apply(observation, decision);
+        var state = candidate.Deserialize<TEntity>()
             ?? throw new InvalidOperationException("No typed projected state.");
         var outcome = (decision.Outcome?.Value ?? throw new InvalidOperationException("No transition outcome.")).Deserialize<TOutcome>()
             ?? throw new InvalidOperationException("No typed transition outcome.");

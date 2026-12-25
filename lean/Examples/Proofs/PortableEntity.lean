@@ -38,7 +38,7 @@ private def inspect : Except String Bool := do
     d.root.subject == .declared ⟨Reservation.id, 4⟩ "id" "partition" &&
     d.references.map (fun r => (r.field, r.target.id)) ==
       [("orderId", Order.id), ("sku", InventoryItem.id)] &&
-    q.owner == d.root && q.columns == [("id", "id")] &&
+    q.owner == d.root && (← Wire.readDefinition q).columns == [("id", "id")] &&
     c.owner == d.root && c == expected
 
 #guard inspect.toOption == some true

@@ -184,7 +184,10 @@ def inline_shared(entry):
     # The watcher observes only the entry. These examples already import Cohesive.Portable.
     def source(match):
         module = (EXAMPLES / "Shared" / (match[1] + ".lean")).read_text()
-        return re.sub(r"^import .*\n", "", expand(module), flags=re.M)
+        # Keep scoped syntax and open namespaces local to the inlined module,
+        # just as Lean does at the original import boundary.
+        body = re.sub(r"^import .*\n", "", expand(module), flags=re.M)
+        return f"section\n{body}\nend\n"
     def expand(text):
         return re.sub(r"^import Examples\.Shared\.(\w+)$", source, text, flags=re.M)
     return expand(entry.read_text())
@@ -445,6 +448,14 @@ def check_schedule(directory):
     model["machine"]["states"][0][1][0][1] = model["machine"]["initial"]
     write_model(alternate, model)
     resume("probe", artifact=alternate, error="invalid schedule edges")
+    # A local journal cannot enforce database lease and retry contracts.
+    run(CLI, "schedule", EXAMPLES / "Scheduled" / "Effects.lean", alternate)
+    handlers = run(CLI, "effect-types", "typescript", alternate).stdout
+    assert 'readonly "dueAt": bigint' in handlers and '"shipping/cancellation"' in handlers
+    worker = run(CLI, "effect-types", "rust", alternate).stdout
+    assert "pub field_due_at: i64" in worker and "shipping/receipt" in worker
+    resume("effects", "begin", start, pin=None, artifact=alternate, error="require PostgreSQL")
+    assert not (directory / "effects.journal").exists()
     print(f"{len(fixtures)} Lean schedules matched restart, duplicate, cancellation and deadline checks")
 
 
@@ -977,7 +988,7 @@ def check_inventory(directory):
         ({"path": "/a/../{id}"}, "unsupported GET path"),
         ({"query": query | {"targetRevision": 99}}, "unresolved root"),
         ({"query": query | {"target": "another"}}, "unresolved root"),
-        ({"query": query | {"columns": []}}, "requires an identity"),
+        ({"query": query | {"columns": []}}, "expected exactly one nonempty point projection"),
         ({"query": query | {"columns": [["sku", "missing"]]}}, "unknown field"),
         ({"query": query | {"columns": [["a", "sku"], ["a", "available"]]}}, "duplicate field"),
     ]:

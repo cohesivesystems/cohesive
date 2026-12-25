@@ -15,13 +15,37 @@ namespace IR
 def entityContract (root : Entity s) : Lower EntityContract := do
   return ⟨← subjectOf (.declared root), ← schemaDefinition s⟩
 
-private def columns : {t : Shape} → Projection (Path s) t → Lower (List (String × String))
-  | .nil, .nil => pure []
-  | .field name _ _, .cons p ps => do return (name, ← direct p) :: (← columns ps)
+private def columns : {t : Shape} → Project s .nil t → Lower (Projection (ScalarColumn String) t)
+  | .nil, .nil => pure .nil
+  | .field _ (.scalar _) _, .cons x xs => do
+    if (Arithmetic.expression x).isSome then throw "point query arithmetic requires range evidence"
+    let e ← Expression.lower (fun p => direct p)
+      (fun _ => throw "no command in a point query") useEnum x
+    return .cons (.scalar e) (← columns xs)
+  | _, _ => throw "point queries require scalar fields"
 
 /-- Resolve output selectors once while retaining the exact source and result. -/
 def PointRead.definition {root : Entity s} (q : PointRead root) : Lower ReadDefinition := do
   return ⟨⟨q.id, q.revision⟩, ← entityContract root, q.result, ← columns q.project⟩
+
+private def selectsIdentity (key identity : String) :
+    {s : Shape} → Projection (ScalarColumn String) s → Bool
+  | .nil, .nil => false
+  | .field label _ _, .cons (.scalar e) xs =>
+    if label == key then e == .field identity else selectsIdentity key identity xs
+
+/-- Resolve a materialization from either a typed endpoint or a store binding.
+A computed key would need impact analysis for moves and collisions. -/
+def Materialization.lower (m : Storage.Materialization) : Except String Materialization := do
+  if let .asynchronous (.bounded ms) := m.maintenance then
+    unless 0 < ms && ms ≤ 2147483647 do
+      throw "materialization lag must be between 1 and 2147483647 milliseconds"
+  let (q, _) ← m.projection.definition.run {}
+  let some key := m.key.directName | throw "expected a direct materialization key"
+  let .declared _ identity _ := q.owner.subject | throw "expected declared materialization source"
+  unless selectsIdentity key identity q.columns do
+    throw "materialization key must select the source identity"
+  return ⟨q, key, m.maintenance⟩
 
 private def checkRow : (s : Shape) → Record s → Except String Unit
   | .nil, _ => pure ()

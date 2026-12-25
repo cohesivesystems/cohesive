@@ -44,6 +44,7 @@ impl Read for Path {
 }
 
 #[cfg(feature = "databases")]
+#[derive(PartialEq)]
 pub(super) struct Bound {
     pub(super) steps: Vec<(Traversal, Path)>,
     pub(super) kind: Kind,

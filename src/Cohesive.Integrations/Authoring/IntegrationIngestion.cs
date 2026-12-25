@@ -14,6 +14,41 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
     internal string Name { get; }
     internal IntegrationRequest? Acquisition { get; private set; }
     IntegrationRequest? publication, advancement, settlement;
+    (ProcessPublicationTarget Target, ExecutionDefinitionDocument Document)? Destination;
+
+    internal IngestionIsolationPolicy? Isolation { get; private set; }
+
+    internal void IsolateInvalid(IngestionIsolationPolicy policy)
+    {
+        Owner.Mutable();
+        if (!policy.IsValid()) throw new ArgumentException("Invalid isolation mapping.", nameof(policy));
+        Isolation = policy;
+    }
+    CursorEnd? end;
+    CursorPost? post;
+
+    internal void ReadByPost(CursorPost request)
+    {
+        Owner.Mutable();
+        if (!request.IsValid()) throw new ArgumentException("Expected a relative path and JSON cursor field.", nameof(request));
+        post = request;
+    }
+
+    internal void EndAt(CursorEnd rule)
+    {
+        Owner.Mutable();
+        if (!Enum.IsDefined(rule)) throw new ArgumentOutOfRangeException(nameof(rule));
+        end = rule;
+    }
+
+    internal void BindDestination(ProcessPublicationTarget target, ExecutionDefinitionDocument document)
+    {
+        Owner.Mutable();
+        if (Destination is not null || document.Reference != target.Process)
+            throw new InvalidOperationException("Expected one exact publication Process.");
+        Destination = (target, document);
+    }
+
     readonly List<PropertyHandle<TSelection>> requirements = [];
     ExecutionDefinitionDocument? importedDefinition;
     ImmutableArray<ExecutionDefinitionDocument> importedDependencies = [];
@@ -213,8 +248,10 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
                 requests.Add(handle, request);
                 documents.AddRange(protocol);
             }
+            if (Destination is { } destination) documents.Add(destination.Document);
             var ingestion = importedDefinition ?? IngestionDefinitionDocuments.Create(Owner.Identity("ingestions/" + Name), Owner.Revision,
-                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement]), Owner.Origin(Name));
+                new(requests[Acquisition], requests[publication], requests[settlement], advancement is null ? null : requests[advancement], Destination?.Target)
+                { End = end, Post = post }, Owner.Origin(Name));
             if (!documents.Any(d => d.Reference == ingestion.Reference)) documents.Add(ingestion);
             documents.Add(selection);
             Dictionary<PropertyHandle<TSelection>, ExecutionDefinitionReference> properties = [];
@@ -223,7 +260,7 @@ public sealed class IngestionHandle<TSelection> where TSelection : class
             var offer = IngestionProviderBindingDocuments.DeclareProvider(Owner.Identity("selections/" + selection.Metadata.Fingerprint.Value + "/providers/" + provider.Name), Owner.Revision,
                 new(requests[Acquisition], provider.Operation, provider.Medium, [.. provider.Properties.Select(p => new ContractProperty(ContractRole.Provides, properties[p]))], provider.Profile?.Reference), Owner.Origin("providers/" + provider.Name));
             documents.Add(offer);
-            var contract = new IngestionContract(ingestion.Reference, [.. requirements.Select(p => new ContractProperty(ContractRole.Requires, properties[p]))]);
+            var contract = new IngestionContract(ingestion.Reference, [.. requirements.Select(p => new ContractProperty(ContractRole.Requires, properties[p]))]) { Isolation = Isolation };
             var binding = IngestionProviderBindingDocuments.DeclareBinding(Owner.Identity("selections/" + selection.Metadata.Fingerprint.Value + "/bindings/" + Uri.EscapeDataString(consumer.Flow)),
                 Owner.Revision, contract.Bind(offer.Reference, account!, consumer, resolution?.Reference), Owner.Origin(Name + "/binding"));
             documents.Add(binding);

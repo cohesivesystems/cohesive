@@ -29,6 +29,7 @@ app="$work/packing.cohesive"
 binding=Examples/Placement/sqlite.json
 pins="$work/pins.json"
 mkdir "$work/journal"
+lake build Examples.Shared.DurablePacking
 cohesive build Examples/DurablePacking.lean "$app"
 cohesive-runtime explain-queries "$app" "$binding" > "$work/plans.json"
 python3 - "$work/plans.json" "$pins" <<'PY'
@@ -122,7 +123,7 @@ the read shows five units. To automate the whole pass, follow the parent's
 
 ## Suspend a child until a scan
 
-In [confirmReservation](../lean/Examples/DurablePacking.lean) each reservation
+In [confirmReservation](../lean/Examples/Shared/DurablePacking.lean) each reservation
 updates its slot, commits a checkpoint, waits for the scan window to open,
 then needs a warehouse scan by its deadline.
 
@@ -332,3 +333,112 @@ This target is for small local runs. There is no background
 dispatcher, cross-host fencing, automatic migration, cancellation or
 remote child execution. See the [C# comparison](RELATIONS-PARITY.md#recovering-a-captured-pass)
 and [restart tests](../lean/Tests/DurablePacking.py).
+
+## Run independent PostgreSQL workers
+
+The [keyed PostgreSQL adapter](src/host/runtime/durable/postgres.rs) uses
+the same application, frozen rows, child tickets, join, checkpoint format
+and projection checks as the Unix driver. Each live child has its own
+queue entry. With the packing example, workers can claim positions 0 and
+2 in either order. Position 1 uses the same SKU as position 0 and becomes
+eligible only after the first batch joins. A suspended child keeps its
+place in the batch and releases its worker.
+
+Build with the `databases` feature on Unix. Keep the application, query
+binding, physical pins and seeded source database from the setup above.
+Set `COHESIVE_JOURNAL_URL` to a private PostgreSQL database. Query source
+and journal connections are independent. Start captures the query result
+once per successful admission. A crash before admission can repeat the
+query. The entity projection lives in the journal.
+
+```sh
+packing_pg() {
+  cohesive-runtime resume-pg "$app" warehouse "$1" "$binding" "$pins"
+}
+echo '"install"' | packing_pg order-A
+echo '{"start":{"method":"packByChild","body":{"orderId":"A","capacity":5}}}' | packing_pg order-A
+echo '{"claim":30000}' | packing_pg '*'
+```
+
+Install the schema once. Each claim returns null or an object containing
+`parent`, `key`, `delivery` and `run`. Send only the returned fence to the
+returned parent. For example, if the reply names `order-A` with fence 42,
+run `echo '{"run":42}' | packing_pg order-A`. Repeat claim and run from
+independent workers. Use a specific parent in place of `'*'` for scoped
+discovery. Poll with backoff when no eligible work is available. Use
+`echo null | packing_pg order-A` to inspect progress. A null claim can
+mean a timer, a pending signal, an outstanding lease or no matching work.
+
+The Rust equivalents are `Runtime::install_keyed` and
+`Runtime::resume_postgres` with a fresh query-bound runtime per operation.
+Use trusted workers. Fences are database-wide sequence values and confer
+no authentication. The lease duration is in milliseconds. A replacement
+claim keeps the ticket key and changes the fence. An expired worker cannot
+publish. Retrying a committed fence returns the latest parent status.
+Database time drives timers and signal expiry. Deliver a scan via its
+registered `resume` envelope using Unix epoch milliseconds. A delivery at
+the deadline is eligible. The timeout becomes eligible one millisecond
+later. The first committed observation consumes the registration.
+
+Each repository pins one application and set of query plans. Workers
+evaluate on private projections. Commit validates the repository version,
+checks lease ownership and publishes the history, receipt and successor
+tickets in one transaction. A competing publication forces a fresh replay
+under the repository lock. Keep all parents sharing entities in the same
+repository. This prototype serializes commits and rewrites the shared
+journal. Use `"compact"` to bound the replay tail. Completed fences remain
+in the work table for retries. The adapter has no retention collector or arbitrary nested child execution.
+
+From `lean/`, put both binaries on PATH and run
+`python3 Tests/Queries.py --live --postgres` with Docker and
+`postgres:16-alpine` available. The packing tests start a new process per
+operation and cover overlapping claims, lost workers, repeated completions,
+shared parents, checkpoint recovery, scans and expiry.
+
+## Cancel and compensate a keyed parent
+
+[CancellablePacking](../lean/Examples/CancellablePacking.lean) opts into
+the `cohesive/keyed-compensation` v1 finalizer contract. Build it in place
+of DurablePacking in the setup above, generate its query pins and use a
+fresh repository name with `resume-pg`. Keep the initial
+`next.advance.capture` from the start reply. The following request cancels
+a running parent, including one with leased or suspended children.
+
+```sh
+printf '{"cancel":"%s"}\n' "$capture" | packing_pg order-A
+```
+
+The repository lock orders cancellation against publication. If a worker
+committed first, its accepted write participates in cleanup. If cancellation
+committed first, the worker loses its fence. Unstarted children and entry
+declines have no write to correct. A terminal parent rejects cancellation.
+A repeated request with the same capture returns the recorded disposition.
+The driver also recognizes previously committed signal and worker retries.
+New observations cannot revive the parent.
+
+The [linker](src/plan/application/process/correction.rs) admits a single
+entry transition with a distinct refusal result. The private cleanup workflow
+must use one transition on the same entity and key. Its fields come from
+the frozen child input and its return and failure cases must match the
+declared contract. Both calls are bound before any work runs. The example
+subtracts only the units belonging to each accepted occurrence. See the
+[Lean proofs](../lean/Examples/Proofs/Cancellation.lean) for the remaining
+quantity and owner checks.
+
+The [driver](src/host/runtime/durable/postgres/cancel.rs) visits eligible
+positions in reverse batch and source order. It commits the corrected
+checkpoint, cancellation receipt and queue removal in one transaction.
+Inspect `cancellation.outcome` in the reply.
+
+* `"cancelled"` means every listed position was corrected.
+* `{"reconcile":{"position":0,"reason":"Conflict"}}` means a correction
+  refused. The original writes remain intact, including any positions
+  whose correction provisionally succeeded. The parent stops. An operator
+  must resolve the conflict separately.
+
+Storage or execution errors abort publication. Retry the same capture
+after an uncertain response. Cancellation runs synchronously under the
+repository lock. This profile excludes external effects, multi-write
+children, detached cleanup and suspending finalizers. Older workers cannot
+read a repository containing cancellation receipts. Deploy compatible
+workers before using the new profile.

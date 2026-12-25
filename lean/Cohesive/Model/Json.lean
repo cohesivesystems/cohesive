@@ -6,13 +6,24 @@ open Lean (Json)
 
 private abbrev Fields := Std.TreeMap.Raw String Json
 
+/-- Scalar wire format shared by required and nullable values. -/
+def encodeScalar : (k : Scalar) → k.Val → Json
+  | .integer, v => .num ⟨v, 0⟩
+  | .flag, v => .bool v
+  | .text, v => .str v
+  | (.enumeration _), v => .str v.wire
+
+private def decodeScalar : (k : Scalar) → Json → Except String k.Val
+  | .integer, j => j.getInt?
+  | .flag, j => j.getBool?
+  | .text, j => j.getStr?
+  | (.enumeration e), j => j.getStr?.bind e.decode
+
 mutual
   /-- Encode a value under its exact contract, including enum wire tokens. -/
   def encodeValue : (k : Contract) → Value k → Json
-    | .scalar .integer, v => .num ⟨v, 0⟩
-    | .scalar .flag, v => .bool v
-    | .scalar .text, v => .str v
-    | .scalar (.enumeration _), v => .str v.wire
+    | .scalar k, v => encodeScalar k v
+    | .nullable k, v => (v.map (encodeScalar k)).getD .null
     | .object s, r => .obj (encodeFields s r)
     | .optional _, none => .null
     | .optional s, some r => .obj (encodeFields s r)
@@ -22,9 +33,6 @@ mutual
     | .nil, _ => .empty
     | .field n k tail, (v, rest) => (encodeFields tail rest).insert n (encodeValue k v)
 end
-
-/-- Encode a scalar default with the same wire contract as a record field. -/
-def encodeScalar (k : Scalar) (v : k.Val) : Json := encodeValue (.scalar k) v
 
 /-- Encode a record as a JSON object. Lossless for recursively unique field names. -/
 def encode (s : Shape) (r : Record s) : Json := .obj (encodeFields s r)
@@ -38,10 +46,9 @@ private def decodeItems (dec : Json → Except String α) (i : Nat) :
 
 mutual
   private def decodeValue : (k : Contract) → Json → Except String (Value k)
-    | .scalar .integer, j => j.getInt?
-    | .scalar .flag, j => j.getBool?
-    | .scalar .text, j => j.getStr?
-    | .scalar (.enumeration e), j => j.getStr?.bind e.decode
+    | .scalar k, j => decodeScalar k j
+    | .nullable _, .null => .ok none
+    | .nullable k, j => (decodeScalar k j).map some
     | .object s, j => j.getObj?.bind (decodeFields s)
     | .optional _, .null => .ok none
     | .optional s, j => (j.getObj?.bind (decodeFields s)).map some
@@ -98,6 +105,16 @@ private theorem decode_agree (s : Shape) (r : Record s) (wf : s.WellFormed)
         cases a with
         | enumeration e => exact e.decode_wire v
         | _ => rfl
+      | nullable a =>
+        cases v with
+        | none => rfl
+        | some v =>
+          cases a with
+          | enumeration e =>
+            change (e.decode v.wire).map some = .ok (some v)
+            rw [e.decode_wire]
+            rfl
+          | _ => rfl
       | object child =>
         exact decode_agree child v childWF (encodeFields child v) (fun _ _ => rfl)
       | optional child =>

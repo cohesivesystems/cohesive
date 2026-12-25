@@ -135,7 +135,7 @@ public abstract class Entity
         {
             ArgumentNullException.ThrowIfNull(definition);
 
-            var runtime = new EntityStateInterpreter(definition);
+            var runtime = EntityStateInterpreter.For(definition);
             var fieldByName = definition.Fields.ToDictionary(x => x.Name.Value, StringComparer.Ordinal);
 
             return new(

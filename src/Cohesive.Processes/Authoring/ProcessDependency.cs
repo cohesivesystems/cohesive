@@ -12,6 +12,7 @@ public abstract class ProcessDependency
     /// <summary>Exact canonical definition selected by this attachment.</summary>
     public abstract ExecutionDefinitionReference Reference { get; }
     private protected abstract object Authority { get; }
+    internal virtual Cohesive.Transitions.IR.TransitionDefinition? TransitionBody => null;
     /// <summary>Tests whether two attachments retain the very same declaration object and binding recipe.</summary>
     /// <param name="other">Another generated attachment.</param>
     /// <returns>True only for reference-identical declaration authorities, not merely equal semantic references.</returns>
@@ -69,6 +70,7 @@ public abstract class ProcessDependency
     sealed class TransitionDependency<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) : ProcessDependency where TEntity : notnull
     {
         private protected override object Authority => transition;
+        internal override Cohesive.Transitions.IR.TransitionDefinition TransitionBody => transition.Definition;
         public override ExecutionDefinitionReference Reference => transition.Reference;
         public override void Contribute(IProcessDependencyReceiver receiver) { ArgumentNullException.ThrowIfNull(receiver); receiver.Transition(transition); }
     }
