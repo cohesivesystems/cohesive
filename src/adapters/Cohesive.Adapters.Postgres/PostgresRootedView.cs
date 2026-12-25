@@ -803,7 +803,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> where TRoot : c
         var direct = sourceQueries.GetValueOrDefault(input);
         // A direct inverse key already identifies its only possible root. A missing
         // owner matches no source rows. Only a root change should delete its document.
-        if (direct is { DirectOwner: true })
+        if (delivery is null && direct is { DirectOwner: true })
         {
             if (keys.Length <= pageSize)
                 return await RefreshOwners(generation, keys, mode, ct);
