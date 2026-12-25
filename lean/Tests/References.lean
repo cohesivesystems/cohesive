@@ -240,8 +240,8 @@ private def incomplete : Workflow CheckRequest CheckResult :=
     body := .perform (.read stockSummary (path% sku) none)
       (.done (CheckResult.member "present")) (.done (CheckResult.member "present")) }
 
-#guard (diagnostic { store with workflows := [unused] }).contains "workflow inputs"
-#guard (diagnostic { store with workflows := [incomplete] }).contains "workflow result"
+#guard (diagnostic { store with workflows := [unused] }).contains "[workflow.inputs]"
+#guard (diagnostic { store with workflows := [incomplete] }).contains "[workflow.outcomes]"
 
 open scoped Cohesive.WorkflowSyntax
 
