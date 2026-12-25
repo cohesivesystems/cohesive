@@ -1166,3 +1166,36 @@ does not guarantee a simultaneous database snapshot. Use a fixed revision
 list or obtain a consistent cut from storage when that guarantee matters.
 Preview performs no storage reads or writes. Approval and committing a
 policy remain separate application operations.
+
+### Previewing commands at a past revision
+
+Prepare a vocabulary once against the same history and live transitions. Here
+`Adjustment` carries an operation name and a quantity. Each request supplies its
+own quantities. The seed supplies stable identity and placeholders for private fields.
+
+```csharp
+var simulation = history.Simulation<Adjustment>(
+        (tenant, id) => new Stock(id, tenant, 0, "", ""),
+        step => step.Operation, maximumSteps: 8)
+    .Command("add", adjust, step => new Add(step.Quantity))
+    .Command("take", take, step => new Add(step.Quantity));
+
+// After authorizing access to this subject and checking the request shape
+var trace = await simulation.RunAsync(partition, id, revision, steps, ct);
+if (trace is null) return Results.NotFound();
+return Results.Ok(trace.Select(s => new { s.IsAccepted, s.State.Units }));
+```
+
+Use pure selectors and immutable records. Check `Supports` when validating a request.
+Invalid lengths and unknown commands throw before the read. The default audit bound
+is 1,000 snapshots. Each call reads one timeline, overlays the audited fields through
+the selected revision, and executes the prepared offline transitions in order. A
+rejected step leaves the previous state available for the next step. Decision evidence
+is local to that preview. The interpreter never commits or dispatches emissions.
+
+Registration requires a matching entity and machine. All compiled state reads and
+writes must be direct audited fields, including guards and machine dependencies.
+Do not use the seed to reconstruct missing business data. Project only authorized
+fields to the caller. The evidence describes the current rules applied to historical
+data and cannot authorize a later live write. For generated test sequences use
+Transition Assurance. For timed multi-actor scenarios use Cohesive.Simulation.
