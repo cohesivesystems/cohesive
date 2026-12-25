@@ -123,6 +123,8 @@ public static partial class PostgresEventSubscriptions
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(subscription);
+        if (subscription.Channel is not null && subscription.Channel != store.PublicationChannel)
+            throw new ArgumentException("Subscription belongs to another channel.", nameof(subscription));
         if (store.Repository.EntityDefinition.Shape.Id != subscription.EntityId)
             throw new ArgumentException($"Subscription '{subscription.Name}' belongs to another entity.", nameof(subscription));
     }

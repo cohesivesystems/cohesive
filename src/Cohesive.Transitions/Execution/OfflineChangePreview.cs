@@ -60,6 +60,11 @@ public class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
         Payload = lower.LowerValue(payload, [before, after], "preview/payload").RequireValue().Value;
         var owner = fact.Declaration.Owner;
         var body = fact.Contract.Definition.Payload.Contract;
+        if (Payload is CallExpr { Function: ExprFunctionNames.Object } creation)
+            Payload = creation with
+            {
+                ReturnType = body.Type ?? throw new ArgumentException("The event requires a typed payload.", nameof(fact))
+            };
         var scope = new ExprScope(bindings: [new(TransitionBindingIds.Before, owner), new(TransitionBindingIds.After, owner)]);
         Validate(member, ExprExpectation.Any, nameof(field));
         Validate(Payload, new(body.GetResultCategory(), body), nameof(payload));
@@ -70,6 +75,15 @@ public class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
             if (!analysis.Validation.IsValid)
                 throw new ArgumentException(string.Join("; ", analysis.Validation.Diagnostics.Select(d => d.Message)), parameter);
         }
+    }
+
+    internal OfflineChangePreview(OfflineTransition<TEntity, TInput, TOutcome> runner,
+        EntityEvent<TEntity, TFact> fact, TransitionChangeProjection projection)
+    {
+        this.runner = runner;
+        Event = fact;
+        Field = projection.Field;
+        Payload = projection.Payload;
     }
 
     /// <summary>Field whose original and final values determine whether to project the event.</summary>

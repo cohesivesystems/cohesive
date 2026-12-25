@@ -1180,9 +1180,10 @@ Declare the watched field and event on the transition. The expression
 reads the original and final values, including any normalization.
 
 ```csharp
-var move = assign.WhenChanged(
+var assignment = assign.EmitWhenChanged(
     order => order.Site, orders.Event<SiteChanged>(),
     (before, after) => new SiteChanged(before.Site, after.Site));
+var move = assignment.Channel<SiteChanged>("site-changes");
 var regional = move.Subscribe("regional").WhereEquals(e => e.To, configuredSite);
 var (result, change) = move.Execute(order, edit, new("review"));
 var wouldMatch = regional.MatchesPreview(change);
@@ -1198,22 +1199,31 @@ For PostgreSQL, register the change after mapping the entity, then call
 `PostgresSchemaInitialization.CreateIfMissing` to provision a new log.
 
 ```csharp
-storage.PublishChanges(orders, move, tenant);
+storage.UsePostgresOutbox(orders, move, tenant);
 ```
 
-Use `await process.Transition(move.Transition, edit.Id, edit)` in the
+Use `await process.Transition(assignment, edit.Id, edit)` in the
 sequential atomic Process. Each accepted step that changes the field
 stages one event. A later failure rolls back every write and event.
 After commit, `persistence.Publications(move)` exposes the command store
 for history and subscription readers, including the same regional filter.
 Delivery requires a separately configured consumer.
 
-Register one change per transition with one authority and partition per
-binding. This targets updates of existing rows through that Process binding.
-Raw writes and unrelated transitions bypass the rule. The projection does
-not change the underlying transition identity. Keep the preview-only
-`OfflineTransition.Prepare(assign).WhenChanged(...)` form for experiments
-that never need publication. For an existing emitting command, inspect
+Chain `EmitWhenChanged` once per event identity. The returned transition
+retains its CLR type. The event contract, field and projection participate
+in its canonical fingerprint. Select each feed on the final transition.
+Supply the event ID when two facts share a payload type. Each named feed
+has a dedicated retained log with independent per-subject subscriber
+progress. Keep channel names stable. Changing a name, including moving
+from an unnamed log, creates a separate history and requires an explicit
+cutover if the old log contains work.
+
+Prepare a sequential atomic Process on existing rows with all feeds
+bound to the same authority and partition. Raw writes and unrelated
+transitions bypass the rule. The older `assign.WhenChanged(...)` form
+attaches one external projection to an unchanged transition reference
+and retains its original unnamed log through `PublishChanges`.
+For an existing emitting command, inspect
 its staged emissions directly.
 
 ### Fall back only after an irrevocable refusal
@@ -1457,3 +1467,31 @@ dispatch before they access storage. Later retries leave that boundary
 unchanged. The instant determines ages. To reproduce past coverage,
 retain the matching dispatch, progress and issue evidence. Authorize
 access before resolving a manifest.
+
+### Require a route before publishing a change
+
+Use a reaction when an event implies mandatory work. For example, a change
+of destination must have a carrier, and a second change must wait until
+the first transfer succeeds.
+
+```csharp
+var policy = Reaction.Exclusive(routes,
+    (Move e, Route r) => e.Account == r.Account && e.To == r.Destination,
+    releaseOn: "Transferred");
+var transfer = changes.Subscribe("transfer").StartDurable(process, gateway.Requests,
+    admission: policy, required: orders, key: e => e.OrderId,
+    input: (id, e, order, route) => new Transfer(e.OrderId, route.Provider, order.Units));
+```
+
+The same policy can serve several subscriptions. Each retains its own claims.
+The symbolic join accepts conjunctions of field equalities. Use immutable,
+non-secret JSON records and unique non-null route keys. A subscription filter
+skips work. A selected event with no route rejects the entire source transaction.
+The optional required row is read at first durable start. Recovery reuses the
+committed input. Use the overload without a row when the fact is sufficient.
+
+`policy.TryResolve(fact, out var route)` previews routing without consulting
+claims. Use `RequireExclusiveAdmission` on a regular durable subscription
+when all selected facts are eligible. The
+[PostgreSQL binding](../adapters/Cohesive.Adapters.Postgres.Integrations/README.md#reserve-the-subject-at-publication)
+must register the same subscription for publication and activation.

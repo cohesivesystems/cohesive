@@ -235,10 +235,10 @@ public sealed partial class PostgresPersistenceRegistration
         public void Transition<TEntity, TInput, TResult>(Transition<TEntity, TInput, TResult> transition) where TEntity : notnull
         {
             var repository = storage.ResolveRepository(transition.Definition.Observation);
-            var publication = storage.PublicationFor(transition.Reference);
+            var publication = storage.PublicationFor(transition);
             if (publication is not null)
             {
-                if (scope != publication.Scope || !ReferenceEquals(repository.EntityDefinition, publication.Rule.Entity))
+                if (publication.Any(p => scope != p.Scope || !ReferenceEquals(repository.EntityDefinition, p.Rule.Entity)))
                     throw new ArgumentException("Publication requires the exact entity, authority and partition.", nameof(transition));
                 if (writeMode != PostgresAtomicWriteMode.Sequential)
                     throw new NotSupportedException("Change publication requires sequential atomic writes.");
@@ -355,15 +355,18 @@ public sealed partial class PostgresPersistenceRegistration
                         else
                         {
                             var saved = await repository.WriteLocalRow(context, tx, write).ConfigureAwait(false);
-                            if (publication is not null && decision.Kind == TransitionDecisionKind.Applied)
-                                session.Stage(publication, repository, decision, locked!, saved, plan.Document.Metadata.Provenance);
+                            if (publication is not null && decision.Kind == TransitionDecisionKind.Applied &&
+                                !await session.StageAsync(publication, repository, decision, locked!, saved,
+                                    plan.Document.Metadata.Provenance, context.CancellationToken).ConfigureAwait(false))
+                                return ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicAdmissionRejected,
+                                    DiagnosticSeverity.Error, "Required publication admission was denied.", invocation.Node.Value));
                         }
                     }
                 }
                 return ProjectAtomicTransition(decision, creation is not null, invocation.ReturnRejection, invocation.Node.Value);
 
                 ProcessOperationResult Missing() =>
-                    ProcessOperationResult.Failed(new("processes.atomic.subjectMissing", DiagnosticSeverity.Error,
+                    ProcessOperationResult.Failed(new(ProcessExecutionDiagnosticCodes.AtomicSubjectMissing, DiagnosticSeverity.Error,
                         "The subject does not exist in the admitted partition.", invocation.Node.Value));
             }
         }

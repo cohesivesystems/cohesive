@@ -500,7 +500,12 @@ A different cancellation command is rejected.
 Stopping a worker or cancelling a .NET call leaves durable recovery to the
 next worker. Neither action requests business cancellation.
 
-Every effect in a cancellable scope needs a correction, including booking. Keep reads,
+Each cancellable request needs a correction. When the final operation is irreversible,
+use `await scope.Finish(release, ticket, onRefused: "compensated")` to close the
+cancellation window before dispatch. A definite refusal still reverses the earlier
+receipts. The final request has no cancellation route. Use conditional cancellation
+at the host boundary, since an unconditional Process cancel outside a protected
+wait can terminate without undoing it. Keep reads,
 timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
 supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
 `process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
