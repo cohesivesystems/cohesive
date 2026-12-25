@@ -14,6 +14,53 @@ namespace Cohesive.Tests.Postgres;
 public sealed class PostgresEntityRepositoryTests
 {
     [Fact]
+    public void ReadCommandsReleaseValuesAndBoundRetentionWhenCallersOverlap()
+    {
+        using var source = DataSource();
+        var plan = new PostgresEntityCommand(PostgresEntityRepositorySql.Create(OrderMapping()).ReadByIdentity, source);
+        var held = Enumerable.Range(0, PostgresEntityCommand.Capacity + 2).Select(_ => plan.Take()).ToArray();
+        Assert.Equal(held.Length, held.Distinct().Count());
+        foreach (var command in held)
+        {
+            command.Parameters.Add(new NpgsqlParameter<string?> { TypedValue = "private id" });
+            plan.Return(command);
+        }
+        var next = held.Select(_ => plan.Take()).ToArray();
+        Assert.Equal(next.Length, next.Distinct().Count());
+        Assert.Equal(PostgresEntityCommand.Capacity, next.Intersect(held).Count());
+        foreach (var command in next)
+        {
+            using (command)
+            {
+                Assert.Equal(plan.Template.Text, command.CommandText);
+                if (held.Contains(command))
+                    Assert.Null(Assert.IsType<NpgsqlParameter<string?>>(command.Parameters[0]).TypedValue);
+            }
+        }
+    }
+
+    [Fact]
+    public void SpareWriteCommandIsExclusiveAndReleasesInputs()
+    {
+        var plan = new PostgresEntityCommand(PostgresEntityRepositorySql.Create(OrderMapping()).Upsert);
+        using var connection = new NpgsqlConnection();
+        var first = plan.Take();
+        first.Connection = connection;
+        var parameter = first.Parameters.AddWithValue("private payload");
+        var overlapping = plan.Take();
+        Assert.NotSame(first, overlapping);
+        Assert.Empty(overlapping.Parameters);
+        plan.Return(first);
+        plan.Return(overlapping);
+
+        using var next = plan.Take();
+        Assert.Same(first, next);
+        Assert.Null(next.Connection);
+        Assert.Same(parameter, next.Parameters[0]);
+        Assert.Null(parameter.Value);
+    }
+
+    [Fact]
     public void MappingRetainsCanonicalAuthorityAndProducesInjectionSafeCommands()
     {
         var entity = OrderEntity();
@@ -39,6 +86,25 @@ public sealed class PostgresEntityRepositoryTests
         Assert.DoesNotContain("@", sql.ReadByIdentityAndPartition.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("@", sql.Upsert.Text, StringComparison.Ordinal);
         Assert.DoesNotContain("@", sql.Replace.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AtomicCreationBindsMappedFieldsInOrderAndKeepsTheInitialVersionOutOfTheWireParameters()
+    {
+        var mapping = OrderMapping();
+        var snapshot = PostgresEntityRepositorySql.Create(mapping).CreateIfAbsent;
+        var local = PostgresEntityRepositorySql.CreateLocalInsert(mapping);
+        Assert.Contains("ON CONFLICT (\"tenant_id\", \"order_id\") DO NOTHING", local.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("RETURNING", local.Text, StringComparison.Ordinal);
+        Assert.Contains(", 0::bigint) ON CONFLICT", local.Text, StringComparison.Ordinal);
+        Assert.Equal(mapping.Fields.Length, local.Parameters.Length);
+        Assert.Equal(Enumerable.Range(0, mapping.Fields.Length).Select(PostgresEntityRepositorySql.FieldBinding),
+            local.Parameters.Select(slot => slot.Binding));
+        Assert.Equal(mapping.Fields.Length + 1, snapshot.Parameters.Length);
+        Assert.Equal(PostgresEntityRepositorySql.ObservationVersionBinding, snapshot.Parameters[^1].Binding);
+        Assert.Contains("RETURNING \"xmin\"", snapshot.Text, StringComparison.Ordinal);
+        Assert.Equal(snapshot.Parameters.Take(mapping.Fields.Length).Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)),
+            local.Parameters.Select(slot => (slot.Binding, slot.Position, slot.Placeholder, slot.Kind)));
     }
 
     [Fact]

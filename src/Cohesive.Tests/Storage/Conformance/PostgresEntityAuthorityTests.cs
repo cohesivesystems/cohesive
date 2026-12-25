@@ -13,6 +13,39 @@ namespace Cohesive.Tests.Storage.Conformance;
 public sealed partial class PostgresRepositoryConformanceTests
 {
     [PostgresFact]
+    public Task Direct_command_rollback_and_replay_share_one_atomic_publication() => WithRepository(async (repository, database, schema) =>
+    {
+        var options = new PostgresEntityOutboxOptions(schema, "outbox");
+        await using (var create = database.CreateCommand(options.SchemaSql)) await create.ExecuteNonQueryAsync();
+        var store = PostgresEntityOutboxRepository.ForDirectCommands(repository, await options.BindAsync(database));
+        var context = OperationContext.Create();
+        var before = await store.Upsert(context, RunControlFixture.Write(RunControlFixture.Initial()));
+        var client = new EntityTransitionClient(store, new("typed-transitions", "tenant/a"),
+            static (_, _) => ValueTask.FromResult(true), RunControlFixture.Contracts());
+        ValueTask<EntityTransitionExecutionResult> Send() => client.ExecuteAsync(RunControlFixture.Start,
+            "run/1", new StartRun(0), new("start/1"), context, before.ConcurrencyToken);
+        await using (var fault = database.CreateCommand($"""
+            CREATE FUNCTION {schema}.reject_commit() RETURNS trigger LANGUAGE plpgsql AS
+            'BEGIN RAISE EXCEPTION ''injected commit failure''; END';
+            CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON {schema}.outbox_commits
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.reject_commit();
+            """)) await fault.ExecuteNonQueryAsync();
+        var failure = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => Send().AsTask());
+        Assert.Equal("injected commit failure", failure.MessageText);
+        Assert.Empty(await store.ReadOutbox(context));
+        await using var count = database.CreateCommand($"SELECT count(*) FROM {schema}.receipts");
+        Assert.Equal(0L, await count.ExecuteScalarAsync());
+        var current = await store.TryGet(context, "run/1", new(partitionKey: "tenant/a"));
+        Assert.Equal(before.ConcurrencyToken, current!.ConcurrencyToken);
+        await using (var heal = database.CreateCommand($"DROP TRIGGER fail_commit ON {schema}.outbox_commits"))
+            await heal.ExecuteNonQueryAsync();
+        Assert.Equal(EntityTransitionOperationDisposition.Committed, (await Send()).Operation!.Disposition);
+        Assert.Equal(EntityTransitionOperationDisposition.Replayed, (await Send()).Operation!.Disposition);
+        Assert.Single(await store.ReadOutbox(context));
+        Assert.Equal(1L, await count.ExecuteScalarAsync());
+    });
+
+    [PostgresFact]
     public Task Replay_byte_budget_rejects_append_and_preserves_readable_state() => WithRepository(async (_, database, schema) =>
     {
         using var store = HistoryStore(database, schema);

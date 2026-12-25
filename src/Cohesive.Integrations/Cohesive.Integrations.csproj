@@ -9,6 +9,7 @@
     <ProjectReference Include="../Cohesive.Configuration/Cohesive.Configuration.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Cohesive.Adapters.Postgres.Integrations" />
     <InternalsVisibleTo Include="Cohesive.Tests" />
     <InternalsVisibleTo Include="Cohesive.Examples" />
   </ItemGroup>

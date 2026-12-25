@@ -23,6 +23,11 @@ public interface IAtomicProcessBinding
 
     /// <summary>Open a fresh isolated host for the admitted authority. Never reuse a transaction across attempts.</summary>
     ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation);
+
+    /// <summary>Open an attempt with its admitted input for providers that can prepare independent
+    /// operations from immutable input fields. Ordinary bindings need only implement the two-argument overload.</summary>
+    ValueTask<IAtomicProcessSession> BeginAsync(OperationContext context, ProcessActivationContext activation,
+        PortableValue input) => BeginAsync(context, activation);
 }
 
 /// <summary>One transaction-bound set of physical operations. Disposing without commit aborts the transaction.</summary>
@@ -30,4 +35,16 @@ public interface IAtomicProcessSession : IAsyncProcessReferenceHost, IAsyncDispo
 {
     /// <summary>Publish all provisional effects. A lost acknowledgement does not prove rollback.</summary>
     ValueTask CommitAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>A session that can stage one locked write while the reducer selects the next operation.</summary>
+/// <remarks>The provider must flush before any dependent operation. If the command fails,
+/// the staged node remains the first unconfirmed operation until the session is disposed.</remarks>
+public interface IStagedAtomicProcessSession : IAtomicProcessSession
+{
+    /// <summary>First provisional operation whose physical command is still outstanding.</summary>
+    ExecutionNodeId? UnconfirmedWrite { get; }
+
+    /// <summary>Confirm the last write before publishing a terminal decision.</summary>
+    ValueTask FlushAsync(OperationContext context);
 }

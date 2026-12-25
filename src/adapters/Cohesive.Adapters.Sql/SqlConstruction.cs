@@ -360,6 +360,15 @@ public abstract partial record SqlExpression
     public static SqlExpression Constant(object? value) =>
         new ConstantExpression(SqlConstant.Capture(value));
 
+    /// <summary>Captures one constant whose references share a parameter in each rendered statement.</summary>
+    /// <param name="value">A value accepted by <see cref="Constant"/>.</param>
+    /// <returns>A parameter expression shared by instance, even across nested queries.</returns>
+    /// <remarks>Use only when every reference requires the same parameter type. Equal values captured
+    /// separately remain independent. Ordinary <see cref="Constant"/> allocates a slot per occurrence.</remarks>
+    /// <exception cref="ArgumentException">The value cannot be captured as a SQL constant.</exception>
+    public static SqlExpression SharedConstant(object? value) =>
+        new ConstantExpression(SqlConstant.Capture(value), ShareSlot: true);
+
     /// <summary>Creates a runtime-bound parameter expression.</summary>
     /// <param name="binding">Stable application binding used by <see cref="SqlCommandTemplate.Bind(SqlDialect, IReadOnlyDictionary{string, object?})"/>.</param>
     /// <returns>An expression rendered as a deterministically allocated positional parameter.</returns>
@@ -689,10 +698,10 @@ public abstract partial record SqlExpression
         }
     }
 
-    sealed record ConstantExpression(SqlConstant Value) : SqlExpression
+    sealed record ConstantExpression(SqlConstant Value, bool ShareSlot = false) : SqlExpression
     {
         internal override void WriteTo(SqlRenderContext context, StringBuilder builder) =>
-            builder.Append(context.AddConstant(Value));
+            builder.Append(ShareSlot ? context.SharedConstant(this, Value) : context.AddConstant(Value));
     }
 
     sealed record RuntimeParameterExpression(string Binding) : SqlExpression
@@ -2002,6 +2011,17 @@ internal sealed class SqlRenderContext
     }
     readonly SqlParameterSlots<SqlParameterSlot> parameters = new();
     public ImmutableArray<SqlParameterSlot> Parameters => parameters.Snapshot();
+    Dictionary<SqlExpression, string>? sharedConstants;
+
+    public string SharedConstant(SqlExpression expression, SqlConstant value)
+    {
+        sharedConstants ??= new(ReferenceEqualityComparer.Instance);
+        if (sharedConstants.TryGetValue(expression, out var existing)) return existing;
+        var placeholder = AddConstant(value);
+        sharedConstants.Add(expression, placeholder);
+        return placeholder;
+    }
+
     public string AddConstant(SqlConstant value)
     {
         Dialect.ValidateParameter(value.ToClrValue());

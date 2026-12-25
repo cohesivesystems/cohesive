@@ -137,7 +137,9 @@ public sealed partial class RootedRelation<TResult>
     // Omission never changes source admission, downstream ownership or the page budget.
     internal async Task<RootedPage<TResult>> ReadPageAsync<TRoot>(
         IEnumerable<TRoot> roots, RootedPageSources bindings, RootedPageLimits limits,
-        Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken) where TRoot : notnull
+        Func<RelationQueryInputId, bool>? retainDependency, CancellationToken cancellationToken,
+        ProjectionCache? prior = null, ProjectionCache? next = null, InputEdit? edit = null,
+        Action<ObservationValue>? captureSingle = null) where TRoot : notnull
     {
         ArgumentNullException.ThrowIfNull(roots);
         ArgumentNullException.ThrowIfNull(bindings);
@@ -153,7 +155,7 @@ public sealed partial class RootedRelation<TResult>
             || shape != contract.Sources[0].Shape)
             throw new ArgumentException("Supply the single authored root type.", nameof(roots));
 
-        var typed = ProbeTypedPages && !NeedsEvaluationTelemetry ? typedPlan.Value : null;
+        var typed = next is null && captureSingle is null && ProbeTypedPages && !NeedsEvaluationTelemetry ? typedPlan.Value : null;
         if (RequireDirect && typed is null)
             throw new InvalidOperationException("Benchmark requires an eligible typed page plan.");
         var sources = new RelationQueryInMemorySources(Plan, sourceTypes, limits.ExecutionRows, prepareScalarReaders: true)
@@ -186,9 +188,7 @@ public sealed partial class RootedRelation<TResult>
         var dependencyCount = 0;
         var pending = contract.Traversals.ToList();
         var readers = new Dictionary<Type, RootedPageSources.Read>(bindings.Readers);
-        if (pending.Count != readers.Count || pending.Select(t => t.ResultShape).Distinct().Count() != pending.Count
-            || readers.Keys.Any(type => !sourceTypes.TryGetValue(type, out var bound)
-                || !pending.Any(edge => edge.ResultShape == bound)))
+        if (!ValidPageReaders(readers))
             throw new ArgumentException("Bind exactly one distinct CLR type per traversal.", nameof(bindings));
         var types = readers.Keys.ToDictionary(type => sourceTypes[type]);
         while (pending.Count > 0)
@@ -255,7 +255,7 @@ public sealed partial class RootedRelation<TResult>
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             // A direct inverse edge requests each admitted root exactly once, even
             // when it has no children. Null requests tells Attach to use the root set.
-            if (inverse && edge.From == contract.Sources[0].Binding && !retain)
+            if (prior is null && next is null && inverse && edge.From == contract.Sources[0].Binding && !retain)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (identities.Count > limits.Dependencies - dependencyCount)
@@ -301,13 +301,24 @@ public sealed partial class RootedRelation<TResult>
                     (dependencies ??= []).Add(new(root, edge.Input.Id, key));
             }
 
-            return (edge, new(types[edge.ResultShape], SortedKeys(requests.Keys)), requests);
+            var missing = prior is not null && prior.Inputs.TryGetValue(edge.Input.Id, out var cached)
+                ? requests.Keys.Where(key => !cached.Keys.Contains(key))
+                : requests.Keys.AsEnumerable();
+            return (edge, new(types[edge.ResultShape], SortedKeys(missing)), requests);
         }
 
         void Attach(RelationQueryTraversalInputContract edge, Dictionary<string, PageOwners>? requests)
         {
             var inverse = edge.Input.Direction == RelationshipTraversalDirection.Inverse;
             var rows = sources.PageRows(edge.Input.Id);
+            if (requests is not null && prior is not null && prior.Inputs.TryGetValue(edge.Input.Id, out var cached))
+            {
+                var refreshed = RefreshInput(edge, cached, edit, requests, rows.Materialize(), limits, cancellationToken);
+                sources.SetAdmittedTraversal(edge.Input.Id, refreshed);
+                rows = sources.PageRows(edge.Input.Id);
+            }
+            if (next is not null && requests is not null)
+                next.Inputs.Add(edge.Input.Id, new(requests.Keys.ToHashSet(StringComparer.Ordinal), new(rows.Materialize())));
             var reference = inverse ? SnapshotKey.ForPath(rows.Layout, edge.Definition.SourceReference) : default;
             // Inverse rows feed collection grouping. Forward owners are consumed
             // only by downstream edges, which must still be pending at this point.
@@ -342,11 +353,18 @@ public sealed partial class RootedRelation<TResult>
         var prepared = sources.PrepareEvaluation(Definition);
         // Reuse the admitted page on fallback. Neither provider reads nor dependencies are replayed.
         if (!NeedsEvaluationTelemetry &&
-            independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken, typed, this) is { } documents)
+            independent.Value?.TryProject(inputs, limits.ExecutionRows, cancellationToken, typed, this, prior, next, captureSingle) is { } documents)
             return new(documents, retained, identities);
 
         if (RequireDirect)
             throw new InvalidOperationException("Benchmark encountered a page requiring general evaluation.");
+        // A declined fast path may have filled a partial cache.
+        if (next is not null)
+        {
+            next.Orders.Clear();
+            next.Reused = 0;
+        }
+
         // Only canonical evaluation needs portable, sorted evidence. Reuse validated
         // observations so fallback never re-enumerates roots or reads CLR members again.
         var evaluator = prepared.Bind();
@@ -358,6 +376,14 @@ public sealed partial class RootedRelation<TResult>
             throw new InvalidOperationException($"Page evaluation failed: {outcome.Status}. " +
                 string.Join(" ", outcome.Diagnostics.Select(d => d.Message)));
         return new(Materialize(outcome, cancellationToken), retained, identities);
+    }
+
+    bool ValidPageReaders(Dictionary<Type, RootedPageSources.Read> readers)
+    {
+        var edges = Plan.InputContract.Traversals;
+        return readers.Count == edges.Length && edges.Select(t => t.ResultShape).Distinct().Count() == edges.Length
+            && readers.Keys.All(type => sourceTypes.TryGetValue(type, out var bound)
+                && edges.Any(t => t.ResultShape == bound));
     }
 
     readonly record struct PageOwners(string First, HashSet<string>? Others = null)

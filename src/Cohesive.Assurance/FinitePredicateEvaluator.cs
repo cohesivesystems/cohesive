@@ -15,12 +15,12 @@ internal sealed class FinitePredicateEvaluator
         var id = plan.Claim.Definition.Inputs[0].Id;
         PortableExpressionValue missing = new(PortableValueState.Missing, default);
         PortableExpressionValue Resolve(ValueBindingId binding) => binding == id ? current : missing;
-        context = new()
+        context = new PortableExpressionEvaluationContext.Callbacks
         {
-            ResolveBinding = Resolve,
-            ResolveField = (binding, path) => binding is { } value
+            Binding = Resolve,
+            Field = (binding, path) => binding is { } value
                 ? Resolve(value).Project(path, missingFieldState: PortableValueState.Missing) : missing,
-            ResolveParameter = _ => missing,
+            Parameter = _ => missing,
             MissingFieldState = PortableValueState.Missing
         };
     }

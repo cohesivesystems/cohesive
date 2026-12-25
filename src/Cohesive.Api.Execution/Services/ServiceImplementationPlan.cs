@@ -14,6 +14,14 @@ namespace Cohesive.Api.Execution.Services;
 /// <remarks>Author on one thread. Reading Definition freezes the plan and validates complete coverage.</remarks>
 public sealed class ServiceImplementationPlan
 {
+    /// <summary>Check the linked atomic subject commands without opening storage or invoking a handler.</summary>
+    /// <exception cref="PreparationException">A rejection-only branch follows a strict call.</exception>
+    public void ValidateRejectionHandling()
+    {
+        foreach (var implementation in Implementations)
+            implementation.Service?.CommandModel?.ValidateRejectionHandling();
+    }
+
     readonly List<ApiDefinition> definitions = [];
     readonly HashSet<ApiEndpointId> supplied = [];
     readonly List<ServiceEndpointImplementation> implementations = [];
@@ -132,14 +140,13 @@ public sealed class ServiceImplementationPlan
     public void ImplementProcess<T>(ApiDefinition definition, ServiceSubjectApi<T> command) where T : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(command);
-        var process = command.AtomicModel;
-        var dependencies = new ServiceDependencies().Process(process);
+        var (dependencies, process) = command.Requirements();
         Contribute(definition, () =>
         {
-            var required = dependencies.RepositoryRequirements(process.Definition.Definition);
+            var required = dependencies.RepositoryRequirements(process);
             RequireRepositories(required);
             RequireQueries(dependencies);
-            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required);
+            ImplementServiceOperation(definition, command.Responses.Endpoint, command.Declaration, command.OperationId, required, command.CommandModel);
         });
     }
 
@@ -167,8 +174,19 @@ public sealed class ServiceImplementationPlan
         });
     }
 
+    /// <summary>Record the bounded, authorized collection and its exact service query together.</summary>
+    public void ImplementRead(ApiDefinition definition, ServiceCollectionRead read)
+    {
+        ArgumentNullException.ThrowIfNull(read);
+        Contribute(definition, () =>
+        {
+            var reference = read.Register(this);
+            ImplementCore(definition, read.Endpoint, reference, null, new(read.Declaration, read.Operation));
+        });
+    }
+
     void ImplementServiceOperation(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionDocument service, string operationId,
-        ImmutableArray<ValueContract> atomicRepositories = default)
+        ImmutableArray<ValueContract> atomicRepositories = default, IAtomicCommandModel? commandModel = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(service);
         var operation = service.GetDefinition<ServiceDefinition>().Operations.SingleOrDefault(item => item.Id == operationId);
@@ -180,7 +198,7 @@ public sealed class ServiceImplementationPlan
         };
         if (endpoint.Id.Value != ServiceApiProjection.OperationIdentity(service.Reference, operationId))
             throw Error("services.api.operationMismatch", $"Endpoint '{endpoint.Id}' does not project service operation '{operationId}'.");
-        ImplementCore(definition, endpoint, execution, null, new(service, operation!), atomicRepositories);
+        ImplementCore(definition, endpoint, execution, null, new(service, operation!) { CommandModel = commandModel }, atomicRepositories);
     }
 
     void ImplementCore(ApiDefinition definition, ApiEndpoint endpoint, ExecutionDefinitionReference? execution, ValueContract? repository, ServiceEndpointOperation? service = null,

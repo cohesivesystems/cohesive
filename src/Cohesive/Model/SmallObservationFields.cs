@@ -24,8 +24,7 @@ internal sealed class SmallObservationFields : IReadOnlyDictionary<string, Obser
         {
             var key = names?.Get(property) ?? property.Name;
             var value = ObservationValue.FromJsonElement(property.Value, names, rejectDuplicates);
-            var index = 0;
-            while (index < count && !StringComparer.Ordinal.Equals(fields[index].Key, key)) index++;
+            var index = FindSlot(fields.AsSpan(0, count), key);
             if (rejectDuplicates && index < count) throw new JsonException("Duplicate object property.");
             fields[index] = new(key, value); // Token acquisition retains last-property-wins semantics.
             if (index == count) count++;
@@ -34,8 +33,17 @@ internal sealed class SmallObservationFields : IReadOnlyDictionary<string, Obser
         return new(fields, count);
     }
 
-    // Prepared framework contracts have a fixed small member set. The caller transfers exclusive
-    // ownership of this range; unlike Read, names already come from frozen serializer metadata.
+    // Return the first free slot when the key is new. Each producer decides whether
+    // a duplicate replaces the previous value or must fail before reading the next one.
+    internal static int FindSlot(ReadOnlySpan<KeyValuePair<string, ObservationValue>> fields, string key)
+    {
+        for (var i = 0; i < fields.Length; i++)
+            if (StringComparer.Ordinal.Equals(fields[i].Key, key))
+                return i;
+        return fields.Length;
+    }
+
+    // The caller transfers exclusive ownership of the populated range.
     internal static SmallObservationFields FromOwnedProperties(KeyValuePair<string, ObservationValue>[] fields, int count, int offset = 0)
     {
         System.Diagnostics.Debug.Assert(count <= ProjectionLimit && offset + count <= fields.Length);

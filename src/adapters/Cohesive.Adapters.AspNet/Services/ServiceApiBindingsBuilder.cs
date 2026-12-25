@@ -25,6 +25,17 @@ public sealed class ServiceApiBindingsBuilder
 {
     /// <summary>Portable admission and query evidence; can be inspected without persistence.</summary>
     public ServiceImplementationPlan Plan { get; } = new();
+
+    static IResult ReadResponse((ApiResultKind Kind, object? Value) result) => result.Kind switch
+    {
+        ApiResultKind.Success => Results.Ok(result.Value),
+        ApiResultKind.NotFound => Results.NotFound(),
+        ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+        ApiResultKind.DomainError when result.Value is ApiProblem problem =>
+            Results.Json(problem, statusCode: ApiHttpResultConventions.DefaultStatusCode(result.Kind, typeof(ApiProblem))),
+        _ => throw new InvalidOperationException("Unexpected service read outcome.")
+    };
+
     internal bool RequiresDurableProvider { get; private set; }
     internal void RequireDurableProvider() => RequiresDurableProvider = true;
     readonly object buildGate = new();
@@ -116,23 +127,29 @@ public sealed class ServiceApiBindingsBuilder
         });
     }
 
-    /// <summary>Register one service with independent atomic commands and authorized point reads.</summary>
+    /// <summary>Bind a subject group using its declared service identity policy.</summary>
+    public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope, ServiceSubjectGroup<T> group)
+        where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        return BindAtomic(scope, group.ResolveAuthorization(), group);
+    }
+
+    /// <summary>Register one service with independent atomic commands and authorized point and collection reads.</summary>
     public ServiceApiBindingsBuilder BindAtomic<T>(InteractionAuthorityScope scope,
         IServiceInvocationAuthorization authorization, ServiceSubjectGroup<T> group) where T : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(authorization);
         ArgumentNullException.ThrowIfNull(group);
-        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
-            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+        authorization = group.ResolveAuthorization(authorization);
+        var endpoints = SubjectEndpoints(group);
         var definition = new ApiDefinition(endpoints);
         return Implement(group, definition, _ =>
         {
             var policies = new Dictionary<ApiEndpoint, AspNetAuthorizationPolicyResolver>();
             void Register(ApiEndpoint endpoint, ServiceOperation operation)
             {
-                var http = endpoint.Operation.Http!;
-                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(http.Route, http.Parameters.Single().Name);
                 ConfigureServices(services => policies.Add(endpoint, ServiceProcessHttpAuthorization.Register(
                     services, endpoint, operation, authorization)));
             }
@@ -142,39 +159,63 @@ public sealed class ServiceApiBindingsBuilder
                 Plan.ImplementProcess(definition, command);
                 Register(command.Responses.Endpoint, command.Operation);
             }
+            foreach (var collection in group.Collections)
+            {
+                collection.ValidateAuthorization(authorization);
+                Plan.ImplementRead(definition, collection);
+                Register(collection.Endpoint, collection.Operation);
+            }
             foreach (var read in group.Reads)
             {
                 Plan.ImplementRead(definition, read);
                 Register(read.Endpoint, read.Operation);
             }
-            Add(storage =>
-            {
-                var runtime = group.BindAtomic(storage, scope, authorization);
-                return new(endpoints, routes =>
-                {
-                    foreach (var command in group.Commands)
-                        routes.MapServiceSubjectProcess(command, runtime, policies[command.Responses.Endpoint])
-                            .WithMetadata(command.Operation);
-                    foreach (var read in group.Reads)
-                    {
-                        var parameter = read.Endpoint.Operation.Http!.Parameters.Single().Name;
-                        routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
-                        {
-                            var subject = http.Request.RouteValues[parameter]?.ToString();
-                            if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
-                            var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
-                            return result.Kind switch
-                            {
-                                ApiResultKind.Success => Results.Ok(result.Value),
-                                ApiResultKind.NotFound => Results.NotFound(),
-                                ApiResultKind.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
-                                _ => throw new InvalidOperationException("Unexpected service read outcome.")
-                            };
-                        }, authorizationPolicyResolver: policies[read.Endpoint]).WithMetadata(group.Declaration, read.Operation);
-                    }
-                }, []);
-            });
+            Add(storage => PrepareSubjects(group, endpoints, storage, scope, authorization, endpoint => policies[endpoint]));
         });
+    }
+
+    internal static ApiEndpoint[] SubjectEndpoints<T>(ServiceSubjectGroup<T> group) where T : struct, Enum
+    {
+        var endpoints = group.Commands.Select(command => command.Responses.Endpoint)
+            .Concat(group.Reads.Select(read => read.Endpoint)).ToArray();
+        foreach (var endpoint in endpoints)
+            foreach (var parameter in endpoint.Operation.Http!.Parameters)
+                ServiceEndpointRouteBuilderExtensions.ValidateSubjectRoute(endpoint.Operation.Http.Route, parameter.Name);
+        foreach (var collection in group.Collections)
+            if (Microsoft.AspNetCore.Routing.Patterns.RoutePatternFactory.Parse(collection.Endpoint.Operation.Http!.Route).Parameters.Count != 0)
+                throw new ArgumentException("A scoped collection route cannot accept caller parameters.");
+        return [.. endpoints, .. group.Collections.Select(read => read.Endpoint)];
+    }
+
+    internal static PreparedApiContribution PrepareSubjects<T>(ServiceSubjectGroup<T> group, ApiEndpoint[] endpoints,
+        IServicePersistence storage, InteractionAuthorityScope scope, IServiceInvocationAuthorization authorization,
+        Func<ApiEndpoint, AspNetAuthorizationPolicyResolver> policies) where T : struct, Enum
+    {
+        var runtime = group.BindAtomic(storage, scope, authorization);
+        return new(endpoints, routes =>
+        {
+            foreach (var command in group.Commands)
+                routes.MapServiceSubjectProcess(command, runtime, policies(command.Responses.Endpoint))
+                    .WithMetadata(command.Operation);
+            foreach (var collection in group.Collections)
+            {
+                routes.MapApiEndpoint(collection.Endpoint, async (OperationContext context) =>
+                {
+                    var result = await runtime.ReadCollectionAsync(context, collection.Operation.Id).ConfigureAwait(false);
+                    return ReadResponse(result);
+                }, authorizationPolicyResolver: policies(collection.Endpoint)).WithMetadata(group.Declaration, collection.Operation);
+            }
+            foreach (var read in group.Reads)
+            {
+                routes.MapApiEndpoint(read.Endpoint, async (OperationContext context, HttpContext http) =>
+                {
+                    var subject = read.Key(new(http.Request.RouteValues));
+                    if (string.IsNullOrWhiteSpace(subject)) return Results.NotFound();
+                    var result = await runtime.ReadSubjectAsync(context, read.Operation.Id, subject).ConfigureAwait(false);
+                    return ReadResponse(result);
+                }, authorizationPolicyResolver: policies(read.Endpoint)).WithMetadata(group.Declaration, read.Operation);
+            }
+        }, []);
     }
 
     internal void Add(Func<IServicePersistence, PreparedApiContribution> prepare) => state.Edit(() => { contributions.Add((_, persistence) => prepare(persistence)); return this; });
@@ -291,18 +332,36 @@ public sealed class ServiceApiImplementation<TApi>
         return this;
     }
 
+    /// <summary>Binds an admission/poll pair without HTTP authorization requirements to a complete native service runtime.</summary>
+    /// <typeparam name="TRequest">Caller-owned command input.</typeparam><typeparam name="TResult">Terminal response view.</typeparam>
+    /// <param name="select">Linked endpoints belonging to this API contribution.</param>
+    /// <param name="runtime">Complete service runtime; owns admission and protected result reads.</param>
+    /// <param name="bind">Pure input and retry-identity projection.</param><param name="project">Pure authorized terminal projection.</param>
+    /// <returns>This contribution.</returns>
+    /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
+    /// <exception cref="ServiceBindingValidationException">The pair requires a policy resolver or does not match the runtime.</exception>
+    public ServiceApiImplementation<TApi> Bind<TRequest, TResult, TReceipt>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select,
+        ServiceRuntime runtime,
+        Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
+            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project)
+        where TRequest : class => Bind(select, runtime, bind, project, authorizationPolicyResolver: null);
+
     /// <summary>Binds a declared admission/poll pair to a complete native service runtime.</summary>
     /// <typeparam name="TRequest">Caller-owned command input.</typeparam><typeparam name="TResult">Terminal response view.</typeparam>
     /// <param name="select">Linked endpoints belonging to this API contribution.</param>
     /// <param name="runtime">Complete service runtime; owns admission and protected result reads.</param>
     /// <param name="bind">Pure input and retry-identity projection.</param><param name="project">Pure authorized terminal projection.</param>
     /// <returns>This contribution.</returns>
-    /// <exception cref="ServiceBindingValidationException">Endpoints are foreign, duplicated, or reference a different service.</exception>
+    /// <param name="authorizationPolicyResolver">Required for declared authorization requirements on either operation.
+    /// Resolves native policy names during authoring. The host registers the named ASP.NET policies.</param>
+    /// <exception cref="ServiceBindingValidationException">Endpoints are foreign, duplicated, reference a different service,
+    /// or lack a policy mapping for a declared requirement.</exception>
     /// <typeparam name="TReceipt">Public admission receipt.</typeparam>
     public ServiceApiImplementation<TApi> Bind<TRequest, TResult, TReceipt>(Func<TApi, ServiceAcceptedProcessApi<TRequest, TResult, TReceipt>> select,
         ServiceRuntime runtime,
         Func<HttpContext, TRequest, (ProcessControlCommandId Command, ProcessControlIdempotencyKey Idempotency,
-            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project)
+            ProcessContinuationIdentity Continuation, ObservationValue Input)> bind, Func<PortableValue, TResult> project,
+        AspNetAuthorizationPolicyResolver? authorizationPolicyResolver)
         where TRequest : class
     {
         ArgumentNullException.ThrowIfNull(select); ArgumentNullException.ThrowIfNull(runtime);
@@ -315,7 +374,8 @@ public sealed class ServiceApiImplementation<TApi>
         model.Plan.Contribute(definition, () =>
         {
             model.Plan.ImplementProcess(definition, pair);
-            model.Add(_ => new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project), []));
+            var policies = ServiceProcessHttpAuthorization.Prepare(pair, authorizationPolicyResolver);
+            model.Add(_ => new([start, result], routes => routes.MapServiceAcceptedProcess(pair, runtime, bind, project, policies), []));
         });
         return this;
     }
@@ -445,8 +505,10 @@ public sealed class ServiceApiImplementation<TApi>
             model.Plan.RequireRepositories(service.Dependencies.RepositoryRequirements(process.Definition.Definition));
             model.Plan.RequireQueries(service.Dependencies);
             model.Plan.ImplementProcess(definition, pair);
-            var policies = authorizationPolicyResolver;
-            model.ConfigureServices(services => policies ??= ServiceProcessHttpAuthorization.Register(services, pair, authorization));
+            var policies = authorizationPolicyResolver is null ? null
+                : ServiceProcessHttpAuthorization.Prepare(pair, authorizationPolicyResolver);
+            if (authorizationPolicyResolver is null)
+                model.ConfigureServices(services => policies = services.AddAcceptedProcessAuthorization(pair, authorization));
             model.Add((lifetime, persistence) =>
             {
                 var prepared = service.PrepareProcess(process.Definition, persistence.Repository, persistence: persistence);

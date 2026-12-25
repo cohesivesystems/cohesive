@@ -69,13 +69,8 @@ public sealed class PostgresReplicaWriter<T> where T : notnull
             throw new ArgumentException("Replica image belongs to a different partition.", nameof(image));
         await using var command = Command(transaction, upsert);
         foreach (var field in mapping.Fields)
-        {
-            command.Parameters.Add(new NpgsqlParameter
-            {
-                NpgsqlDbType = PostgresRelationQueryScalarCatalog.ToNpgsqlDbType(field.ScalarType, array: false),
-                Value = PostgresEntityRepository.ToPostgresValue(state.Observation.GetField(field.FieldName), field)
-            });
-        }
+            PostgresEntityRepository.BindField(command.Parameters, command.Parameters.Count,
+                state.Observation.GetField(field.FieldName), field);
         await ApplyAsync(command, cancellationToken).ConfigureAwait(false);
     }
 

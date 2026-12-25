@@ -50,6 +50,10 @@ public sealed class RelationQueryExpressionRelationship<TSource, TTarget>
         if (targetDocument is not null) author.Clr.Shape<TTarget>(targetDocument, TargetShape);
     }
 
+    /// <summary>Project the children of this reference into reusable, identity-ordered result items.</summary>
+    public QueryChildren<TTarget, TSource, TChild> Project<TChild>(Expression<Func<TSource, TChild>> projection)
+        where TChild : class => new(this, projection);
+
     /// <summary>Canonical portable relationship definition.</summary>
     public RelationshipDefinition Definition { get; }
 
@@ -218,6 +222,20 @@ public sealed class RelationQueryExpressionBoundNode<TNode, TValue> : RelationQu
     /// <returns>The filtered branch.</returns>
     public RelationQueryExpressionBoundNode<FilterQueryNode, TValue> Where(Expression<Func<TValue, bool>> predicate) =>
         Binding.Owner.Where(this, predicate);
+
+    /// <summary>Require a logical field to equal a parameter from the same query, retaining the typed row.</summary>
+    /// <remarks>For metadata-driven predicates, including owner fields with a serialized name.
+    /// This is one field name, never a dotted path or a CLR member lookup.</remarks>
+    public RelationQueryExpressionBoundNode<FilterQueryNode, TValue> WhereEqual<T>(
+        FieldName field, RelationQueryExpressionParameter<T> parameter)
+    {
+        ArgumentNullException.ThrowIfNull(parameter);
+        if (parameter.Owner != Binding.Owner)
+            throw new ArgumentException("The parameter belongs to another query.", nameof(parameter));
+        var value = Binding.Structural.Field(FieldPath.FromField(field.Value));
+        var filter = Binding.Owner.Structural.Filter(Node, Expr.Eq(value, parameter.Structural.Expression));
+        return new(filter, Binding, RelationRoot);
+    }
 
     /// <summary>Limits this focused branch to its first <paramref name="count"/> rows.</summary>
     /// <param name="count">Maximum number of rows the branch yields; must be positive.</param>

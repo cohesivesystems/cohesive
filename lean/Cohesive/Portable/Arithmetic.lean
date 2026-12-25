@@ -33,6 +33,7 @@ private def selected (p : Expr s c flag) : Check s c → Check s c → Check s c
 
 /-- Every evaluated intermediate must fit, even when a later operation would cancel it. -/
 def expression : Expr s c k → Check s c
+  | .scaleBy a n => all (expression a) (some (fits (.scaleBy a n)))
   | .add a b => all (all (expression a) (expression b)) (some (fits (.add a b)))
   | .sub a b => all (all (expression a) (expression b)) (some (fits (.sub a b)))
   | .le a b | .eq a b | .cons a b | .put _ a b => all (expression a) (expression b)
@@ -41,8 +42,13 @@ def expression : Expr s c k → Check s c
   | .choose p a b => all (expression p) (selected p (expression a) (expression b))
   | .lit _ | .left _ | .right _ | .snapshot => none
 
+private def emission : {e : Events} → e.Term s c → Check s c
+  | .plain _, v => expression v
+  | .named _, v => expression v.payload
+
 private def body : Body s c e o → Check s c
-  | .set _ v rest | .emit v rest => all (expression v) (body rest)
+  | .set _ v rest => all (expression v) (body rest)
+  | .emit v rest => all (emission (e := e) v) (body rest)
   | .branch p a b => all (expression p) (selected p (body a) (body b))
   | .ret v => expression v
 

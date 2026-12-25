@@ -407,10 +407,51 @@ diagnostics.
 
 The synchronous `IProcessReferenceHost` remains the evidence port used by the pure reducer. Infrastructure that
 performs naturally asynchronous work implements `IAsyncProcessReferenceHost` and invokes the same semantic
-authority through `ProcessReferenceInterpreter.ActivateAsync`. That driver suspends on an unmaterialized exact
-host occurrence, awaits physical execution with `OperationContext` cancellation, retains the evidence by
-continuation/attempt/activation/token/node/occurrence, and re-enters the unchanged synchronous reducer. Physical
+authority through `ProcessReferenceInterpreter.ActivateAsync`. One invocation owns one reducer. The driver awaits each
+host occurrence with `OperationContext` cancellation before applying its evidence and advancing that token.
+The scheduler retains its position across the await, so an activation with N host calls executes its prefix
+once instead of rebuilding it N times. Read policies remain scoped to the read occurrence. Neither the
+suspended reducer nor its callbacks enter canonical state. Physical
 cancellation returns no partial Process decision and is distinct from authored semantic cancellation.
+
+Each reducer and each continuation validation pass owns its expression binding index and resolvers.
+Every expression checks the supplied bindings and applies any partition-local override. The index is
+cleared on success and failure before another token or host call can run. Only its capacity is retained
+until the end of the activation or validation pass. Compiled plans never own mutable evaluation state.
+
+For a single ready token the scheduler uses that token directly, then checks for newly created work.
+Multiple tokens still execute from an ordinal snapshot. The compiled plan indexes canonical node positions
+once. It lazily retains immutable source references for reached nodes so trace events and diagnostics
+share the document's attribution. Two documents with the same semantic fingerprint may have different
+source maps, so this data stays with the exact plan. Concurrent first use may resolve a node more than
+once before publishing one result. No activation data or host outcomes are cached.
+
+Ordinary reference interpretation and durable execution construct every trace event eagerly. Local
+events share an empty immutable set of interaction fields. An event carrying any such field owns an
+additional record, including when the combination is invalid and must be diagnosed.
+
+Each ephemeral attempt owns a private immutable dictionary builder for operation outcomes.
+The executor freezes it when publishing a result or interruption. Only a retried failed read
+can replace an entry. A pending unconfirmed write is removed before reporting interruption.
+An activation without optional admission or cancellation observations needs no grouping or
+sorting. Fork and partition counters are created on the first admission. The v1 token derivation
+still hashes the same length-prefixed UTF-8 bytes, using bounded stack storage for short inputs.
+
+The ephemeral executor records each event as it occurs. A compiled plan can share immutable
+metadata for a prefix of up to 32 entries, indexed by position. Each position can hold four immutable
+alternatives, allowing an early exit and the successful path to share storage. A decision records
+the observed selection in two bits per event.
+The decision retains its own token and prefix length. Only node entry, branch selection, operation
+completion, advancement and terminal events qualify, with exact matches on all non-token fields.
+A fifth variant, token change, complete event or size limit sends the rest of that decision to
+private blocks. The shared metadata contains no activation, token, interaction or receipt.
+Sequence follows append order. Definition, continuation and activation come from the decision.
+Events carrying interactions or protected receipts are captured as complete records.
+The first read of `ProcessActivationDecision.Evidence` expands the public trace once and releases
+the blocks. Copies and concurrent readers share that result. Expansion needs no plan, host,
+transaction, clock or reducer. This saves allocations when callers only consume the outcome.
+Callers reading every trace pay for both the compact entries and expansion. The public event
+shape, projection, checkpoint encoding and trace ordering stay the same.
 
 Canonical Relations and hosted Queries bind their runtime handlers separately from their canonical documents:
 

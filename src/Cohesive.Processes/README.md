@@ -55,6 +55,58 @@ var workflow = ProcessAuthoring.Create<string, string>(metadata, process =>
 Console.WriteLine(workflow.IsValid);
 ```
 
+## Declare atomic processes together
+
+Use `Process.Atomic` from `Cohesive.Processes.Authoring` to declare several commands
+on one top-level, non-generic partial class. Here the class owns the typed
+`Lines`, `Cancel` and `Credit` declarations. The [executable cancellation example](../Cohesive.Tests/Postgres/AtomicLambdaTests.cs)
+includes their definitions and PostgreSQL bindings.
+
+```csharp
+internal sealed partial class OrderCommands
+{
+    void Declare()
+    {
+        Process.Atomic<string, Admission>("CancelRemainder", async (process, id) =>
+        {
+            var line = await process.PointRead(Lines, id);
+            if (line.Entity == null)
+                return Admission.Missing;
+            var outcome = await process.TryTransition(Cancel, id);
+            if (outcome == Cancellation.Replay)
+                return Admission.Accepted;
+            if (outcome != Cancellation.Applied)
+                return Admission.Conflict;
+            await process.Transition(Credit, process.RequireValue(line.Entity.Sku), process.RequireValue(line.Entity));
+            return Admission.Accepted;
+        }, id: "shop/cancel-remainder");
+    }
+}
+
+```
+
+Read `new OrderCommands().CancelRemainder` for the generated, cached
+`ProcessModel<string, Admission>`. Bind its `Definition` and `Dependencies` as for
+a class-based model. The private parameterless instance method is syntax only.
+Calling it throws. The generator reads each direct declaration statement and
+lowers the inline async block through the same parser and IR builder as
+`ProcessModel.Execute`. Use immutable declaration members for dependencies.
+Invocation data belongs in the second lambda parameter.
+
+The first argument names the generated public property. Use a unique constant
+C# identifier. The semantic ID defaults to the namespace-qualified class and
+property name. Give it an explicit `id` to preserve identity across renames.
+The default revision is `"1"`, isolation is `ProcessIsolation.ReadCommitted`
+and recovery is `ContinueAttempt`. Override `revision` and `isolation` with
+constants. The binding must support the requested atomic scope.
+
+This example stores the SKU and remaining quantity on one order line.
+PostgreSQL locks that line during the point read. The transition records
+the remainder, or returns a replay or conflict outcome. Only a fresh
+cancellation credits the locked quantity. A rejected credit aborts the whole
+transaction. A separate reservation collection would require a different
+read plan.
+
 ## One process per instance
 
 Tag a partial `ProcessModel<TInput, TResult>` subtype with `[Process(id: "orders/fulfill", revision: "1")]`
@@ -155,6 +207,65 @@ identity, revision, and fingerprint; the Process call site does not repeat them.
 The generated `Define` factory materializes a canonical Process document. The annotated method is syntax inspected by
 the generator and is never invoked as an application callback. No delegate, closure, suspended CLR state machine, or
 ambient service survives into the persisted definition.
+
+### When to use `process.Unreachable<T>()`
+
+Use this source-only marker to satisfy C# definite-return analysis **after every
+Process path has already terminated**, for example after an exhaustive request
+whose handlers all return. The generator erases it. A reachable marker produces
+`COHPC003`, even if the application expects the branch to be impossible.
+
+For a missing entity, decide the domain result explicitly. For example, if a
+missing setting must block admission, write `if (setting.Entity == null) return Admission.Conflict;`.
+If the row must always exist, initialize it before serving requests and use
+`process.RequireValue(setting.Entity)` to consume a required value. An assertion
+does not create the row.
+
+## Handling a rejected command in an atomic Process
+
+Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal
+the Process can handle. For example, confirming an already confirmed order can be a successful replay.
+
+```csharp
+var changed = await process.Transition(domain.Confirm, input.OrderId,
+    onRejection: TransitionRejection.ReturnOutcome);
+if (!changed)
+    return Admission.AlreadyConfirmed;
+return Admission.Confirmed;
+```
+
+This is equivalent to `await process.TryTransition(domain.Confirm, input.OrderId)`, including the generated node identity.
+Omitting the policy or specifying `TransitionRejection.Abort` stops on rejection, even if
+the author checks the result on the next line. The policy must be a compile-time constant.
+The result is the transition's own outcome. A Boolean result is tested directly with
+`if (!changed)`. Only the separate receipt-bearing API wraps an outcome with a receipt.
+A `PointRead` may find no entity. Decide what absence means in the Process.
+
+```csharp
+var card = await process.PointRead(Cards, input);
+if (card.Entity is null) return Admission.Missing;
+if (!card.Entity.Active) return Admission.Conflict;
+```
+
+With nullable analysis enabled, the generator uses C# flow information on the same read
+or an immutable alias. An early exit, a conditional arm or the right side of
+`card.Entity != null && card.Entity.Active` can prove presence. Only the receiver
+is required. Nullable members keep their own contracts. Suppression (`!`) alone is
+not a guard. Use `process.RequireValue(card.Entity)` for an explicit runtime assertion.
+
+For a direct non-nullable value property, `card.Entity?.Active ?? false` also works.
+The fallback is evaluated only for a missing row. A stored false or zero is retained.
+These forms use existing Process expressions. Regenerating a definition can change its
+fingerprint, so review revisions before replacing a definition with active instances.
+
+Give refusals distinct values if the caller needs to tell
+them apart. Only a rejection with no commit requirement can continue. A rejection that retains an
+emission requires a commit. PostgreSQL local bindings already reject emitting plans during setup.
+If a commit-requiring rejection reaches the atomic decision handler, it aborts with
+`processes.atomic.rejectionRequiresCommit`. On successful completion earlier changes commit. A missing subject, create conflict, denied
+resource or storage fault still aborts. Check existence separately when absence has business meaning.
+The invocation's `returnRejection` flag participates in the Process fingerprint. It requires an atomic
+root, no commit receipt on that invocation and a target supporting `typedTransitionRejection` (PostgreSQL).
 
 ## What you can express
 
@@ -372,6 +483,15 @@ while authorization is pending, the outcome determines which receipts can be rev
 | Reversal refused | Stop at `CancellationFailed` with the intervention result |
 | All corrections confirmed | Finish as `Cancelled` with the declared cancellation result |
 
+When lookup cannot settle an ambiguous request and its policy escalates, a trusted
+host can use `DurableOperationReferenceExecutor.GetRecoveryIntent(operation)` to
+identify the exact attempt. Authorize the operator and verify the provider decision
+against the intent's request and deduplication key before calling
+`runtime.ResolveEscalationAsync(context, plan, instanceId, intent.Identity, outcome, evidence)`.
+Supply the reply origin if required. Keep the same outcome, evidence and identity
+when retrying an uncertain commit. After admission, resume `RunRequestsAsync`.
+A confirmed refusal remains final. Never infer a successful reversal from an outage.
+
 Before the first emission or after root completion, cancellation has no scoped receipts
 to reverse. A timer or ordinary request after `Complete()` therefore cancels immediately.
 While settling a scoped request, retrying the same cancellation keeps the existing wait.
@@ -380,7 +500,12 @@ A different cancellation command is rejected.
 Stopping a worker or cancelling a .NET call leaves durable recovery to the
 next worker. Neither action requests business cancellation.
 
-Every effect in a cancellable scope needs a correction, including booking. Keep reads,
+Each cancellable request needs a correction. When the final operation is irreversible,
+use `await scope.Finish(release, ticket, onRefused: "compensated")` to close the
+cancellation window before dispatch. A definite refusal still reverses the earlier
+receipts. The final request has no cancellation route. Use conditional cancellation
+at the host boundary, since an unconditional Process cancel outside a protected
+wait can terminate without undoing it. Keep reads,
 timers and other waits outside it. Nested scopes and `scope.Parallel` groups are
 supported. This excludes arbitrary forks, partitioned work, child invocations and a separate
 `process.OnCancellation` finalizer. The [shipping tests](../Cohesive.Tests/ExecutionKernel/ProcessCancellationCompensationTests.cs)
@@ -550,6 +675,18 @@ failure; an in-flight node without returned evidence remains uncertain. This sha
 and not durable audit storage. Success, semantic failure, cancellation and physical failure never authorize
 an automatic mutation retry.
 
+Use `decision.ReadTrace()` to inspect ordered steps by index. On compact ephemeral paths
+the view reads recorded selections directly. Each step exposes its identity, source references,
+branch and operation metadata. Call `step.ToEvent()` for the complete event including receipts
+and interaction data. Longer paths and traces with a private suffix use the same full evidence
+as `decision.Evidence`. Reading either form leaves previously acquired views valid.
+
+For a known operation, call `result.Evidence.CompletedOperations[node].RequireValue<T>()`
+to read its concrete domain result. The reader prepares the plain JSON projection by CLR type.
+It preserves the portable payload and any receipt reference. Failed or undisclosed results
+throw. A successful point read with no matching entity still returns a wrapper whose
+`Entity` is null. A decoded step alone cannot confirm a transaction commit.
+
 Ephemeral admission uses `ProcessInterpreterRealizationCompiler`, with its report retained on the executor.
 `ProcessExecutionLifetime` is shared by service policy and interpreter inventory; there is no service-local
 copy of the lifetime enum. The default inventory remains durable. An ephemeral inventory omits only persistent
@@ -603,7 +740,11 @@ The outcome remains the Transition's domain result. The receipt type comes from 
 attested contract. Returning false does not authorize success enrichment. Missing promised receipts
 fail execution even when the host may already have performed an effect.
 
-`process.RequireValue(nullablePayload)` emits the existing canonical present/non-null guard. Use it
+`process.RequireValue(read.Entity).Paused` checks the receiver before selecting a serialized
+member. An immutable local such as `var policy = process.RequireValue(read.Entity);` followed
+by `if (policy.Paused)` works the same way. A nullable member can still be null. Test for
+absence first if it is an expected result. A missing receiver fails evaluation.
+`process.RequireValue(nullablePayload)` emits the canonical present/non-null guard. Use it
 when a Result branch requires a payload; C# null suppression alone does not assert runtime presence.
 `process.Constant(declarationValue)` explicitly captures validated declaration-time data into a portable
 constant. It must be a complete Process value expression and cannot depend on invocation parameters or
@@ -649,3 +790,46 @@ operation belongs in Cohesive; product root policy and runtime adapter admission
 `ProcessQuery<TInput, TResult>` attaches an existing `RelationQuery<TInput, TResult>` to generated process authoring. It requires a projection revision, positive complete-result row/byte bounds and explicit consistency. Its derived observational hosted contract retains the exact native-query dependency and portable acquisition configuration. The typed result projection stays attached to the original native query.
 
 Use `await process.Query(read, input)` in a process computation. Generated dependencies contribute the native query to service storage admission. Hosts bind through `IServicePersistence` so existing adapter preparation owns placement, result completeness, consistency and limits. A repository-only binding fails explicitly for a process that requires a native query. Preparation rejects a foreign reader definition or a weaker consistency guarantee, and invocation forwards cancellation to the reader.
+
+## Exactly one relation row
+
+Use a direct array query for flat rows. Declare cardinality on the dependency
+and consume a scalar row in the generated process.
+
+```csharp
+ProcessQuery<string, ReservationRow> reservation =
+    ProcessQuery.ExactlyOne(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside the async process block
+var row = await process.Query(reservation, orderId);
+```
+
+The hosted contract records a distinct exactly-one implementation, the scalar
+output, query fingerprint and one-row budget. PostgreSQL checks for overflow
+and aborts the transaction on a missing or duplicate row. The prepared result
+reports IsCardinalityMismatch. A byte limit or authorization failure remains
+a fault. Use a point read when competing writers must serialize on the parent.
+
+### Distinguish missing and ambiguous rows
+
+Use a filtered direct array query without paging. PostgreSQL requests at most
+two rows. No sort is necessary since a duplicate never yields a selected row.
+The decoded byte limit applies even when the second row proves ambiguity.
+
+```csharp
+ProcessQuery<string, QueryMatch<ReservationRow>> matches = ProcessQuery.Match(queries.Reservations, new("1"), maximumBytes: 65536);
+// Inside Process.Atomic, capture the dependency as a field on the declaring type.
+var match = await process.Query(matches, orderId);
+if (match.IsAmbiguous)
+    return Outcome.Ambiguous;
+if (match.Row == null)
+    return Outcome.Missing;
+var quantity = match.Row.Quantity;
+```
+
+After a direct null check on a local result's Row or Entity, the generator
+requires presence for non-nullable fields on the proven branch, including
+after an early return. For nullable fields or indirect checks, handle absence
+explicitly. Use process.RequireValue only when absence should fail. A normal return
+commits preceding writes. Check cardinality before writing when a business
+refusal must leave state unchanged. Access denial or an exceeded byte limit
+aborts the atomic process. See AtomicLambdaTests for a live PostgreSQL example.

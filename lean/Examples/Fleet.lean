@@ -21,9 +21,11 @@ theorem safe_iff (active : Bool) (n : Int) (label : String) :
     safe.eval (active, n, label, ()) () = true ↔ (active = true → n = 0) := by
   cases active <;> simp [safe, Expr.eval, Path.read, Scalar.equal]
 
-def fleet : SingleOperation Driver ActivateDriver where
-  entity := "Driver"
-  operation := "ActivateDriver"
+abbrev driverRoot : Binding Driver := .external "Driver"
+
+def fleet : Command driverRoot ActivateDriver where
+  id := "ActivateDriver"
+  revision := 1
   source := location%
   action := transition {
     require entity.RemainingBlockers == cmd.ExpectedBlockers else "stale";
@@ -38,17 +40,32 @@ def fleet : SingleOperation Driver ActivateDriver where
       return "ok"
     }
   }
+
+def drivers := entityModule driverRoot {
   invariant := safe
-  post := ⟨"/drivers/{id}/activate",
-    [("stale", 409), ("blocked", 422), ("already-active", 200), ("ok", 200)]⟩
+  seeds := [
+    ("ready", row{ Active := false, RemainingBlockers := 0, Label := "pending" }),
+    ("blocked", row{ Active := false, RemainingBlockers := 1, Label := "pending" })]
+  transitions := [fleet]
+}
+
+def fleetApp : Application where
+  id := "examples/fleet"
+  revision := 1
+  partition := "local"
   repository := .atomicEntity
-  seeds := [("ready", (false, 0, "pending", ())), ("blocked", (false, 1, "pending", ()))]
+  entities := [drivers]
+  apis := [{ endpoints := [
+    .decision "fleet" "/drivers/{id}/activate" fleet
+      [("stale", 409), ("blocked", 422), ("already-active", 200), ("ok", 200)]] }]
+
+private def fleetModel := drivers.model fleet fleetApp.repository
 
 def main (args : List String) : IO Unit := do
   if args == ["check"] then
     let commands : List (Record ActivateDriver.shape) := [(-1, ()), (0, ()), (1, ())]
-    for (id, seed) in fleet.seeds do
-      if let some trace := fleet.counterexample commands 4 seed then
+    for (id, seed) in drivers.seeds do
+      if let some trace := fleetModel.counterexample commands 4 seed then
         throw (IO.userError s!"{id}: {(Lean.toJson (trace.map (encode ActivateDriver.shape))).compress}")
     IO.println "bounded check passed (seeded states, depth 4, expected blockers -1/0/1)"
   else if args == ["fixtures"] then
@@ -57,6 +74,6 @@ def main (args : List String) : IO Unit := do
         for expected in [-1, 0, 1] do
           let x : Record Driver.shape := (active, n, "pending", ())
           if safe.eval x () then
-            IO.println (fixture fleet x (expected, ())).compress
+            IO.println (fleetModel.fixture x (expected, ())).compress
   else
-    exportVerified fleet
+    fleetApp.exportVerified

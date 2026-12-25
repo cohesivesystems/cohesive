@@ -16,7 +16,7 @@ public readonly record struct PostgresWebJson(ReadOnlyMemory<byte> Bytes, int Ch
 
 internal sealed partial class PostgresNestedProjection<TResult>
 {
-    static readonly ReadOnlyMemory<Row>[] EmptyChildren = [ReadOnlyMemory<Row>.Empty];
+    static readonly ReadOnlyMemory<ProjectionRow>[] EmptyChildren = [ReadOnlyMemory<ProjectionRow>.Empty];
     PropertyInfo[]? jsonMembers;
 
     internal sealed record JsonPlan(Func<Accumulator<PostgresWebJson?>> Begin, Func<TResult, PostgresWebJson?> Fallback);
@@ -105,7 +105,7 @@ internal sealed partial class PostgresNestedProjection<TResult>
             {
                 var valid = columns[field.Slot.Index] switch
                 {
-                    string?[] a => field.Accept(a[i]),
+                    string?[] a => field.Accept(PostgresArrayCell.FromObject(a[i])),
                     int?[] a => a[i].HasValue,
                     long?[] a => a[i].HasValue,
                     bool?[] a => a[i].HasValue,

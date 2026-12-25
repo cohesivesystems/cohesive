@@ -18,6 +18,8 @@ namespace Enrichment
 inductive Failure where
   | missing
   | ambiguous
+  /-- A keyed collection needs a nonempty identity unique within its owner. -/
+  | invalidKey
   deriving Repr, DecidableEq
 
 /-- The shared scalar/record lookup contract. Count occurrences before projection. -/

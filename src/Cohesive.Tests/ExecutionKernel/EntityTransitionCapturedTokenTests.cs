@@ -88,7 +88,8 @@ public sealed class EntityTransitionCapturedTokenTests
     }
 
     internal static async Task<(EntityTransitionProcessOperationAdapter Adapter, OperationContext Context,
-        ProcessTransitionInvocation Invocation, string Token, Func<EntityTransitionProcessOperationAdapter> CreateAdapter)> CreateFailureFixture()
+        ProcessTransitionInvocation Invocation, string Token, Func<EntityTransitionProcessOperationAdapter> CreateAdapter,
+        ReadBoundaryRepository Repository)> CreateFailureFixture(bool capture = false)
     {
         var entity = ObjectEntityDefinition.For<Document>(new("document"));
         var provenance = new ExecutionProvenance(new("tests", "1"), new("safe-conflict"), DocumentOrigin.Generated);
@@ -101,7 +102,8 @@ public sealed class EntityTransitionCapturedTokenTests
         var native = new InMemoryEntityOutboxRepository(entity, _ => "shared");
         var initial = await native.Upsert(context, new(entity.CreateState("private-id", new Document("private-id", "before")).Snapshot));
         var repository = new ReadBoundaryRepository(native, false) { FailCommit = true };
-        EntityTransitionProcessOperationAdapter CreateAdapter() => new(_ => new(plan, repository, contracts!));
+        EntityTransitionProcessOperationAdapter CreateAdapter() => new(_ => new(plan, repository, contracts!,
+            expectedConcurrencyTokenField: capture ? nameof(Update.Token) : null));
         var adapter = CreateAdapter();
         var invocation = new ProcessTransitionInvocation(
             ProcessDurabilityTestFixture.DefinitionReference("process/update", '1'), plan.DefinitionReference,
@@ -110,7 +112,79 @@ public sealed class EntityTransitionCapturedTokenTests
             new(new("instance"), new("attempt")), new("activation"), new("token"), new("node"), 0,
             DateTimeOffset.UnixEpoch, new(new("authority", "tenant"), new("correlation"),
                 new(InteractionDurabilityDemand.Durable, InteractionVisibilityDemand.AfterOriginCommit), provenance));
-        return (adapter, context, invocation, initial.ConcurrencyToken.Value, CreateAdapter);
+        return (adapter, context, invocation, initial.ConcurrencyToken.Value, CreateAdapter, repository);
+    }
+
+    [Theory]
+    [InlineData(false, 16)]
+    [InlineData(true, 1)]
+    public async Task CommitConflict_respects_attempt_limit_and_captured_token(bool capture, int attempts)
+    {
+        var fixture = await CreateFailureFixture(capture);
+        var repository = fixture.Repository;
+        var result = await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation);
+        Assert.Equal(EntityTransitionOperationDiagnosticCodes.ConcurrencyConflict, result.Failure?.Code);
+        Assert.Equal(attempts, repository.Commits);
+    }
+
+    [Fact]
+    public async Task Competing_write_refreshes_snapshot_and_redelivery_replays_receipt()
+    {
+        var fixture = await CreateFailureFixture();
+        var repository = fixture.Repository;
+        repository.OnFirstCommit = async (context, commit) =>
+        {
+            var changed = repository.EntityDefinition.CreateState("private-id", new Document("private-id", "other"));
+            await repository.Upsert(context, new(changed.Snapshot, commit.Write.ExpectedConcurrencyToken));
+            repository.FailCommit = false;
+        };
+        var result = await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation);
+        Assert.True(result.IsSuccessful);
+        Assert.Equal(2, repository.Commits);
+        Assert.Equal("prepared", (await repository.TryGet(fixture.Context, "private-id"))!.Entity.Observation.GetField("Text").GetString());
+        var replay = await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation);
+        Assert.Equal(result.ReceiptReference, replay.ReceiptReference);
+        Assert.Equal(2, repository.Commits);
+    }
+
+    [Fact]
+    public async Task Same_occurrence_winning_during_conflict_replays_before_another_write()
+    {
+        var fixture = await CreateFailureFixture();
+        var repository = fixture.Repository;
+        repository.OnFirstCommit = repository.Publish;
+        var result = await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation);
+        Assert.True(result.IsSuccessful);
+        Assert.NotNull(result.ReceiptReference);
+        Assert.Equal(1, repository.Commits);
+    }
+
+    [Fact]
+    public async Task Ambiguous_commit_propagates_and_redelivery_finds_receipt()
+    {
+        var fixture = await CreateFailureFixture();
+        var repository = fixture.Repository;
+        repository.OnFirstCommit = async (context, commit) =>
+        {
+            await repository.Publish(context, commit);
+            throw new TimeoutException();
+        };
+        await Assert.ThrowsAsync<TimeoutException>(async () => await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation));
+        Assert.Equal(1, repository.Commits);
+        Assert.True((await fixture.Adapter.ExecuteAsync(fixture.Context, fixture.Invocation)).IsSuccessful);
+        Assert.Equal(1, repository.Commits);
+    }
+
+    [Fact]
+    public async Task Cancellation_stops_refresh()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var fixture = await CreateFailureFixture();
+        var repository = fixture.Repository;
+        repository.OnFirstCommit = (_, _) => cancellation.CancelAsync();
+        var context = OperationContext.Create(cancellationToken: cancellation.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fixture.Adapter.ExecuteAsync(context, fixture.Invocation));
+        Assert.Equal(1, repository.Commits);
     }
 
     [Fact]
@@ -186,7 +260,7 @@ public sealed class EntityTransitionCapturedTokenTests
     sealed record Document(string Id, string Text);
     sealed record Update(string Token, string Text);
 
-    sealed class ReadBoundaryRepository(InMemoryEntityOutboxRepository inner, bool ignoreReadPrecondition) : IEntityTransitionOperationRepository
+    internal sealed class ReadBoundaryRepository(InMemoryEntityOutboxRepository inner, bool ignoreReadPrecondition) : IEntityTransitionOperationRepository
     {
         public EntityDefinition EntityDefinition => inner.EntityDefinition;
         public string? IdentityField => inner.IdentityField;
@@ -205,8 +279,19 @@ public sealed class EntityTransitionCapturedTokenTests
         public Task<EntitySnapshot> Upsert(OperationContext context, EntityWriteRequest write) => inner.Upsert(context, write);
         public Task<EntityTransitionOperationResult> TryGetTransitionOperation(OperationContext context, EntityTransitionOperationRequest request) => inner.TryGetTransitionOperation(context, request);
         public Task<EntityTransitionOperationResult> TryGetCreationTransitionOperation(OperationContext context, EntityTransitionOperationRequest request) => inner.TryGetCreationTransitionOperation(context, request);
-        public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit) => FailCommit
-            ? Task.FromResult(EntityTransitionCommitProtocol.Conflict(commit, "private-provider-detail"))
-            : inner.CommitTransitionOperation(context, commit);
+        public int Commits { get; private set; }
+        public Func<OperationContext, EntityTransitionOperationCommit, Task>? OnFirstCommit { get; set; }
+        public Task<EntityTransitionOperationResult> Publish(OperationContext context, EntityTransitionOperationCommit commit) =>
+            inner.CommitTransitionOperation(context, commit);
+
+        public async Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit)
+        {
+            if (++Commits == 1 && OnFirstCommit is { } action)
+            {
+                await action(context, commit);
+            }
+            return FailCommit ? EntityTransitionCommitProtocol.Conflict(commit, "private-provider-detail")
+                : await Publish(context, commit);
+        }
     }
 }

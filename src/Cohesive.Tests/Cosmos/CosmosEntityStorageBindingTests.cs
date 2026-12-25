@@ -13,6 +13,25 @@ public sealed class CosmosEntityStorageBindingTests
         [property: JsonPropertyName("partition")] string Partition);
 
     [Fact]
+    public void EntityAuditIsBoundWithTheQuerySourceAndCannotBeSubstituted()
+    {
+        var entity = new DomainModelBuilder().Entity<Stock>("test/stock");
+        CosmosEntityStorageBinding Map(EntityRuntime runtime) => new(entity.Definition, "sku",
+            "account", "inventory", "stock", new("test/local"), "local", "partition", runtime: runtime);
+        var other = new DomainModelBuilder().Entity<Stock>("test/stock");
+        Assert.Throws<ArgumentException>(() => Map(EntityRuntime.For(other)));
+        Assert.Throws<NotSupportedException>(() => Map(EntityRuntime.For(entity)
+            .Audit(a => a.Field(x => x.Sku).RequireAllWriters())));
+        using var client = new CosmosClient("http://127.0.0.1:1", EmulatorKey,
+            new CosmosClientOptions { ConnectionMode = ConnectionMode.Gateway });
+        var runtime = EntityRuntime.For(entity).Audit(a => a.Field(x => x.Sku));
+        var bound = Map(runtime).Bind(client.GetContainer("inventory", "stock"));
+        var repo = Assert.IsType<CosmosEntityOutboxRepository>(bound.Repository);
+        Assert.Same(runtime.AuditPolicy, repo.Audit.Policy);
+        Assert.Equal("sku", repo.IdentityField);
+    }
+
+    [Fact]
     public void Repository_and_acquisition_share_declared_identity_partition_and_container_without_IO()
     {
         var entity = new DomainModelBuilder().Entity<Stock>("test/stock");

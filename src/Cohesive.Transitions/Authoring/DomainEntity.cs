@@ -25,6 +25,61 @@ public sealed class DomainEntity<T> where T : notnull
     /// <summary>Canonical entity definition shared by transition and storage bindings.</summary>
     public EntityDefinition Definition { get; }
 
+    /// <summary>Declare a typed event under the entity's events namespace at revision 1.</summary>
+    /// <typeparam name="TFact">Record whose serialized members define the entire payload.</typeparam>
+    /// <returns>A reusable handle with a convention-based kebab-case identity.</returns>
+    /// <exception cref="ArgumentException">The payload has no conventional identity or portable record contract.</exception>
+    public EntityEvent<T, TFact> Event<TFact>() where TFact : notnull =>
+        Event<TFact>(new($"{Definition.Shape.Id.Value}/events/{EntityCommandAuthoring.Name(typeof(TFact))}"), new("1"));
+
+    /// <summary>Declare a typed event with an explicit identity independent of the CLR type name.</summary>
+    /// <typeparam name="TFact">Record whose serialized members define the entire payload.</typeparam>
+    /// <param name="id">Exact event identity.</param>
+    /// <param name="revision">Version of the payload and replay rule.</param>
+    /// <returns>A reusable typed event handle.</returns>
+    /// <exception cref="ArgumentException">The identity, revision or payload contract is invalid.</exception>
+    public EntityEvent<T, TFact> Event<TFact>(ExecutionDefinitionId id, ExecutionRevisionId revision)
+        where TFact : notnull => new(EntityEventAuthoring.Event(this, id, revision));
+
+    /// <summary>Use the entity ID, kebab-case command name and revision 1 unless overridden.</summary>
+    /// <remarks>Pin IDs before renaming CLR types. Register only one definition per ID and revision.</remarks>
+    public EntityCommand<T, TInput, TOutcome> Command<TInput, TOutcome>(
+        Action<TransitionBuilder<T, TInput, TOutcome>> configure,
+        string? id = null, string revision = "1",
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "")
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var events = new Dictionary<ExecutionDefinitionReference, ExecutionDefinitionDocument>();
+        var prefix = Definition.Shape.Id.Value;
+        if (typeof(TInput) == typeof(Unit)) ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var transition = TransitionAuthoring.CreateCommand<T, TInput, TOutcome>(
+            Definition.Shape, new(id ?? $"{prefix}/{EntityCommandAuthoring.Name(typeof(TInput))}"),
+            new(revision), steps =>
+            {
+                steps.Context.EventCatalog = events;
+                configure(steps);
+            }, sourceFile, sourceLine, sourceMember);
+        return new(Definition, transition, events.Values);
+    }
+
+    /// <summary>Declare a direct command with the portable singleton input of a parameterless transition.</summary>
+    /// <typeparam name="TOutcome">Decision outcome.</typeparam>
+    /// <param name="configure">Author the transition and its emissions.</param>
+    /// <param name="id">Stable command identity. There is no payload type to name it after.</param>
+    /// <param name="revision">Exact command revision.</param>
+    /// <param name="sourceFile">Compiler-supplied source file.</param>
+    /// <param name="sourceLine">Compiler-supplied source line.</param>
+    /// <param name="sourceMember">Compiler-supplied member name.</param>
+    /// <returns>The transition and its exact event catalog.</returns>
+    /// <exception cref="ArgumentException">The identity, revision or configuration is invalid.</exception>
+    /// <exception cref="TransitionExpressionTranslationException">An expression is not portable.</exception>
+    public EntityCommand<T, Unit, TOutcome> Command<TOutcome>(
+        Action<TransitionBuilder<T, Unit, TOutcome>> configure, string id, string revision = "1",
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        Command<Unit, TOutcome>(configure, id, revision, sourceFile, sourceLine, sourceMember);
+
     /// <summary>Authors a transition with a typed invocation payload.</summary>
     /// <typeparam name="TInput">Invocation payload.</typeparam>
     /// <typeparam name="TOutcome">Decision outcome.</typeparam>

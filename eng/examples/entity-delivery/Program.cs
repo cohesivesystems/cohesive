@@ -8,6 +8,7 @@ using Cohesive.Transitions.Authoring;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
+#region Requires
 var jobs = new DomainModelBuilder().Entity<Job>("studio/job");
 var render = jobs.Transition<Receipt, bool>(new("studio/render"), new("1"), t => t
     .Requires((j, r) => j.Artifact == "" && r.Reference != null && r.Reference != "", (_, _) => false)
@@ -15,29 +16,40 @@ var render = jobs.Transition<Receipt, bool>(new("studio/render"), new("1"), t =>
 var publish = jobs.Transition<Receipt, bool>(new("studio/publish"), new("1"), t => t
     .Requires((j, r) => j.Artifact != "" && j.Url == "" && r.Reference != null && r.Reference != "", (_, _) => false)
     .Set(new("store-url"), j => j.Url, (_, r) => r.Reference).Return(true));
+#endregion Requires
 
+#region RequestEffect
 var api = new Studio();
 var rendering = jobs.RequestEffect(api.Render, key: j => j.RenderKey, input: j => new(j.Id),
     record: render, receipt: j => j.Artifact, reference: r => r.Reference);
 var publishing = jobs.RequestEffect(api.Publish, key: j => j.PublishKey, input: j => new(j.Artifact),
     record: publish, receipt: j => j.Url, reference: r => r.Reference);
+#endregion RequestEffect
 
 await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("STUDIO_DB")
     ?? throw new InvalidOperationException("Set STUDIO_DB to a disposable PostgreSQL database."));
 var table = "jobs_" + Guid.NewGuid().ToString("N");
+#region PostgresEntityRepositoryMapping
 var mapping = PostgresEntityRepositoryMapping.For(jobs).Table("public", table)
     .Identity(j => j.Id, "job_id").Partition(j => j.Tenant, "tenant")
     .Column(j => j.RenderKey, "render_key").Column(j => j.PublishKey, "publish_key")
     .Column(j => j.Artifact, "artifact").Column(j => j.Url, "url").Build();
 var storage = PostgresPersistenceBindings.Define(new("exports"), p => p.Entity(jobs, mapping))
     .Bind(db, authority: "studio");
+#endregion PostgresEntityRepositoryMapping
 var provider = new Provider();
 using var client = new HttpClient(provider) { BaseAddress = new("https://studio.invalid/") };
+#region DeliverFrom
 using var worker = storage.DeliverFrom(jobs, "one", NullLogger.Instance, routes =>
 {
     routes.Bind(rendering, api.Render.BindIdempotentJson(client, "render", "renders"));
     routes.Bind(publishing, api.Publish.BindIdempotentJson(client, "publish", "publications"));
+}, options: new PostgresDeliveryOptions
+{
+    // RetryAfter defaults to max(2 s, RequestTimeout + 250 ms). A cap must cover that lease.
+    RequestTimeout = TimeSpan.FromSeconds(2)
 });
+#endregion DeliverFrom
 
 // Demo only. An application admits the job and stable keys in its own transaction.
 await Sql($"""

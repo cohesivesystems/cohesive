@@ -1,5 +1,23 @@
 # Cohesive.Adapters.Cosmos
 
+## Offline recovery
+
+Bind a [recoverable runtime](../../Cohesive.Storage/README.md#recover-missing-current-state)
+to the repository. Stop writers and call `await repo.EnrollRecoveryPartitionAsync(tenant, ct)`
+before switching traffic. This drains bounded pages and commits per subject. Rerun on
+interruption. Use `EnrollRecoveryAsync(tenant, id, ct)` for a single ID. Enrollment and new writes create
+a private replacement in the same container and partition batch. Each write adds
+one item and verifies the current replacement on updates. Use only enrolled writers,
+stable item IDs, a single write region, session consistency or stronger and no expiry.
+Reserve the `recovery-` prefix. Budget for the complete extra document and native
+batch limits. Protect private replacements from direct updates and deletes.
+
+With writers stopped, call `await repo.Recovery.RestoreAsync(tenant, ids, ct)`.
+It checks positions and reads the last image per subject, preserving the audit cursor
+and logical concurrency token. Missing documents are created together in one batch
+with new service ETags. Limit requests to 100 subjects and the native payload budget.
+Verification reads position metadata proportional to the stream length.
+
 `Cohesive.Adapters.Cosmos` provides Azure Cosmos DB interpretations for Cohesive entity storage, Relations,
 materialization sources, Process Transition receipts, domain-event inboxes, outbox records, and vector storage.
 
@@ -8,6 +26,36 @@ materialization sources, Process Transition receipts, domain-event inboxes, outb
 ```bash
 dotnet add package Cohesive.Adapters.Cosmos
 ```
+
+## Transactional entity audit
+
+```csharp
+var runtime = EntityRuntime.For(items).Audit(a => a.Field(x => x.Units, "Stock"));
+var writer = new CosmosEntityOutboxRepository(runtime, container, partitionKeyPolicy);
+await writer.Upsert(context, item);
+var timeline = await writer.Audit.ReadAsync(tenant, id, cancellationToken: ct);
+```
+
+For repository and query composition pass `runtime: runtime` to `CosmosEntityStorageBinding`.
+Both binding paths attach capture at construction and validate coverage before the first write.
+Drain older writers and route **all** writes through the bound repository. External and
+unenrolled writers bypass capture, so binding rejects `RequireAllWriters()`. Use stable identities,
+the observation serializer, an indexed `/partitionKey` container with no TTL and a single writer
+region. Reserve the `entity-audit-v1` discriminator and `audit-` ID prefix. Keep the same native
+client session for read-your-writes, propagate session tokens across hosts or use strong consistency.
+
+Existing items supply their opening values until their first enrolled write. That batch persists
+the opening and any visible change together with the ETag-fenced replacement. New items start
+at their created values. Immutable audit documents add up to two operations to a native batch.
+Budget for the batch size and payload limits including receipts and outbox entries. For coordinated
+updates, use `EnlistReplaceAsync` once per subject with the final state and expected token.
+Execute only after all staging succeeds and check the native response. Keep every write in
+one container and logical partition. A failed batch commits no audit records.
+
+The reader pins the subject's committed position and checks the snapshot sequence for gaps.
+Changing the captured field layout on enrolled items requires migration. Display labels and
+separators can be changed at read time. The adapter does not support physical deletion or key reuse
+for enrolled items. The change feed is unnecessary for capture.
 
 ## Collect Cosmos operation telemetry
 
