@@ -41,6 +41,17 @@ public sealed class LatestDifferentialTests
         Assert.Equal((2, 1), Assert.Single(allocation.Shortages()));
         allocation.SetPolicy(2, AllocationPolicy<string>.Default);
         Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
+        allocation.SetAtomicProposals(2, [["x", "y"]]);
+        Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
+        allocation.SetAtomicProposals(2, []);
+        allocation.SetEligible(2, "x", false);
+        Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
+        allocation.SetEligible(2, "x", true);
+        allocation.SetResources("x", ["shared"]);
+        allocation.SetResourceCapacity("shared", 0);
+        Assert.Empty(allocation.Awards());
+        allocation.SetResourceCapacity("shared", 1);
+        Assert.Equal(("x", 2), Assert.Single(allocation.Awards()));
         run.AdvanceTo(10);
         Assert.Equal(("x", 1), Assert.Single(allocation.Awards()));
         Assert.Throws<InvalidOperationException>(() => branch.AllocateByKey(i => i.Pool, o => o.From));
