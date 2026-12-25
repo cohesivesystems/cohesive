@@ -1821,6 +1821,37 @@ local CLR functions, so change the version for selector edits even when
 the read topology stays the same. The inspectable schedule describes
 acquisition and does not serialize those functions into the portable query IR.
 
+### Observe active publication
+
+Call `ObservePublication<T>(readSource, enqueue)` before initialization on each publisher for the target.
+See `cohesive snippet ObservePublication` or the compiled [venue example](../../Cohesive.Tests/Postgres/VenueCapture.cs).
+The source transaction records one pending edit for the input with a unique immutable ID and UTC start time.
+For that example the application owns these tables.
+
+```sql
+CREATE TABLE venue_edit (venue text PRIMARY KEY, id text NOT NULL, started_at timestamptz NOT NULL, origin text NOT NULL);
+CREATE TABLE venue_outbox (venue text, id text, origin text, lag_ms double precision, retries integer, PRIMARY KEY (venue,id));
+```
+
+The worker locks the dirty key, then reads the context and page once on a second connection in the same
+read-only repeatable-read snapshot. Leave pool capacity for both connections. Return null for ordinary edits.
+Coalescing is per input. The application chooses which edit is represented, for example the latest pending version.
+A newer source ID resets the failure count. Use a fresh ID even when a writer repeats the same value.
+Store IDs suitable for database diagnostics and keep sensitive trace metadata in the context.
+
+Only active realtime replacements produce receipts. A baseline or shadow copy cannot produce a second one.
+Retries count committed failures of the active replacement classified transient by `PublishOnDemand`.
+The worker retains the dirty key with the ID and count and releases locks before sleeping. Failed reads,
+transport-internal retries, process loss before recording failure and outbox retries are outside that count.
+Lag uses wall clocks, so clock skew can produce a negative interval.
+
+The enqueue callback borrows the claim transaction after target acknowledgement. Write an idempotent
+outbox record and consume only the matching edit. Avoid locking a pending edit before updating the watched
+row in a competing writer. Consistent lock ordering prevents a writer and the worker blocking each other.
+A failed callback rolls back local writes and the claim. The external replacement can replay.
+Dispatch exports separately after commit. Configure every worker consistently before enabling telemetry.
+Unobserved workers remain compatible with the two added dirty columns but cannot emit receipts.
+
 ### Check a migrated database
 
 Call `PostgresPersistenceRegistration.ValidateMappingsAsync(ct)` before startup to read catalog metadata without applying DDL. An owned schema uses its existing validation policy. For ordinary entity registrations this checks projected columns, version and keys while allowing extra columns. Check external read tables and worker attachments separately. See [CLI preflight](../../Cohesive.Sdk.Cli/README.md#check-an-application-before-startup).

@@ -128,7 +128,8 @@ internal static class SdkCatalog
         new(Capture, "Cohesive.Adapters.Postgres",
             "Publish per-input query results with PostgresPerInputIndex, WatchMapped and WatchMappedThrough.",
             "Elasticsearch search cutover capture mutable owner indirect changes view dependencies trigger CDC alias " +
-            "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand",
+            "direct writers rebuild publish publication ElasticPerInputDocuments PrepareIndex DefinePerInput PublishOnDemand " +
+            "ObservePublication telemetry tracing lag retries acknowledgement outbox",
             "Use Materialization.DefinePerInput(id, query). Declare Route<T>(row => row.Key) only for direct " +
             "sources whose input key cannot be inferred. Call PrepareIndex(reader, inputs, target) with the prepared " +
             "PostgreSQL reader, complete baseline keys and a generation-aware target such as ElasticPerInputDocuments.\n\n" +
@@ -138,7 +139,9 @@ internal static class SdkCatalog
             "Keys must be non-null text and the owner unique. Verify projections preserve values. For unsupported shapes " +
             "use Watch and WatchThroughMutable with explicit physical writers. Changed bindings require a fresh baseline. " +
             "Host the index once. For explicit cutover call PublishOnDemand with a transient retry predicate before startup, " +
-            "then RequestPublicationAsync. Serve source reads until StatusAsync reports Active > 0.",
+            "then RequestPublicationAsync. Serve source reads until StatusAsync reports Active > 0. " +
+            "ObservePublication reads optional edit context in the page snapshot and enqueues an active replacement " +
+            "receipt with lag and retries in the claim transaction. See cohesive snippet ObservePublication.",
             "VenueCapture.cs"),
         new("materialization", "Cohesive.Adapters.Postgres",
             "Maintain a persisted view asynchronously with MaterializeAsyncRows.",
@@ -172,6 +175,7 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
+        new(Capture, "ObservePublication", "Associate an edit with the active page and enqueue a receipt for independent export."),
         new(Capture, "WatchMapped", "Bind a direct page key through the prepared reader. Register each source once."),
         new(Capture, "WatchMappedThrough", "The parent carries the page key. For a single proven join to its identity the selector is optional."),
         new(AtomicService, "PostAs",
