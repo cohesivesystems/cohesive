@@ -25,6 +25,65 @@ internal static class Program
             return SdkCatalog.Read(example);
         });
 
+        if (ApplicationNavigation.Enabled)
+        {
+            var navigate = app.Command("navigate", new Dictionary<string, CliOption>
+            {
+                ["query"] = CliOption.For<string>(description: "Substring of route, file, symbol or dependency"),
+                ["offset"] = CliOption.For(defaultValue: 0)
+            }, "Locate starter routes, handlers, relations, publication bindings and host registration");
+            navigate.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                ApplicationNavigation.Read(context.Configuration.Get<string>("query"),
+                    context.Configuration.Get<int>("offset")), JsonSerializerOptions.Web)));
+        }
+
+        if (File.Exists(DatabaseInspection.PathName))
+        {
+            var database = app.Command("database", new Dictionary<string, CliOption>
+            {
+                ["relation"] = CliOption.For<string>(description: "Qualified or unique short table or view name"),
+                ["fixture"] = CliOption.For<string>(description: "Exact fixture name"),
+                ["offset"] = CliOption.For(defaultValue: 0),
+                ["snapshot"] = CliOption.For<string>(description: "Require this database snapshot digest")
+            }, "Inspect exported PostgreSQL schema, triggers, views and fixture rows. Omit options for names");
+            database.OnExecute(context => Print(context.Io, () =>
+            {
+                var options = context.Configuration;
+                return JsonSerializer.Serialize(DatabaseInspection.Read(options.Get<string>("relation"),
+                    options.Get<string>("fixture"), options.Get<int>("offset"), options.Get<string>("snapshot")),
+                    JsonSerializerOptions.Web);
+            }));
+        }
+
+        if (DatabasePerformance.Enabled)
+        {
+            app.Command("cloning", new Dictionary<string, CliOption>(), "Inspect PostgreSQL database clone permissions and blockers")
+                .OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                    DatabasePerformance.CloningAsync().GetAwaiter().GetResult(), JsonSerializerOptions.Web)));
+            var performance = app.Command("performance", new Dictionary<string, CliOption>
+            {
+                ["relation"] = CliOption.For<string>(description: "Exported table name") with { Required = true },
+                ["column"] = CliOption.For<string>(description: "Optional text column for a generic equality plan")
+            }, "Read live PostgreSQL scan counters, index usage and an optional planner estimate");
+            performance.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                DatabasePerformance.ReadAsync(context.Configuration.Get<string>("relation")!,
+                    context.Configuration.Get<string>("column")).GetAwaiter().GetResult(), JsonSerializerOptions.Web)));
+        }
+
+        if (PublicationInspection.Enabled)
+        {
+            var publication = app.Command("publication", new Dictionary<string, CliOption>
+            {
+                ["id"] = CliOption.For<string>(description: "Optional publication id"),
+                ["source"] = CliOption.For<string>(description: "Physical capture table"),
+                ["key"] = CliOption.For<string>(description: "Captured text value (page or foreign key)")
+            }, "Inspect live generation, queues and capture sources or explain a source key");
+            publication.OnExecute(context => Print(context.Io, () => JsonSerializer.Serialize(
+                PublicationInspection.ReadAsync(context.Configuration.Get<string>("id"),
+                    context.Configuration.Get<string>("source"), context.Configuration.Get<string>("key")).GetAwaiter().GetResult(),
+                JsonSerializerOptions.Web)));
+        }
+
         app.Command("check", new Dictionary<string, CliOption>
         {
             ["project"] = CliOption.For<string>(description: "Trusted, restored app project with CohesiveCheck enabled") with { Required = true }
@@ -70,15 +129,22 @@ internal static class Program
                 options.Get<string>("snapshot")), JsonSerializerOptions.Web);
         }));
 
-        var lookup = app.Command("lookup", new Dictionary<string, CliOption>
+        var lookupOptions = new Dictionary<string, CliOption>
         {
             ["symbol"] = CliOption.For<string>() with { Required = true },
             ["lockfile"] = CliOption.For(defaultValue: "packages.lock.json", description: "NuGet project lock"),
             ["feed"] = CliOption.For(defaultValue: "packages", description: "Local flat package directory"),
             ["manifest"] = CliOption.For<string>(description: "Optional dependency-manifest.json from the same SDK release"),
             ["offset"] = CliOption.For(defaultValue: 0),
-            ["limit"] = CliOption.For(defaultValue: 6)
-        }, "Look up an exact public type, member or Type.Member in verified local assemblies");
+        };
+        var many = app.Command("lookup-many", new Dictionary<string, CliOption>(lookupOptions),
+            "Compact signatures for up to eight comma-separated symbols, ten hits each");
+        many.Argument("symbol");
+        many.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration, many: true)));
+        lookupOptions["limit"] = CliOption.For(defaultValue: 6, description: "Matches per page (1–10)");
+        lookupOptions["detailed"] = CliOption.For(defaultValue: false, description: "Include documentation and related members");
+        var lookup = app.Command("lookup", lookupOptions,
+            "Compact signatures for one symbol. Use lookup-many for several");
         lookup.Argument("symbol");
         lookup.OnExecute(context => Print(context.Io, () => Lookup(context.Configuration)));
         return app;
@@ -114,15 +180,21 @@ internal static class Program
 
     // A CLI invocation has no cached workspace. Only files selected by the
     // operator can be opened, never a path supplied by a package manifest.
-    static string Lookup(CliValues options)
+    static string Lookup(CliValues options, bool many = false)
     {
         var inputs = new Dictionary<string, string> { ["packages.lock.json"] = Required(options, "lockfile") };
         if (options.Get<string?>("manifest") is { Length: > 0 } manifest)
             inputs.Add("dependency-manifest.json", manifest);
         foreach (var file in Directory.EnumerateFiles(Required(options, "feed"), "Cohesive*.nupkg"))
             inputs.Add(Path.GetFileName(file), file);
+        if (many)
+        {
+            var batch = new SdkLookup().FindMany("local", inputs.Keys, name => File.ReadAllBytes(inputs[name]),
+                Required(options, "symbol").Split(',', StringSplitOptions.TrimEntries), options.Get<int>("offset"));
+            return JsonSerializer.Serialize(batch, JsonSerializerOptions.Web);
+        }
         var result = new SdkLookup().Find("local", inputs.Keys, name => File.ReadAllBytes(inputs[name]),
-            Required(options, "symbol"), options.Get<int>("offset"), options.Get<int>("limit"));
+            Required(options, "symbol"), options.Get<int>("offset"), options.Get<int>("limit"), options.Get<bool>("detailed"));
         return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
     }
 

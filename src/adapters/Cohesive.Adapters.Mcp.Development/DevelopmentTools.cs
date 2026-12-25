@@ -81,15 +81,22 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
 
     readonly SdkLookup lookup = new();
 
+    [McpServerTool(Name = "lookup_many", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Compact verified signatures for 1–8 distinct symbols. Ten hits each. Follow nextOffset only for unfinished symbols. GuidanceIndex is zero-based. Optional packages require a reference. Use lookup with detailed=true for summaries.")]
+    public WorkspaceResult<SignatureBatch> LookupMany(string[] symbols, string? expectedSnapshot = null,
+        [Range(0, int.MaxValue)] int offset = 0)
+        => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
+            (revision, paths, open) => lookup.FindMany(revision, paths, open, symbols, offset)));
+
     [McpServerTool(Name = "lookup", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Look up public C# signatures and summaries in locked and manifest-verified optional Cohesive packages. Add a package reference before using optional hits. Use a type, method, or Type.Method (e.g. PostgresPersistenceBindings.ReadTables, Identity, GroupBy). Returns package versions and related methods. Follow nextOffset to page. No application code executes.")]
+    [Description("Compact verified C# signatures for Type, Method or Type.Method. Use lookup_many for multiple symbols. Set detailed=true for summaries and related methods. Optional hits require a reference. Follow nextOffset.")]
     public WorkspaceResult<SdkSearch> Lookup(
         [StringLength(SdkLookup.MaxSymbolLength, MinimumLength = 1)] string symbol,
         string? expectedSnapshot = null,
         [Range(0, int.MaxValue), Description("Zero-based offset. Use nextOffset from the previous page.")] int offset = 0,
-        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6)
+        [Range(1, SdkLookup.MaxLimit), Description("Exact matches per page (1–10).")] int limit = 6, bool detailed = false)
         => Invoke(() => workspace.InspectInputs(expectedSnapshot, SdkLookup.IsPackageInput,
-            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit)));
+            (revision, paths, open) => lookup.Find(revision, paths, open, symbol, offset, limit, detailed)));
 
     [McpServerTool(Name = "trace_post", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Trace an exact POST route template to its atomic process graph, rollback and response rules. Use workspace first for expectedSnapshot. Graph edges are possible paths, not observed execution.")]
@@ -139,6 +146,50 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
     [Description("Compare current exported semantic fingerprints with a retained baseline snapshot. Reports additions, removals and document content changes; metadata-only changes are omitted. Four snapshots are retained. This is not compatibility analysis.")]
     public WorkspaceResult<WorkspaceComparison> Compare(string baselineSnapshot, string expectedSnapshot, int offset = 0, int limit = 20)
         => Invoke(() => workspace.Compare(baselineSnapshot, expectedSnapshot, offset, limit));
+
+    [McpServerTool(Name = "publication", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Inspect live committed PostgreSQL publication state, generation, target, pending queues and capture sources. Omit id for the configured publication. Counts cap at 1000. Supply source table and key (page or foreign key) together to explain current routing and pending work.")]
+    public async Task<Cohesive.Adapters.Postgres.PublicationRuntime> Publication(string? id = null,
+        string? source = null, string? key = null, CancellationToken ct = default)
+    {
+        try { return await PublicationInspection.ReadAsync(id, source, key, ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
+
+    [McpServerTool(Name = "cloning", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Check PostgreSQL CREATEDB, template access and blockers for cloning the configured database for tests. Read only.")]
+    public async Task<ClonePrerequisites> Cloning(CancellationToken ct = default)
+    {
+        try { return await DatabasePerformance.CloningAsync(ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
+
+    [McpServerTool(Name = "performance", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Read cumulative live PostgreSQL table scan counters and index usage for an exported relation. Supply a text column for a generic equality plan without executing the lookup.")]
+    public async Task<DatabasePerformance> Performance(string relation, string? column = null, CancellationToken ct = default)
+    {
+        try { return await DatabasePerformance.ReadAsync(relation, column, ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
+
+    [McpServerTool(Name = "navigate", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Find starter source routes, handlers, relation queries, publication bindings and host registration by keywords or literal route with compact source excerpts. Omit query for inventory.")]
+    public ApplicationPage Navigate(string? query = null, int offset = 0)
+        => Invoke(() => ApplicationNavigation.Read(query, offset));
+
+    [McpServerTool(Name = "database", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Inspect the starting PostgreSQL schema and fixture rows offline. No arguments lists names. Use qualified or unique short relation names for columns, triggers, constraints, indexes or view SQL, or fixture for sample data. No live changes.")]
+    public DatabasePage Database(string? relation = null, string? fixture = null, int offset = 0, string? expectedSnapshot = null)
+        => Invoke(() => DatabaseInspection.Read(relation, fixture, offset, expectedSnapshot));
 
     [McpServerTool(Name = "learn", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Use example for one SDK snippet. Names grouped together are aliases for the same code. Preview a topic or search by query. Use full=true with a topic for the entire runnable guide. Omit all for host guidance.")]
