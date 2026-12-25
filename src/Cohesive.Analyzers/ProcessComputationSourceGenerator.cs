@@ -517,7 +517,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
     readonly record struct SourceReference(string File, int Line);
 
-    sealed class FlowParser
+    sealed partial class FlowParser
     {
         SourceReference SourceLocation(SyntaxNode syntax) =>
             ProcessComputationSourceGenerator.SourceLocation(syntax, semanticModel.Compilation.Options.SourceReferenceResolver);
@@ -589,6 +589,11 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     localFunctions[symbol] = localFunction;
                 }
             }
+
+            if (method.Name == "Execute" && statements.OfType<ForEachStatementSyntax>().Any()
+                && method.ContainingType.GetAttributes().FirstOrDefault(
+                    attr => attr.AttributeClass?.ToDisplayString() == ProcessAttributeName) is { } attribute)
+                return TryParseForEachSequence(attribute, statements, out block);
 
             return TryParse(statements, ImmutableArray<string>.Empty, out block);
         }
@@ -3540,7 +3545,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         }
     }
 
-    sealed class DefinitionEmitter
+    sealed partial class DefinitionEmitter
     {
         SourceReference SourceLocation(SyntaxNode syntax) =>
             ProcessComputationSourceGenerator.SourceLocation(syntax, compilation.Options.SourceReferenceResolver);
@@ -4210,6 +4215,11 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         if (entry is null) return StatementFailure(statement.Syntax, "a scope effect requires a continuation");
                         builderStatements.Add($"{statement.Identity.Variable}_effect({entry});");
                         entry = statement.Identity.Variable;
+                        break;
+                    case ArraySequence sequence:
+                        if (entry is null || !TryEmitArraySequence(sequence, entry))
+                            return false;
+                        entry = sequence.Identity.Variable;
                         break;
                     case ReturnFlow returned:
                         if (!TryEmitValue(returned.Result, resultType, returned.Source, out var returnedValue))
@@ -5863,7 +5873,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 receiptOutputs,
                 patternOutputs,
                 resolvingPureLocals,
-                projectedParameters, present);
+                projectedParameters, present) { Iteration = iteration };
             if (!translator.TryEmit(operation, out var expression, out var failure))
             {
                 return diagnostics.Fail(UnsupportedPureExpression, operation.Syntax.GetLocation(), failure);
@@ -5919,6 +5929,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         readonly IReadOnlyDictionary<IParameterSymbol, IOperation>? projectedParameters;
 
         readonly ImmutableHashSet<ISymbol>? present;
+        public ILocalSymbol? Iteration { get; set; }
 
         public PureExpressionEmitter(
             Compilation compilation,
@@ -6072,6 +6083,13 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     return false;
                 }
                 expression = Select(source, Selector(), operation.Type);
+                return true;
+            }
+
+            if (receiver is ILocalReferenceOperation item && SymbolEqualityComparer.Default.Equals(item.Local, Iteration))
+            {
+                expression = $"new global::Cohesive.Model.CallExpr(global::Cohesive.Model.ExprFunctionNames.ElementAt, [__items, global::Cohesive.Model.Expr.Const(__index), {Selector()}], {ReturnType(operation.Type)})";
+                failure = string.Empty;
                 return true;
             }
 

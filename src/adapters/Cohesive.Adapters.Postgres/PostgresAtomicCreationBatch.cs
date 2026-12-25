@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using Cohesive.Adapters.Sql;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Model.Expressions;
 using Cohesive.Processes.Compilation;
 using Cohesive.Processes.Execution;
 using Cohesive.Processes.IR;
@@ -41,8 +42,7 @@ public sealed partial class PostgresPersistenceRegistration
         bool ValidateCreationKeys => PipelineUpdates || writeMode == PostgresAtomicWriteMode.LockedUpdateAndPrimaryKeyCreations;
 
         static bool InputField(Expr expression) =>
-            expression is FieldExpr field && (field.Binding is null || field.Binding == ProcessBindingIds.Input)
-            && field.Path.Segments.All(segment => segment.Kind == SegmentKind.Field);
+            InputProjection.TryBind(expression, out _);
 
         // Canonical node order is by opaque ID. Start at each direct transition chain's
         // head so a later creation cannot claim the suffix before its predecessor.
@@ -133,6 +133,53 @@ public sealed partial class PostgresPersistenceRegistration
 
     // Each INSERT consumes its predecessor's RETURNING row. A lost identity fence
     // yields an empty source for every successor, even under concurrent creation.
+    // Only preview immutable process input. The index must be a constant in a selected
+    // branch, and the selector may only read the item or fields rooted in that item.
+    readonly record struct InputProjection(FieldPath Path, int? Index, FieldPath Selector)
+    {
+        internal static bool TryBind(Expr expression, out InputProjection projection)
+        {
+            projection = default;
+            int? index = null;
+            FieldPath selector = default;
+            if (expression is CallExpr { Function: ExprFunctionNames.ElementAt,
+                Arguments: [FieldExpr source, ConstantExpr offset, var item] })
+            {
+                if (!offset.Value.TryGetInt32(out int position) || position < 0) return false;
+                if (item is FieldExpr { Binding: null } field
+                    && field.Path.Segments is [{ Kind: SegmentKind.Field, Segment: ExprFieldRoots.CurrentItem }, _, ..]
+                    && FieldsOnly(field.Path))
+                    selector = field.Path;
+                else if (item is not CurrentItemExpr) return false;
+                index = position;
+                expression = source;
+            }
+            if (expression is not FieldExpr root || (root.Binding != ProcessBindingIds.Input && root.Binding != null)
+                || !FieldsOnly(root.Path)) return false;
+            projection = new(root.Path, index, selector);
+            return true;
+        }
+
+        static bool FieldsOnly(FieldPath path)
+        {
+            foreach (var segment in path.Segments)
+                if (segment.Kind != SegmentKind.Field) return false;
+            return true;
+        }
+
+        internal bool TryRead(ObservationValue root, out ObservationValue value)
+        {
+            if (!root.TryGetField(Path, out value)) return false;
+            if (Index is not { } index) return true;
+            if (value.Kind != ObservationValueKind.Array || index >= value.Array.Length) return false;
+            var item = value.Array[index];
+            if (!Selector.Segments.IsDefault)
+                return item.TryGetFieldSegments(Selector.Segments.AsSpan(1..), out value);
+            value = item;
+            return true;
+        }
+    }
+
     readonly record struct Arguments(string Id, PortableValue Input)
     {
         internal (TransitionDecision Decision, EntityObservationSnapshot? Candidate)? Prepared { get; init; }
@@ -141,9 +188,9 @@ public sealed partial class PostgresPersistenceRegistration
             CompiledTransitionPlan plan, CompiledProcessPlan process, out Arguments argument)
         {
             argument = default;
-            if (!root.TryGetField(((FieldExpr)node.Subject).Path, out var key)
+            if (!InputProjection.TryBind(node.Subject, out var subject) || !subject.TryRead(root, out var key)
                 || key.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(key.String)
-                || !root.TryGetField(((FieldExpr)node.Input).Path, out var value)
+                || !InputProjection.TryBind(node.Input, out var data) || !data.TryRead(root, out var value)
                 || value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined)
                 return false;
             var input = PortableValue.Concrete(plan.Definition.Input, value);

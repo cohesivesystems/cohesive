@@ -150,7 +150,7 @@ internal sealed record DebitInput(Stock A, Stock B, Stock C, Stock D, Stock E);
 [Process("shop/group-debit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted)]
 internal sealed partial class DebitGroup : ProcessModel<DebitInput, bool>
 {
-    static readonly Transition<Stock, Stock, bool> Debit = Stocks.Transition<Stock, bool>(
+    internal static readonly Transition<Stock, Stock, bool> Debit = Stocks.Transition<Stock, bool>(
         new("shop/batch-debit"), new("1"), t => t
             .Requires((s, x) => s.Units >= x.Units, (_, _) => false)
             .Set(new("debit"), s => s.Units, (s, x) => s.Units - x.Units)
@@ -163,6 +163,34 @@ internal sealed partial class DebitGroup : ProcessModel<DebitInput, bool>
         await process.Transition(Debit, input.C.Id, input.C);
         await process.Transition(Debit, input.D.Id, input.D);
         await process.Transition(Debit, input.E.Id, input.E);
+        return true;
+    }
+}
+
+internal sealed record StockBasket(Stock[] Lines);
+
+[Process("shop/basket-debit", "1", AtomicIsolation = ProcessIsolation.ReadCommitted, MaxForEachItems = 5)]
+internal sealed partial class DebitBasket : ProcessModel<StockBasket, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, StockBasket input)
+    {
+        foreach (var line in input.Lines)
+            await process.Transition(DebitGroup.Debit, line.Id, line);
+        return true;
+    }
+}
+
+[Process("shop/basket-order", "1", AtomicIsolation = ProcessIsolation.ReadCommitted, MaxForEachItems = 16)]
+internal sealed partial class ReserveBasket : ProcessModel<StockBasket, bool>
+{
+    protected override async ProcessTask<bool> Execute(ProcessContext process, StockBasket input)
+    {
+        foreach (var line in input.Lines)
+            await process.Transition(DebitGroup.Debit, line.Id, line);
+        foreach (var line in input.Lines)
+        {
+            await process.Transition(CreateOrder.Create, line.Id, line);
+        }
         return true;
     }
 }
@@ -329,6 +357,121 @@ internal sealed partial class TryConfirm : ProcessModel<string, bool>
 
 public sealed class PostgresAtomicProcessTests
 {
+    [Fact]
+    public void BoundedBasketBindsOneCanonicalPlanForEveryLength()
+    {
+        using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
+        var model = new DebitBasket();
+        var plan = Storage(db, "stock", "orders").BindAtomic(model.Definition, Scope, model.Dependencies,
+            Allow, PostgresAtomicWriteMode.BatchedIndependentUpdates).Plan;
+        var dispatch = Assert.IsType<MatchProcessNode>(plan.GetNode(plan.Definition.Entry));
+        Assert.IsType<FailProcessNode>(plan.GetNode(dispatch.Fallback!.Next.Target));
+        Assert.Equal(6, dispatch.Cases.Length);
+        HashSet<ExecutionNodeId> occurrences = [];
+        for (int count = 0; count <= 5; count++)
+        {
+            var node = plan.GetNode(dispatch.Cases[count].Next.Target);
+            for (int index = 0; index < count; index++)
+            {
+                var call = Assert.IsType<InvokeTransitionProcessNode>(node);
+                Assert.True(occurrences.Add(call.Id));
+                var argument = Assert.IsType<CallExpr>(call.Input);
+                Assert.Equal(ExprFunctionNames.ElementAt, argument.Function);
+                Assert.Equal(index, Assert.IsType<ConstantExpr>(argument.Arguments[1]).Value.GetInt32());
+                node = plan.GetNode(call.Continuation.Edge.Target);
+            }
+            Assert.IsType<ReturnProcessNode>(node);
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task OneBasketPlanPreservesOrderRejectionAndRollbackAcrossLengths()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "basket_" + Guid.NewGuid().ToString("N");
+        var model = new DebitBasket();
+        var orders = "orders_" + table;
+        var storage = Storage(db, table, orders);
+        var executor = EphemeralProcessExecutor.BindAtomic(storage.BindAtomic(model.Definition, Scope,
+            model.Dependencies, Allow, PostgresAtomicWriteMode.BatchedIndependentUpdates));
+        async Task Execute(string sql)
+        {
+            await using var command = db.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        async Task Check(Stock[] lines, bool success, int operations, string balances)
+        {
+            await Execute($"""
+                TRUNCATE {table};
+                INSERT INTO {table} SELECT id, 'local', 2, 0 FROM unnest(ARRAY['a','b','c','d','e']) AS ids(id)
+                """);
+            var result = await executor.ExecuteAtomicAsync(OperationContext.Create(), Attempt,
+                PortableValue.Concrete(model.Definition.Definition.Input, ObservationValue.FromObject(new StockBasket(lines))),
+                new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                    InteractionVisibilityDemand.ActivationLocal), model.Provenance), TimeSpan.FromSeconds(10));
+            Assert.Equal(success ? ProcessActivationDisposition.Completed : ProcessActivationDisposition.Failed,
+                result.Decision.Disposition);
+            Assert.Null(result.Evidence.InterruptedOperation);
+            Assert.Equal(operations, result.Evidence.CompletedOperations.Count);
+            var trace = result.Decision.ReadTrace();
+            var traced = new HashSet<ExecutionNodeId>();
+            for (int i = 0; i < trace.Count; i++)
+            {
+                Assert.Equal(i, trace[i].Sequence);
+                if (trace[i].Kind == ProcessTraceEventKind.OperationCompleted)
+                    Assert.True(traced.Add(trace[i].Node));
+            }
+            Assert.Equal(operations, traced.Count);
+            if (!success && operations != 0)
+                Assert.Equal("processes.atomic.transitionRejected",
+                    Assert.Single(result.Evidence.CompletedOperations.Values, op => !op.IsSuccessful).Failure?.Code);
+            await using var query = db.CreateCommand($"SELECT string_agg(units::text, '' ORDER BY id) FROM {table}");
+            Assert.Equal(balances, (string)(await query.ExecuteScalarAsync())!);
+        }
+
+        Stock Line(string id, int quantity = 1) => new(id, "local", quantity);
+        try
+        {
+            await Execute($"CREATE TABLE {table}(id text, tenant text, units int, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))");
+            await Execute($"CREATE TABLE {orders}(id text, tenant text, reserved boolean, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id))");
+            await Check([], true, 0, "22222");
+            await Check([Line("d")], true, 1, "22212");
+            await Check([Line("b"), Line("c"), Line("d"), Line("a"), Line("e")], true, 5, "11111");
+            await Check([Line("a"), Line("a")], true, 2, "02222");
+            await Check([Line("a"), Line("b"), Line("c", 3), Line("d"), Line("e")], false, 3, "22222");
+            await Check([Line("b"), Line("a", 3)], false, 2, "22222");
+            await Check([Line("a"), Line("b"), Line("c"), Line("d"), Line("e"), Line("a")], false, 0, "22222");
+
+            var reserve = new ReserveBasket();
+            var writer = EphemeralProcessExecutor.BindAtomic(storage.BindAtomic(reserve.Definition, Scope,
+                reserve.Dependencies, Allow, PostgresAtomicWriteMode.BatchedIndependentUpdates));
+            ValueTask<EphemeralProcessResult> Reserve(params Stock[] items) =>
+                writer.ExecuteAtomicAsync(OperationContext.Create(), Attempt,
+                    PortableValue.Concrete(reserve.Definition.Definition.Input, ObservationValue.FromObject(new StockBasket(items))),
+                    new(Scope, new("correlation"), new(InteractionDurabilityDemand.ActivationLocal,
+                        InteractionVisibilityDemand.ActivationLocal), reserve.Provenance), TimeSpan.FromSeconds(10));
+
+            var placed = await Reserve(Line("c"), Line("a"), Line("b"), Line("e"));
+            Assert.Equal(ProcessActivationDisposition.Completed, placed.Decision.Disposition);
+            Assert.Equal(8, placed.Evidence.CompletedOperations.Count);
+            var conflict = await Reserve(Line("d"), Line("c"));
+            Assert.Equal(ProcessActivationDisposition.Failed, conflict.Decision.Disposition);
+            Assert.Equal(4, conflict.Evidence.CompletedOperations.Count);
+            Assert.Equal("processes.atomic.conflict",
+                Assert.Single(conflict.Evidence.CompletedOperations.Values, op => !op.IsSuccessful).Failure?.Code);
+            await using var verify = db.CreateCommand($"""
+                SELECT (SELECT string_agg(units::text, '' ORDER BY id) FROM {table}) = '11121'
+                   AND (SELECT string_agg(id, '' ORDER BY id) FROM {orders}) = 'abce'
+                """);
+            Assert.True((bool)(await verify.ExecuteScalarAsync())!);
+        }
+        finally
+        {
+            await Execute($"DROP TABLE IF EXISTS {table}, {orders}");
+        }
+    }
+
     internal static CompiledProcessPlan RejectionPlan()
     {
         using var db = NpgsqlDataSource.Create("Host=localhost;Port=1;Database=unreachable");
