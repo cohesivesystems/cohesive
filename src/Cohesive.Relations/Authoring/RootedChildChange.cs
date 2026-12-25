@@ -33,6 +33,11 @@ public sealed partial class RootedRelation<TResult>
             {
                 var branch = children[i];
                 var edge = plan.InputContract.Traversals.Single(t => t.Result == branch.Start);
+                // A local edit cannot refresh downstream memberships or resolve a second operand.
+                if (branch.Slots.Any(slot => slot.Fallback is not null)
+                    || plan.InputContract.Traversals.Any(t => t.From == branch.Start
+                        && t.Input.Direction == RelationshipTraversalDirection.Inverse))
+                    continue;
                 var source = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == edge.ResultShape.GraphId)
                     .Graph.GetShape(edge.ResultShape.ShapeId);
                 var collection = assembly.Collections[i];

@@ -20,6 +20,18 @@ public sealed class InverseChainPageTests
             .Collection(s => s.Parts, parts, p => p.Id, i => i.Id, _ => { })
             .Collection(s => s.Notes, notes, n => n.Id, i => i.Id, _ => { })
             .BuildRelation(new("Notes"));
+        var edits = new RootedPageSources()
+            .Bind<Part>((_, _) => Task.FromResult<Part[]>([]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([new("n", "x")]));
+        var empty = await relation.Differentiate<Job>(new(1, 3, 5)).ApplyAsync(null, new Job("a"), edits);
+        var part = new Part("x", "a");
+        var attached = await empty.Next.ApplyAsync(null, part, edits);
+        Assert.Single(attached.Next.Documents["a"].GetProperty("Notes").Array);
+        var detached = await attached.Next.ApplyAsync(part, null, edits);
+        Assert.Empty(detached.Next.Documents["a"].GetProperty("Notes").Array);
+        var unrelated = await detached.Next.ApplyAsync(new Note("n", "x"), null, edits);
+        Assert.Empty(unrelated.AffectedRoots);
+
         var sources = new RootedPageSources()
             .Bind<Part>((_, _) => Task.FromResult<Part[]>([new("z", "a"), new("x", "a"), new("y", "b")]))
             .Bind<Note>((keys, _) =>

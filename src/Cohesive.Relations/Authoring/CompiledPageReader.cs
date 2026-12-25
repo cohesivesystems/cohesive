@@ -61,7 +61,9 @@ public sealed partial class RootedRelation<TResult>
                 var slot = branch.Slots[i];
                 var destination = Expression.ArrayAccess(slots, Expression.Constant(i));
                 var contract = Expression.Constant(new SlotCheck(slot.Contract));
-                body.Add(Check(slot.Binding, slot.Path, nameof(SnapshotField.Copy), contract, destination));
+                // Missing primary values select the fallback. Only the winner must satisfy the output contract.
+                var primary = slot.Fallback is null ? contract : Expression.Constant(new SlotCheck(slot.Contract, hasFallback: true));
+                body.Add(Check(slot.Binding, slot.Path, nameof(SnapshotField.Copy), primary, destination));
                 if (slot.Fallback is { Binding: { } other } fallback)
                 {
                     var kind = Expression.Property(destination, nameof(ObservationValue.Kind));
@@ -78,15 +80,15 @@ public sealed partial class RootedRelation<TResult>
 
     // Resolve the effective type once per compiled slot. Presence, nullability
     // and constrained values still go through the full contract.
-    internal readonly struct SlotCheck(ValueContract contract)
+    internal readonly struct SlotCheck(ValueContract contract, bool hasFallback = false)
     {
         readonly ScalarTypeKind? scalar = contract is { Constraints: null, Cardinality: FieldCardinality.Single, Type: ScalarTypeRef type }
             ? type.Kind : null;
 
         internal bool Accepts(ObservationValue value) =>
-            scalar is { } kind && value.Kind is not (ObservationValueKind.Null or ObservationValueKind.Undefined)
-                ? ValueContractSemantics.MatchesScalar(kind, value)
-                : contract.IsSatisfiedByConstant(value);
+            value.Kind is ObservationValueKind.Null or ObservationValueKind.Undefined
+                ? hasFallback || contract.IsSatisfiedByConstant(value)
+                : scalar is { } kind ? ValueContractSemantics.MatchesScalar(kind, value) : contract.IsSatisfiedByConstant(value);
     }
 
     sealed class SnapshotField(ObservationLayout layout, string name)

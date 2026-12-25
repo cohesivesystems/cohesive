@@ -688,7 +688,8 @@ public sealed partial class PostgresRootedView<TRoot, TDocument> : IMaterialized
         }
         else
         {
-            if (delivery is not null && before is not null && after is not null && keys.Length == 1)
+            if (delivery is not null && before is not null && after is not null && keys.Length == 1
+                && !relation.SharesLookup(edge.ResultShape))
                 delivery.Edit = relation.AdmitEdit(relation.ChangeRoute<T>(), before, after);
             count = await Refresh(generation, edge.Input.Id.Value, keys, WriteMode.Atomic, ct, delivery);
         }

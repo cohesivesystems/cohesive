@@ -39,6 +39,9 @@ public sealed partial class PostgresRepositoryConformanceTests
             Assert.Equal(new GroupedPair("a", "New", "Left"), await view.GetAsync("a"));
             Assert.Equal(new GroupedPair("b", "New", "New"), await view.GetAsync("b"));
             Assert.Equal(new GroupedPair("c", "Left", "New"), await view.GetAsync("c"));
+            await Execute($"update {schema}.lefts set name='Updated' where id='x'");
+            Assert.Equal(3, await view.ApplyOrderedAsync(new LeftRow("x", "New"), new LeftRow("x", "Updated")));
+            Assert.Equal(new GroupedPair("b", "Updated", "Updated"), await view.GetAsync("b"));
         }
         finally
         {
