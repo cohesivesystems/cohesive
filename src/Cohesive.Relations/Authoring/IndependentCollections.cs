@@ -163,7 +163,7 @@ public sealed partial class RootedRelation<TResult>
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
-        // and unsupported shapes go through canonical acquisition and gap analysis.
+        // still go through canonical acquisition and gap analysis.
         internal TResult[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
             int limit, CancellationToken token, TypedPlan? typed, RootedRelation<TResult> relation,
             ProjectionCache? prior, ProjectionCache? next, Action<ObservationValue>? captureSingle)
@@ -268,12 +268,9 @@ public sealed partial class RootedRelation<TResult>
                 bound[branch.Start] = source;
                 foreach (var edge in branch.Lookups)
                 {
-                    // Only optional left edges reach this reader. Reset every slot on a gap
-                    // so a missing intermediate cannot carry a previous sibling's fields.
                     var from = bound[edge.From];
                     var key = from.Kind == ObservationValueKind.Null ? null : Reference(from, edge);
-                    bound[edge.Result] = targets[edge.Result].TryResolve(key, out var target)
-                        ? target : ObservationValue.Null;
+                    bound[edge.Result] = targets[edge.Result].ResolveOptional(key);
                 }
                 for (var i = 0; i < branch.Slots.Count; i++)
                 {
