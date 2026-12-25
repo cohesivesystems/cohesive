@@ -2,24 +2,29 @@ import Cohesive.Portable.IR
 import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
 
-namespace Cohesive.Portable
+namespace Cohesive.Entity
+open Cohesive.Portable
 open Lean
 open scoped Cohesive.ExpressionSyntax
 
-/-- Declare a versioned point read. Each output name selects one direct field
-of the entity. Its contract is inferred from the resolved path. -/
-syntax &"query" term:max str num "{" &"select" "{" (ident ":=" ident ","?)+ "}" "}" : term
-macro_rules
-  | `(query $root:term $id:str $rev:num { select { $[$names:ident := $paths:ident]* } }) => do
-    Schema.checkFieldNames names
-    -- The entity fixes the input of every path%. Each cons infers its contract
-    -- from that path, so the complete projection determines the result shape.
-    let mut project ← `(Projection.nil)
-    for (name, path) in (names.zip paths).reverse do
-      let [`entity, field] := path.getId.eraseMacroScopes.components
-        | Macro.throwErrorAt path "expected a direct entity.field selection"
-      let p := mkIdentFrom path field
-      project ← `(Projection.cons (name := $(quote (Schema.label name))) (path% $p) $project)
-    `(IR.PointRead.mk (root := $root) $id $rev _ $project (by decide) (by decide))
+/-- A named output. Both comma-separated and multiline projections are valid. -/
+declare_syntax_cat pointField
+/-- The expression can reference any field on the source entity. -/
+syntax ident ":=" cohesiveExpr ","? : pointField
 
-end Cohesive.Portable
+/-- Declare a versioned point read. Infer the result contract from
+typed expressions over one snapshot of the entity. -/
+scoped macro "query" root:term:max id:str rev:num "{" &"select" "{" items:pointField+ "}" "}" : term => do
+  let pairs ← items.mapM fun item => do
+    match item with
+    | `(pointField| $name:ident := $value:cohesiveExpr)
+    | `(pointField| $name:ident := $value:cohesiveExpr,) => pure (name, value)
+    | _ => Macro.throwUnsupported
+  Schema.checkFieldNames (pairs.map Prod.fst)
+  let mut project ← `(Projection.nil)
+  for (name, value) in pairs.reverse do
+    let e ← ExpressionSyntax.lower "entity" none value
+    project ← `(Projection.cons (name := $(quote (Schema.label name))) $e $project)
+  `(IR.PointRead.mk (root := $root) $id $rev _ $project (by decide) (by decide))
+
+end Cohesive.Entity

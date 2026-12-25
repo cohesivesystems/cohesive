@@ -74,7 +74,15 @@ sealed record CosmosObservationContainerDocument(
     string? ETag = null,
     [property: JsonPropertyName("entityConcurrencyToken")]
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? EntityConcurrencyToken = null)
+    string? EntityConcurrencyToken = null,
+    [property: JsonPropertyName("auditLayout"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? AuditLayout = null,
+    [property: JsonPropertyName("auditPosition"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    long? AuditPosition = null,
+    [property: JsonPropertyName("auditAction"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Cohesive.Storage.AuditAttribution? AuditAction = null,
+    [property: JsonPropertyName("recoveryPosition"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    long? RecoveryPosition = null)
 {
     internal const string PartitionField = "partitionKey";
     internal const string PartitionPath = "/" + PartitionField;

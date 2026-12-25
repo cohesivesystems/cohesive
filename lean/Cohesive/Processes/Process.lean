@@ -5,11 +5,15 @@ namespace Cohesive
 
 /-- Finite sequential processes over one entity and one immutable relation snapshot.
 The invocation input is forwarded to each transition. -/
-inductive Process (s c db : Shape) (e o : Contract) where
+inductive Process (s c db : Shape) (e : Events) (o : Contract) where
+  /-- Append the accepted call's events before those of its continuation.
+  Rejected calls follow the other continuation without adding events. -/
   | invoke : Transition s c e k → Process s c db e o → Process s c db e o →
       Process s c db e o
+  /-- Branch on existence in the process's fixed relation snapshot. -/
   | existsRow : Query db q → Expr q c flag → Process s c db e o →
       Process s c db e o → Process s c db e o
+  /-- Finish with the current candidate and the computed outcome. -/
   | ret : Expr s c o → Process s c db e o
 
 /-- A rejection takes the failure edge without changing state or emitting.

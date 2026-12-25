@@ -50,8 +50,8 @@ public sealed partial class RelationQueryExpressionAuthoring
         return Lower(value.Body);
     }
 
-    internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
-        RelationQueryExpressionValueBinding<T> binding, Expression<Func<T, TValue>> value) where T : notnull
+    internal Expr ResultValue<T>(RelationQueryNodeHandle<LogicalQueryNode> node,
+        RelationQueryExpressionValueBinding<T> binding, LambdaExpression value) where T : notnull
     {
         RequireBindingVisible(node, binding, nameof(binding));
         return lowerer.LowerValue(value, [binding], "nested-result/field").RequireValue().Value;
@@ -193,6 +193,10 @@ public sealed partial class NestedQueryResultBuilder<TResult> where TResult : cl
         fields.Add(new(AddSlot(first, second, value), path));
         return this;
     }
+
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(AddSlot(source, value), shape.ResolveMemberPath([target])));
 
     /// <summary>Declares distinct child objects ordered by ordinal identity; absent identities produce an empty collection.</summary>
     /// <typeparam name="TChild">Child result POCO.</typeparam>
@@ -347,13 +351,13 @@ public sealed partial class NestedQueryResultBuilder<TResult> where TResult : cl
         return (graph, projected, rows, assembly);
     }
 
-    internal FieldPath AddSlot<TSource, TValue>(IRelationQueryBinding<TSource> source,
-        Expression<Func<TSource, TValue>> value) where TSource : notnull
+    internal FieldPath AddSlot<TSource>(IRelationQueryBinding<TSource> source,
+        LambdaExpression value) where TSource : notnull
     {
         RequireMutable();
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(value);
-        return AddSlot<TValue>(author.ResultValue(input!.Value, source.Binding, value));
+        return AddSlot(value.ReturnType, author.ResultValue(input!.Value, source.Binding, value));
     }
 
     internal FieldPath AddSlot<A, B, V>(IRelationQueryBinding<A> first,
@@ -446,6 +450,10 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
         fields.Add(new(owner.AddSlot(first, second, value), path));
         return this;
     }
+
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(owner.AddSlot(source, value), shape.ResolveMemberPath([target])));
 
     /// <summary>Maps a child field from a visible source expression.</summary>
     /// <typeparam name="TSource">Visible source type.</typeparam>

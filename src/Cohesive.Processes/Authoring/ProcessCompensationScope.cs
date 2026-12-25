@@ -34,6 +34,12 @@ public sealed partial class ProcessCompensationScope<TResult>
         TRequest input, TResult onRefused, ExecutionNodeId? id = null) where TForward : notnull =>
         throw ProcessContext.SyntaxOnly();
 
+    /// <summary>End the cancellation window before sending the final request. Refusal still unwinds
+    /// earlier receipts. Only expose cancellation through a host that checks the outstanding wait.</summary>
+    public ProcessTask Finish<TRequest, TForward>(RequestProtocol<TRequest, TForward> protocol,
+        TRequest input, TResult onRefused, ExecutionNodeId? id = null) where TForward : notnull =>
+        throw ProcessContext.SyntaxOnly();
+
     /// <summary>Transfer a child's committed receipts to its parent, or end recovery ownership
     /// at the root. This declaration does not commit a database transaction.</summary>
     public ProcessTask Complete() => throw ProcessContext.SyntaxOnly();
@@ -149,6 +155,14 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         {
             if (cancelled != null)
                 throw new InvalidOperationException("Every cancellable effect must have a correction.");
+            return Finish(id, protocol, input, onRefused);
+        }
+
+        /// <summary>Emit a final request without a cancellation route, retaining refusal recovery.</summary>
+        public Action<ExecutionNodeId> Finish<TRequest, TForward>(ExecutionNodeId id,
+            RequestProtocol<TRequest, TForward> protocol, ProcessValue<TRequest> input, ProcessValue<TResult> onRefused)
+            where TForward : notnull
+        {
             Validate(protocol);
             var refused = NodeFor(id, "refused");
             builder.Fail(refused, onRefused);

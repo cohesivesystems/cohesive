@@ -5,20 +5,40 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+// Shared ceiling for complete, in-memory relational snapshots.
+#[cfg(feature = "databases")]
+pub(crate) const SNAPSHOT_ROWS: usize = 20_000;
+
+pub(crate) mod connection;
+#[cfg(feature = "databases")]
+pub(crate) mod conversation;
+#[cfg(feature = "databases")]
+mod encoding;
+#[cfg(feature = "databases")]
+mod execution;
 mod http;
 #[cfg(unix)]
 mod journal;
+#[cfg(feature = "mongodb")]
+mod mongo;
+#[cfg(feature = "databases")]
+pub(crate) mod pages;
+#[cfg(feature = "databases")]
+pub(crate) mod postgres;
+#[cfg(feature = "databases")]
+pub(crate) mod publication;
+mod queries;
 mod runtime;
+#[cfg(all(unix, feature = "databases"))]
+pub mod scheduled;
+pub(crate) mod storage;
+#[cfg(feature = "databases")]
+pub(crate) mod subscription;
 pub use runtime::Runtime;
 
 // The publication lease protects the whole request. Hold the index only to
 // insert or clone a row handle, releasing it before waiting for a row lock.
 // Exclusive publication can inspect every row without competing requests.
-struct Live {
-    plan: Plan,
-    index: Repository,
-}
-
 struct Index {
     rows: BTreeMap<(String, String), Arc<RwLock<Row>>>,
     last_id: u64,
@@ -59,40 +79,6 @@ impl Repository {
                 return Ok(id);
             }
         }
-    }
-}
-
-/// A running application backed by process-local, single-key transactions.
-///
-/// Clones share one revision and repository. Requests hold a shared publication
-/// lease through response construction. Point reads share the row lock while
-/// commands take it exclusively. Restarting loses all changes.
-#[derive(Clone)]
-pub struct Host(Arc<RwLock<Live>>);
-
-impl Host {
-    /// Create a fresh repository from the admitted seeds in `plan`.
-    /// Use [`Self::publish`] to change rules while retaining the current rows.
-    pub fn new(plan: Plan) -> Self {
-        let index = Repository::new(&plan);
-        Self(Arc::new(RwLock::new(Live { plan, index })))
-    }
-
-    /// Wait for current requests, validate every retained row and swap the plan.
-    ///
-    /// New requests see either the old revision or the complete replacement.
-    /// A successful swap preserves current state, even for rows changed since startup.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a poisoned lock, incompatible entity or state contracts,
-    /// changed seeds, or a retained row that violates the new safety checks.
-    /// A failed check leaves the installed plan and rows unchanged.
-    pub fn publish(&self, plan: Plan) -> Result<(), String> {
-        let mut live = self.0.write().map_err(|_| "repository unavailable")?;
-        live.index.validate(&live.plan, &plan)?;
-        live.plan = plan;
-        Ok(())
     }
 }
 

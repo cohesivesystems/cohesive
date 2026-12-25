@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cohesive.Execution;
@@ -9,6 +10,49 @@ public sealed class InteractionEnvelopeTests
 {
     static readonly ValueContract StringContract = new(new ScalarTypeRef(ScalarTypeKind.String));
     static readonly ValueContract Int64Contract = new(new ScalarTypeRef(ScalarTypeKind.Int64));
+
+    [Fact]
+    public void Fingerprinting_SharesOnlyWireMetadataAcrossRequests()
+    {
+        var reference = Reference(ContractFixture.Create().Request);
+        var context = Context("emission/request/1", ProcessOrigin());
+        RequestEnvelope Request(string text) => new(
+            InteractionEnvelope.CurrentSchemaVersion, context, new(reference), StringValue(text), ProcessTarget());
+        var first = Request("priority <&> 🚚");
+        var second = Request("changed");
+        var bytes = InteractionEnvelopeJsonSerializer.GetCanonicalBytes(first, out var expected);
+        var other = InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(second);
+        Assert.NotEqual(expected, other);
+
+        // Caller-owned arrays and options must never become shared state.
+        bytes[0] ^= 1;
+        InteractionEnvelopeJsonSerializer.CreateOptions().Converters.Clear();
+        Parallel.For(0, 64, i =>
+        {
+            var envelope = i % 2 == 0 ? first : second;
+            Assert.Equal(i % 2 == 0 ? expected : other,
+                InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(envelope));
+        });
+        Assert.NotEqual(bytes[0], InteractionEnvelopeJsonSerializer.GetCanonicalBytes(first)[0]);
+        Assert.Throws<ArgumentNullException>(() => InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(null!));
+    }
+
+    [Fact]
+    public void Fingerprinting_WarmRequestsDoNotRebuildContractMetadata()
+    {
+        var request = new RequestEnvelope(
+            InteractionEnvelope.CurrentSchemaVersion, Context("emission/request/1", ProcessOrigin()),
+            new(Reference(ContractFixture.Create().Request)), StringValue("approve"), ProcessTarget());
+        var expected = InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(request);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 16; i++)
+            _ = InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(request);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(expected, InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(request));
+        // Leave headroom for pooled buffers while excluding per-call contract construction.
+        Assert.InRange(allocated, 0, 512 * 1024);
+    }
 
     [Fact]
     public void AllEnvelopeKinds_RoundTripTheStrictWireAndValidateAgainstExactContracts()
@@ -66,9 +110,13 @@ public sealed class InteractionEnvelopeTests
             Assert.Equal(envelope.Context.Ordering, restored.Context.Ordering);
             Assert.Equal(envelope.Context.Delivery, restored.Context.Delivery);
             Assert.Equal(envelope.Context.Provenance, restored.Context.Provenance);
-            Assert.Equal(
-                InteractionEnvelopeJsonSerializer.GetCanonicalBytes(envelope),
-                InteractionEnvelopeJsonSerializer.GetCanonicalBytes(restored));
+            var expected = StrictDocumentJson.GetCanonicalBytes<InteractionEnvelope>(
+                envelope, InteractionEnvelopeJsonSerializer.CreateOptions());
+            var expectedFingerprint = $"sha256-v1:{Convert.ToHexStringLower(SHA256.HashData(expected))}";
+            Assert.Equal(expected, InteractionEnvelopeJsonSerializer.GetCanonicalBytes(envelope, out var fingerprint));
+            Assert.Equal(expected, InteractionEnvelopeJsonSerializer.GetCanonicalBytes(restored));
+            Assert.Equal(expectedFingerprint, fingerprint.Value);
+            Assert.Equal(fingerprint, InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(restored));
             using var parsed = JsonDocument.Parse(json);
             Assert.Equal(
                 ExpectedDiscriminator(envelope),

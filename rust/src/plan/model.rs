@@ -3,22 +3,16 @@ use super::Check;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Kind {
-    Flag,
-    Integer,
-    Text,
-    Enum(String),
-    Collection(Box<Shape>),
-}
+// The generated codec owns field order and variant tags. Admission and
+// execution still resolve names and enforce the portable profile here.
+pub(crate) use super::codec::{EnumSchema, Kind, Shape, Target};
 
-#[derive(Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct EnumSchema {
-    pub(super) id: String,
-    pub(super) revision: u64,
-    pub(super) cases: Vec<(String, String)>,
+/// Lean fields ending in `?` use omission for absence. When present, the
+/// member must decode as the payload itself, so explicit null is invalid.
+pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
 }
 
 impl EnumSchema {
@@ -45,6 +39,10 @@ pub(super) fn catalog(version: u32, schemas: Vec<EnumSchema>) -> Check<Catalog> 
         }
         _ => return Err(format!("unsupported IR version {version}")),
     }
+    enum_catalog(schemas)
+}
+
+pub(super) fn enum_catalog(schemas: Vec<EnumSchema>) -> Check<Catalog> {
     let mut enums = Catalog::new();
     for schema in schemas {
         let id = &schema.id;
@@ -67,7 +65,7 @@ pub(super) fn catalog(version: u32, schemas: Vec<EnumSchema>) -> Check<Catalog> 
     Ok(enums)
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Value {
     Flag(bool),
@@ -75,6 +73,10 @@ pub(crate) enum Value {
     Text(String),
     #[serde(skip)]
     Records(Vec<Row>),
+    #[serde(skip)]
+    Object(Row),
+    #[serde(skip)]
+    Absent,
     #[serde(skip)]
     Invalid, // Only used during structural validation, never in an admitted row.
 }
@@ -92,22 +94,46 @@ impl Value {
 pub(crate) type Object = serde_json::Map<String, serde_json::Value>;
 /// Positional values owned by one shape. Never carry slot numbers across revisions.
 pub(crate) type Row = Vec<Value>;
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct Shape(pub(super) Vec<(String, Kind)>);
+
+/// Shape capabilities are local to the boundary admitting the layout.
+#[derive(Clone, Copy)]
+pub(super) enum Layout {
+    Flat,
+    Command,
+    #[cfg(feature = "databases")]
+    Import,
+}
+
 impl Shape {
     pub(super) fn validate(&self, enums: &Catalog, allow_lists: bool) -> Check<()> {
+        self.check_layout(
+            enums,
+            if allow_lists {
+                Layout::Command
+            } else {
+                Layout::Flat
+            },
+        )
+    }
+
+    pub(super) fn check_layout(&self, enums: &Catalog, layout: Layout) -> Check<()> {
         for (i, (name, kind)) in self.0.iter().enumerate() {
             if let Kind::Enum(id) = kind
                 && !enums.contains_key(id)
             {
                 return Err(format!("{name}: unknown enum '{id}'"));
             }
-            if let Kind::Collection(item) = kind {
-                if !allow_lists {
+            match (kind, layout) {
+                (Kind::Collection(item), Layout::Command) => item.validate(enums, false)?,
+                (Kind::Collection(_), _) => {
                     return Err(format!("{name}: collection outside root command (v3+)"));
                 }
-                item.validate(enums, false)?;
+                #[cfg(feature = "databases")]
+                (Kind::Object(child), Layout::Import) => child.check_layout(enums, layout)?,
+                (Kind::Object(_) | Kind::Optional(_), _) => {
+                    return Err(format!("{name}: unexpected record"));
+                }
+                _ => {}
             }
             if name.is_empty() || self.0[..i].iter().any(|(n, _)| n == name) {
                 return Err(format!("empty or duplicate field '{name}'"));
@@ -142,5 +168,33 @@ pub(super) fn expect(actual: Kind, expected: Kind) -> Check<()> {
         Ok(())
     } else {
         Err(format!("expected {expected:?}, got {actual:?}"))
+    }
+}
+
+#[cfg(feature = "databases")]
+impl Target {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+pub(super) fn check_target(target: &Target) -> Check<()> {
+    if target.id.is_empty() || !(1..(1 << 53)).contains(&target.revision) {
+        return Err(format!(
+            "invalid identity '{}@{}'",
+            target.id, target.revision
+        ));
+    }
+    Ok(())
+}
+
+impl Kind {
+    pub(super) fn scalar(&self) -> Check<()> {
+        match self {
+            Self::Object(_) | Self::Optional(_) | Self::Collection(_) => {
+                Err("expected scalar".into())
+            }
+            _ => Ok(()),
+        }
     }
 }

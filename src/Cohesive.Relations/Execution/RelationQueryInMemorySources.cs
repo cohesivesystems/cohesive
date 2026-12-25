@@ -88,6 +88,34 @@ public sealed class RelationQueryInMemorySources
 
     HashSet<string>? pageIdentities;
     internal bool CompactSnapshots { get; init; }
+
+    static string Owner(ObservationValue value, FieldPath path)
+    {
+        if (!value.TryGetField(path, out var owner)
+            || owner.Kind != ObservationValueKind.String || string.IsNullOrWhiteSpace(owner.String))
+            throw new ArgumentException($"An inverse change requires its owner key at '{path}'.", "row");
+        return owner.String;
+    }
+
+    string Identity(ObservationValue value, MemoryInput input)
+    {
+        var field = DefaultIdentityField(input);
+        value.TryGetProperty(field, out var key);
+        return RelationQueryEvaluationBuilder.RequireRootIdentity(key, field);
+    }
+
+    internal (string Key, string Id, ObservationValue Value) AdmitTraversal<T>(RootedChangeRoute route, T row) where T : class
+    {
+        var input = FindInput(route.Shape, false, nameof(row));
+        var value = RootedInputAdmission<T>.PrepareValue(GetGraphShape(input))(row);
+        var id = Identity(value, input);
+        return (route.Direction == RelationshipTraversalDirection.Inverse ? Owner(value, route.Key) : id, id, value);
+    }
+
+    // Preserve the ordinary placement and canonical fallback, including when no keys were fetched.
+    internal void SetAdmittedTraversal(RelationQueryInputId input,
+        ImmutableArray<(string Id, ObservationValue Value)> rows) => sources[input] = new(new AdmittedRows(rows), null);
+
     internal bool UsesDefaultPlacement => !explicitPlacement;
     internal ImmutableArray<(string Id, ObservationValue Value)> Snapshot(RelationQueryInputId input) => sources[input].EvidenceRows();
     internal AdmittedRows PageRows(RelationQueryInputId input) => sources[input].PageRows;

@@ -11,6 +11,29 @@ public sealed class ServiceDefinitionTests
         new("sha256", "test/v1", new string('a', 64)));
 
     [Fact]
+    public void AtomicPostRoundTripsAndFingerprintsItsResponsePolicy()
+    {
+        ServiceAtomicPostOperation Post(string code, params string[] projected) =>
+            new("cancel", Reference("cancel-order"),
+                new(ProcessExecutionLifetime.Ephemeral, ServiceProcessCompletion.Terminal, TimeSpan.FromSeconds(5)),
+                "/orders/{id}", "Missing", "Conflict", code, "balance", [.. projected], [409, 200], [new("write")]);
+        ExecutionDefinitionDocument Document(ServiceOperation post) =>
+            ServiceDefinitionDocuments.Create(new("orders"), new("1"), new([post]),
+                new(new("tests"), new("tests/services"), DocumentOrigin.Generated));
+        var post = Post("Refused", "Replay", "Done");
+        var document = Document(post);
+        Assert.Equal(document.Reference, Document(Post("Refused", "Done", "Replay")).Reference);
+        Assert.NotEqual(document.Reference, Document(Post("Locked", "Done", "Replay")).Reference);
+        Assert.Throws<ArgumentException>(() => Post("Refused", "Missing"));
+        var json = ExecutionDefinitionJsonSerializer.Serialize(document);
+        Assert.True(ExecutionDefinitionJsonSerializer.TryDeserialize(json, out var restored).IsValid);
+        var validation = ServiceDefinitionDocuments.ValidateAndProject(restored!, out var service);
+        Assert.True(validation.IsValid, string.Join(", ", validation.Diagnostics.Select(d => d.Message)));
+        Assert.Equal(post, Assert.Single(service!.Operations));
+        Assert.Equal(post.Process, Assert.Single(service.GetDefinitionDependencies()));
+    }
+
+    [Fact]
     public void OneServiceRoundTripsExactTransitionQueryAndProcessAuthorities()
     {
         var transition = new ServiceTransitionOperation("revise", new(new("notes"), new("note")),

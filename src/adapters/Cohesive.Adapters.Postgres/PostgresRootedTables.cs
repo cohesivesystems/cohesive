@@ -65,6 +65,21 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
     readonly Dictionary<Type, TableRead> tables = [];
     bool built;
     bool grouped;
+    RootedChangeSource? changeSource;
+
+    /// <summary>Declare how changes arrive across all bound inputs before opening the view.</summary>
+    /// <param name="source">Invalidations or a complete source-ordered stream.</param>
+    /// <returns>This builder.</returns>
+    /// <exception cref="InvalidOperationException">Already declared or opened.</exception>
+    /// <exception cref="ArgumentNullException">No source was supplied.</exception>
+    public PostgresRootedTables<TRoot> ChangesFrom(RootedChangeSource source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (built || changeSource is not null)
+            throw new InvalidOperationException("Declare the change source once before opening the view.");
+        changeSource = source;
+        return this;
+    }
 
     /// <summary>Use one indexed dependency set per root. All views sharing the storage schema
     /// must use this layout. Existing stores require an explicit offline migration.</summary>
@@ -190,6 +205,7 @@ public sealed partial class PostgresRootedTables<TRoot> where TRoot : class
         var view = new PostgresRootedView<TRoot, TDocument>(sql, name, relation, sources, table, key,
             reader.Map, documentId, limits, schema, storageSchema, operatorDataSource: operatorDataSource)
         {
+            ChangeSource = changeSource ?? RootedChangeSource.Invalidations,
             GroupDependenciesByRoot = grouped,
             Composition = composition,
             SourceStorage = (CompileSourceQueries(relation, reader.Fields), separateDocuments)

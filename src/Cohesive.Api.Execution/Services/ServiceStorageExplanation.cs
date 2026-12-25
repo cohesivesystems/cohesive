@@ -27,6 +27,9 @@ public sealed class ServiceEndpointOperation
     public ExecutionDefinitionDocument Declaration { get; }
     /// <summary>Original selected operation, including its lifetime, completion and authorization requirements.</summary>
     public ServiceOperation Operation { get; }
+    /// <summary>The actual atomic subject process supplied to this endpoint, when available.</summary>
+    public ExecutionDefinitionDocument? ProcessDocument => CommandModel?.Document;
+    internal IAtomicCommandModel? CommandModel { get; init; }
 }
 
 /// <summary>Payload-free query ownership and admitted consistency, projected from successful offline preparation.</summary>

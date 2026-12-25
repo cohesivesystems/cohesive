@@ -11,6 +11,8 @@ using Microsoft.Extensions.Logging;
 namespace Cohesive.Adapters.AspNet.Services;
 
 /// <summary>Prepares model-owned storage and API bindings from the application's existing DI container.</summary>
+/// <remarks>For required PostgreSQL rows, pair initialForPartition on the mapping with
+/// AddPostgresPartition(key) on the host owning the persistence registration.</remarks>
 public static class ServiceApiDependencyInjection
 {
     /// <summary>Collects API binding and storage models exposed by public properties on the activated root.</summary>
@@ -106,11 +108,18 @@ public static class ServiceApiDependencyInjection
     /// <param name="routes">Native route builder with the final host provider.</param>
     /// <param name="cancellationToken">Cancels the initial preparation. Failures are retained for this host; rebuild to retry.</param>
     /// <returns>The original route builder after complete mapping.</returns>
-    public static async Task<IEndpointRouteBuilder> MapServicesAsync<TBindings>(this IEndpointRouteBuilder routes,
-        CancellationToken cancellationToken = default) where TBindings : ApiBindingModel
+    public static Task<IEndpointRouteBuilder> MapServicesAsync<TBindings>(this IEndpointRouteBuilder routes,
+        CancellationToken cancellationToken = default) where TBindings : ApiBindingModel =>
+        MapServicesCore<TBindings>(routes, preflight: false, cancellationToken);
+
+    internal static async Task<IEndpointRouteBuilder> MapServicesCore<TBindings>(IEndpointRouteBuilder routes,
+        bool preflight, CancellationToken cancellationToken) where TBindings : ApiBindingModel
     {
         ArgumentNullException.ThrowIfNull(routes);
-        var runtime = routes.ServiceProvider.GetRequiredService<ServiceApiRuntime<TBindings>>();
+        var runtime = routes.ServiceProvider.GetService<ServiceApiRuntime<TBindings>>()
+            ?? throw new MissingRegistration(typeof(TBindings));
+        if (preflight)
+            runtime.ValidateRejectionHandling();
         routes.MapServices(await runtime.PrepareAsync(cancellationToken).ConfigureAwait(false));
         runtime.MarkMapped();
         return routes;
@@ -124,6 +133,12 @@ internal sealed class ServiceApiRuntime<TBindings>(IServiceProvider provider, TB
 internal class ServiceApiRuntime(IServiceProvider provider, IReadOnlyList<ApiBindingModel> bindings,
     Func<IServiceProvider, CancellationToken, ValueTask<IServicePersistence>> prepareStorage, string mappingMethod = "MapServicesAsync") : IHostedService, IAsyncDisposable
 {
+    internal void ValidateRejectionHandling()
+    {
+        foreach (var binding in bindings)
+            binding.Plan.ValidateRejectionHandling();
+    }
+
     readonly object gate = new();
     readonly ServiceProcessLifetime lifetime = new(provider.GetRequiredService<ILoggerFactory>(), provider.GetService<IDurableServiceProcessProvider>());
     Task<ServiceApiBindings>? preparation;

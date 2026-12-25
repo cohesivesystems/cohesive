@@ -170,6 +170,51 @@ public sealed class EntityTransitionClientTests
         Assert.Equal(count, authorizations);
     }
 
+    [Fact]
+    public async Task Duplicate_that_reads_the_winners_state_after_a_receipt_miss_replays_only_exact_input()
+    {
+        var context = OperationContext.Create();
+        var inner = Repository();
+        await inner.Upsert(context, RunControlFixture.Write(RunControlFixture.Initial()));
+        var winner = await Bind(inner).ExecuteAsync(RunControlFixture.Start, "run/1", new StartRun(0), new("same"), context);
+        Assert.Equal(EntityTransitionOperationDisposition.Committed, winner.Operation!.Disposition);
+        // Simulate a first lookup immediately before the winner committed, then read the updated subject.
+        var duplicate = Bind(new ObservedRepository(inner) { MissFirstLookup = true });
+        var raced = await duplicate.ExecuteAsync(RunControlFixture.Start, "run/1", new StartRun(0), new("same"), context);
+        Assert.Equal(EntityTransitionOperationDisposition.Replayed, raced.Operation!.Disposition);
+        Assert.Same(winner.Receipt, raced.Receipt);
+        var changed = Bind(new ObservedRepository(inner) { MissFirstLookup = true });
+        var conflict = await changed.ExecuteAsync(RunControlFixture.Start, "run/1", new StartRun(1), new("same"), context);
+        Assert.Equal(EntityTransitionOperationDisposition.IdentityConflict, conflict.Operation!.Disposition);
+    }
+
+    [Fact]
+    public async Task Prior_revision_replay_requires_explicit_reference_fresh_permission_and_exact_input()
+    {
+        var repository = Repository();
+        var context = OperationContext.Create();
+        await repository.Upsert(context, RunControlFixture.Write(RunControlFixture.Initial()));
+        EntityCommand<RunControl, MutableCommand, string> Command(string revision) => new(RunControlFixture.Entity, Revision(revision), []);
+        var first = Command("1");
+        var original = new PreparedEntityCommand<RunControl, MutableCommand, string>(first, repository, Authority,
+            static (_, _) => ValueTask.FromResult(true));
+        var input = new MutableCommand { Attempt = 1 };
+        var applied = await original.ExecuteAsync("run/1", input, "same", context);
+        Assert.NotNull(applied.Receipt);
+        var allowOld = false;
+        var next = new PreparedEntityCommand<RunControl, MutableCommand, string>(Command("2"), repository, Authority,
+            (_, request) => ValueTask.FromResult(allowOld || request.Transition != first.Transition.Reference),
+            replayFrom: first.Transition.Reference);
+        Assert.Equal(EntityTransitionOperationDisposition.IdentityConflict,
+            (await next.ExecuteAsync("run/1", input, "same", context)).Operation!.Disposition);
+        allowOld = true;
+        Assert.Same(applied.Receipt, (await next.ExecuteAsync("run/1", input, "same", context)).Receipt);
+        input.Attempt = 2;
+        Assert.Equal(EntityTransitionOperationDisposition.IdentityConflict,
+            (await next.ExecuteAsync("run/1", input, "same", context)).Operation!.Disposition);
+        Assert.Equal(Revision("2").Reference, (await next.ExecuteAsync("run/1", input, "new", context)).Receipt!.Request.Transition);
+    }
+
     static Transition<RunControl, MutableCommand, string> Revision(string revision) =>
         TransitionAuthoring.Create<RunControl, MutableCommand, string>(RunControlFixture.Entity.Shape,
             new("typed/update"), new(revision), author => author
@@ -181,6 +226,7 @@ public sealed class EntityTransitionClientTests
     sealed class ObservedRepository(InMemoryEntityOutboxRepository inner) : IEntityTransitionOperationRepository
     {
         int definitionReads;
+        public bool MissFirstLookup { get; init; }
         public int DefinitionReads => definitionReads;
         public int Reads { get; private set; }
         public bool AtomicReceipts { get; set; } = true;
@@ -192,7 +238,11 @@ public sealed class EntityTransitionClientTests
         { Reads++; return inner.TryGet(context, id, options); }
         public Task<EntitySnapshot> Upsert(OperationContext context, EntityWriteRequest write) => inner.Upsert(context, write);
         public Task<EntityTransitionOperationResult> TryGetTransitionOperation(OperationContext context, EntityTransitionOperationRequest request)
-        { Reads++; return inner.TryGetTransitionOperation(context, request); }
+        {
+            Reads++;
+            if (MissFirstLookup && Reads == 1) return Task.FromResult(EntityTransitionOperationResult.NotFound());
+            return inner.TryGetTransitionOperation(context, request);
+        }
         public Task<EntityTransitionOperationResult> TryGetCreationTransitionOperation(OperationContext context, EntityTransitionOperationRequest request)
         { Reads++; return inner.TryGetCreationTransitionOperation(context, request); }
         public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit) => inner.CommitTransitionOperation(context, commit);

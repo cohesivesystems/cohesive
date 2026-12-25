@@ -15,6 +15,7 @@ public sealed partial class ProcessBuilder<TInput, TResult>
     /// <param name="subject">Typed aggregate-subject expression.</param>
     /// <param name="input">Typed Transition input expression.</param>
     /// <param name="continuation">Continuation selected after the Transition outcome is available.</param>
+    /// <param name="returnRejection">Continue with a typed rejection outcome inside an atomic root.</param>
     /// <param name="sourceFile">Compiler-supplied source file used only for source attribution.</param>
     /// <param name="sourceLine">Compiler-supplied source line used only for source attribution.</param>
     /// <param name="sourceMember">Compiler-supplied source member used only for source attribution.</param>
@@ -34,14 +35,16 @@ public sealed partial class ProcessBuilder<TInput, TResult>
         ProcessContinuation continuation,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
-        [CallerMemberName] string sourceMember = "")
+        [CallerMemberName] string sourceMember = "",
+        bool returnRejection = false)
     {
         ArgumentNullException.ThrowIfNull(transition);
         context.RequireValue(subject);
         context.RequireValue(input);
         ArgumentNullException.ThrowIfNull(continuation);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Transition invocation '{id.Value}'");
-        return Add(new InvokeTransitionProcessNode(id, transition, subject.Expression, input.Expression, continuation), source);
+        return Add(new InvokeTransitionProcessNode(id, transition, subject.Expression, input.Expression, continuation,
+            returnRejection: returnRejection), source);
     }
 
     /// <summary>Invokes a Transition and binds its host-attested receipt separately from its domain outcome.</summary>

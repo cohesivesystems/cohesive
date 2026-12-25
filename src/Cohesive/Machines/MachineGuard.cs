@@ -32,11 +32,11 @@ public sealed record MachineGuard(Expr Predicate, ValueBindingId FactsBinding, V
             ? PortableExpressionValue.FromObservation(facts)
             : binding == InputBinding ? PortableExpressionValue.FromObservation(input)
             : throw new InvalidOperationException("Unknown machine expression binding.");
-        var value = Evaluator.Evaluate(Predicate, new()
+        var value = Evaluator.Evaluate(Predicate, new PortableExpressionEvaluationContext.Callbacks
         {
-            ResolveBinding = Resolve,
-            ResolveField = (binding, path) => Resolve(binding ?? FactsBinding).Project(path),
-            ResolveParameter = _ => throw new InvalidOperationException("Machine guards require explicit bindings.")
+            Binding = Resolve,
+            Field = (binding, path) => Resolve(binding ?? FactsBinding).Project(path),
+            Parameter = _ => throw new InvalidOperationException("Machine guards require explicit bindings.")
         });
         return value.RequireObservation("Machine guard").GetBoolean();
     }

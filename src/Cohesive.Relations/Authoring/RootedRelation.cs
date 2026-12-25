@@ -209,7 +209,7 @@ public sealed partial class RootedRelation<TResult> where TResult : class
         return results;
     }
 
-    TResult ToDto(ObservationValue value) => materializer.Value(value)
+    internal TResult ToDto(ObservationValue value) => materializer.Value(value)
         ?? throw new InvalidOperationException("A nested relation result cannot be null.");
 
     /// <summary>Canonical parameter-free relation, shape snapshots and relationships used for hydration.</summary>

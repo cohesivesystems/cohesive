@@ -41,6 +41,43 @@ the first [DTO projection](docs/GETTING_STARTED.md#common-local-dto-projection) 
 `dotnet run`. The guide ships in the package. It maps one load without a database
 and prints the summary for `load-42`.
 
+## Typed filters and constructor results
+
+Use a two-parameter predicate to declare a row and an invocation input. The second parameter
+supplies the input name and type. Give each query a stable ID. Each terminal owns a fresh
+authoring session and lowers through the same canonical builders as an explicit query.
+
+```csharp
+var page = RelationQuery.Where((Header o, int cursor) => o.Tenant == "local" && o.Number > cursor)
+    .Array("page", rows => rows.OrderBy(o => o.Number).Take(8));
+```
+
+For entity sources, import `Cohesive.Transitions.Authoring` and use the domain's existing
+references. For example, an order has lines and notes, each carrying an `OrderId`.
+The parent and child DTOs expose their string identities and the parent receives
+`IReadOnlyList<Item>` and `IReadOnlyList<Comment>` collections.
+
+```csharp
+var items = lines.References(l => l.OrderId, orders).Project(l => new Item(l.Id, l.Units));
+var comments = notes.References(n => n.OrderId, orders).Project(n => new Comment(n.Id));
+var byId = orders.Where((Header o, string id) => o.Id == id && o.Tenant == "local");
+
+var basket = byId.SingleOrDefault("basket", o => new Basket(o.Id, items.For(o)));
+var details = byId.SingleOrDefault("details", o => new Detail(o.Id, items.For(o), comments.For(o)));
+```
+
+Keep each child projection in a local variable. `For(o)` marks a left traversal from the
+current root inside a result constructor. All sibling collections share the same query.
+A missing parent yields null. Missing children yield an empty list. The assembler groups
+and orders each collection by ordinal identity. Declare tenant predicates explicitly.
+
+Use direct, value-preserving constructors. Include the source's single string identity
+exactly once per constructor. The existing identity convention prefers a declared identity,
+then an unambiguous `Id` or `id` field. Destination names can differ. Missing identities,
+captured property getters and unsupported expressions fail during authoring. Use the explicit
+builder for hidden keys, custom child order or more complex traversals. Register a completed
+query in a catalog with `QueryModelBuilder.Include`.
+
 ## Instance composition
 
 `QueryModel` optionally groups instance-owned typed queries. Its `Queries` property exposes the same

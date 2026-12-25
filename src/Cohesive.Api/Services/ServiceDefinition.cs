@@ -13,6 +13,7 @@ namespace Cohesive.Api.Services;
 [JsonDerivedType(typeof(ServiceEntityReadOperation), "entityRead")]
 [JsonDerivedType(typeof(ServiceQueryOperation), "query")]
 [JsonDerivedType(typeof(ServiceProcessOperation), "process")]
+[JsonDerivedType(typeof(ServiceAtomicPostOperation), "atomicPost")]
 [JsonDerivedType(typeof(ServiceProcessEntityResultOperation), "processEntityResult")]
 [JsonDerivedType(typeof(ServiceProcessResultOperation), "processResult")]
 [JsonDerivedType(typeof(ServiceProcessControlOperation), "processControl")]
@@ -270,6 +271,7 @@ public sealed record ServiceDefinition
                 ServiceEntityReadOperation read => (read.Query, null),
                 ServiceQueryOperation query => (query.Query, null),
                 ServiceProcessOperation process => (process.Process, process.ResultClassifier),
+                ServiceAtomicPostOperation post => (post.Process, null),
                 ServiceProcessResultOperation result => (result.Process, result.ResultClassifier),
                 ServiceProcessEntityResultOperation entity => (entity.Process, entity.ResultClassifier),
                 ServiceProcessControlOperation control => (control.Process, null),

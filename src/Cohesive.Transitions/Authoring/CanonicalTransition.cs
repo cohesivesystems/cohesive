@@ -1,8 +1,10 @@
+using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
 using Cohesive.Transitions.Compilation;
 using Cohesive.Transitions.IR;
+using Cohesive.Transitions.Execution;
 
 namespace Cohesive.Transitions.Authoring;
 
@@ -95,11 +97,87 @@ public sealed class Transition<TEntity, TInput, TOutcome> : IExecutionDefinition
 {
     internal Transition(
         ExecutionDefinitionDocument document,
-        DocumentValidationResult validation)
+        DocumentValidationResult validation,
+        ShapeId entityId, DerivedEntityEvent? derivedEvent = null)
     {
+        EntityId = entityId;
+        DerivedEvent = derivedEvent;
         Document = Guard.RequireNotNull(document);
         Validation = Guard.RequireNotNull(validation);
     }
+
+    internal ShapeId EntityId { get; }
+
+    /// <summary>Declare one net field change for offline preview and transactional publication.</summary>
+    /// <typeparam name="TValue">Watched field type.</typeparam>
+    /// <typeparam name="TFact">Record-shaped event payload.</typeparam>
+    /// <param name="field">Field compared between original and final state.</param>
+    /// <param name="fact">Exact event on this entity.</param>
+    /// <param name="payload">Portable expression over before and after observations.</param>
+    /// <returns>A prepared declaration. Live publication requires binding it to a transactional sink.</returns>
+    /// <exception cref="ArgumentException">The transition, owner, field or payload is invalid.</exception>
+    /// <exception cref="NotSupportedException">The transition creates a new subject.</exception>
+    /// <exception cref="Cohesive.Authoring.ExpressionAuthoringException">An expression is not portable.</exception>
+    public TransitionChange<TEntity, TInput, TOutcome, TFact> WhenChanged<TValue, TFact>(
+        Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
+        Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull =>
+        new(this, field, fact, payload);
+
+    /// <summary>Append a net field change for offline preview and transactional publication.</summary>
+    /// <typeparam name="TValue">Watched field type.</typeparam>
+    /// <typeparam name="TFact">Record-shaped event payload.</typeparam>
+    /// <param name="field">Field compared between original and final state.</param>
+    /// <param name="fact">Exact event on this entity.</param>
+    /// <param name="payload">Portable expression over before and after observations.</param>
+    /// <returns>A new transition. Bind each declared fact to a channel for live publication.</returns>
+    /// <exception cref="ArgumentException">The transition, owner, field or payload is invalid.</exception>
+    /// <exception cref="NotSupportedException">The transition creates a new subject.</exception>
+    /// <exception cref="Cohesive.Authoring.ExpressionAuthoringException">An expression is not portable.</exception>
+    public Transition<TEntity, TInput, TOutcome> EmitWhenChanged<TValue, TFact>(
+        Expression<Func<TEntity, TValue>> field, EntityEvent<TEntity, TFact> fact,
+        Expression<Func<TEntity, TEntity, TFact>> payload) where TFact : notnull
+    {
+        var change = WhenChanged(field, fact, payload);
+        var definition = Definition;
+        if (!definition.Changes.IsDefault && definition.Changes.Any(c => c.Contract.Definition.DefinitionId == fact.Id))
+            throw new ArgumentException("Declare each change event once per transition.", nameof(fact));
+        definition = definition.AppendChange(new(change.Field, fact.Contract.Reference, change.Payload));
+        var m = Document.Metadata;
+        var document = TransitionDefinitionDocuments.Create(m.DefinitionId, m.RevisionId, definition,
+            m.Provenance, Document.Extensions, m.DisplayName, m.Description, m.SourceMap);
+        var validation = TransitionDefinitionDocuments.ValidateAuthored(document, definition);
+        return new(document.WithRetainedDiagnostics(validation.Diagnostics), validation, EntityId, DerivedEvent);
+    }
+
+    /// <summary>Select one declared event for durable, ordered publication by subject.</summary>
+    /// <typeparam name="TFact">Exact payload shape.</typeparam>
+    /// <param name="name">Stable logical channel identity within the mapped source.</param>
+    /// <param name="eventId">Required when several declarations have the same payload contract.</param>
+    /// <returns>A portable publication with offline preview and independent subscriptions.</returns>
+    /// <exception cref="ArgumentException">Missing or ambiguous projection, or invalid name.</exception>
+    public EventChannel<TEntity, TInput, TOutcome, TFact> Channel<TFact>(string name,
+        ExecutionDefinitionId? eventId = null) where TFact : notnull
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        var definition = Definition;
+        EventChannel<TEntity, TInput, TOutcome, TFact>? channel = null;
+        if (!definition.Changes.IsDefault)
+        {
+            foreach (var projection in definition.Changes)
+            {
+                var id = projection.Contract.Definition;
+                if (eventId is not null && eventId != id.DefinitionId) continue;
+                var fact = new EntityEvent<TEntity, TFact>(new(EntityId, definition.Observation, id.DefinitionId, id.RevisionId));
+                if (fact.Contract.Reference != projection.Contract) continue;
+                if (channel is not null) throw new ArgumentException("Specify the event id for this payload.", nameof(eventId));
+                channel = new(name, this, fact, projection);
+            }
+        }
+        return channel ?? throw new ArgumentException("No declared projection matches this event contract.", nameof(eventId));
+    }
+
+    /// <summary>Generated payload contract and reducer when this transition declares a business fact.</summary>
+    public DerivedEntityEvent? DerivedEvent { get; }
 
     /// <summary>Canonical persisted execution-definition document and sole durable semantic authority.</summary>
     public ExecutionDefinitionDocument Document { get; }
@@ -144,6 +222,20 @@ public static class TransitionAuthoring
     /// <summary>Stable producer identity for the canonical C# Transition frontend.</summary>
     public const string Producer = "cohesive.transitions.csharp/v1";
 
+    /// <summary>Sets a field from a portable expression with an authoring-order node identity.</summary>
+    /// <remarks>An extension keeps existing calls with a null constant bound to the instance method.
+    /// Supply an explicit node ID for edit-stable identity.</remarks>
+    public static TransitionSequenceBuilder<TEntity, TInput, TOutcome> Set<TEntity, TInput, TOutcome, TValue>(
+        this TransitionSequenceBuilder<TEntity, TInput, TOutcome> steps,
+        Expression<Func<TEntity, TValue>> field,
+        Expression<Func<TEntity, TInput, TValue>> value,
+        [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") where TEntity : notnull
+    {
+        ArgumentNullException.ThrowIfNull(steps);
+        return steps.Set(steps.Context.NextConventionId("set"), field, value, sourceFile, sourceLine, sourceMember);
+    }
+
     /// <summary>Authors a transition requiring no invocation payload, using the shared Unit contract.</summary>
     /// <typeparam name="TEntity">Observed entity type.</typeparam>
     /// <typeparam name="TOutcome">Decision outcome type.</typeparam>
@@ -156,7 +248,7 @@ public static class TransitionAuthoring
     /// <param name="sourceMember">Compiler-supplied member.</param>
     /// <returns>A canonical transition with the singleton Unit input contract.</returns>
     /// <remarks>Unit retains its existing portable wire value "()". No new domain enum or optional payload
-    /// convention is introduced. Only this no-input overload opts into the singleton contract; default CLR
+    /// convention is introduced. This overload and direct Unit commands opt into the singleton contract. Default CLR
     /// mapping and payload-bearing Unit declarations retain their existing contracts. Typed HTTP and Process
     /// bindings supply Unit automatically.</remarks>
     /// <exception cref="ArgumentException">Shape or metadata is invalid.</exception>
@@ -167,13 +259,24 @@ public static class TransitionAuthoring
         Action<TransitionBuilder<TEntity, Cohesive.Prelude.Unit, TOutcome>> configure,
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "") where TEntity : notnull =>
-        Create(entityShape, new TransitionAuthoringMetadata(id, revision, new($"{id.Value}/body"),
-                new(new(Producer), new(id.Value), DocumentOrigin.Generated)),
-            configure, sourceFile, sourceLine, sourceMember,
-            typeRefMapper: new DefaultClrTypeRefMapper(new Dictionary<Type, TypeRef>
-            {
-                [typeof(Cohesive.Prelude.Unit)] = new EnumTypeRef("Unit", [Cohesive.Prelude.Unit.Value.ToString()])
-            }));
+        CreateCommand(entityShape, id, revision, configure, sourceFile, sourceLine, sourceMember);
+
+    // Direct commands and the no-input transition overload share singleton semantics.
+    // Explicit payload-bearing Transition<TInput, TOutcome> keeps its original CLR mapper.
+    internal static Transition<TEntity, TInput, TOutcome> CreateCommand<TEntity, TInput, TOutcome>(
+        Shape entityShape, ExecutionDefinitionId id, ExecutionRevisionId revision,
+        Action<TransitionBuilder<TEntity, TInput, TOutcome>> configure,
+        string sourceFile, int sourceLine, string sourceMember) where TEntity : notnull =>
+        Create(entityShape, ConventionalMetadata(id, revision), configure, sourceFile, sourceLine, sourceMember,
+            typeRefMapper: typeof(TInput) == typeof(Cohesive.Prelude.Unit)
+                ? new DefaultClrTypeRefMapper(new Dictionary<Type, TypeRef>
+                {
+                    [typeof(Cohesive.Prelude.Unit)] = new EnumTypeRef("Unit", [Cohesive.Prelude.Unit.Value.ToString()])
+                })
+                : null);
+
+    static TransitionAuthoringMetadata ConventionalMetadata(ExecutionDefinitionId id, ExecutionRevisionId revision) =>
+        new(id, revision, new($"{id.Value}/body"), new(new(Producer), new(id.Value), DocumentOrigin.Generated));
 
     /// <summary>Authors a transition with conventional body identity and generated producer provenance.</summary>
     /// <remarks>The caller owns stable definition and revision identities. Node defaults depend on authoring
@@ -183,9 +286,7 @@ public static class TransitionAuthoring
         Action<TransitionBuilder<TEntity, TInput, TOutcome>> configure,
         [CallerFilePath] string sourceFile = "", [CallerLineNumber] int sourceLine = 0,
         [CallerMemberName] string sourceMember = "") where TEntity : notnull =>
-        Create(entityShape, new TransitionAuthoringMetadata(id, revision, new($"{id.Value}/body"),
-                new(new(Producer), new(id.Value), DocumentOrigin.Generated)),
-            configure, sourceFile, sourceLine, sourceMember);
+        Create(entityShape, ConventionalMetadata(id, revision), configure, sourceFile, sourceLine, sourceMember);
 
     /// <summary>Authors one canonical Transition from an existing entity observation shape.</summary>
     /// <typeparam name="TEntity">Entity type used by typed observation-field selectors.</typeparam>
@@ -248,6 +349,13 @@ public static class TransitionAuthoring
         var builder = new TransitionBuilder<TEntity, TInput, TOutcome>(context);
         configure(builder);
         var definition = builder.Build(metadata.BodyId, rootSource);
+        DerivedEntityEvent? derived = null;
+        if (builder.Declaration is { } declaration)
+        {
+            (definition, derived) = declaration.Derive(definition, metadata, context.Register);
+            context.Register(definition.Body, rootSource);
+            context.EventCatalog?.TryAdd(derived.Contract.Reference, derived.Contract);
+        }
         var sourceMap = context.BuildSourceMap(definition);
 
         var initial = TransitionDefinitionDocuments.Create(
@@ -260,6 +368,6 @@ public static class TransitionAuthoring
             sourceMap: sourceMap);
         var validation = TransitionDefinitionDocuments.ValidateAuthored(initial, definition);
         var document = initial.WithRetainedDiagnostics(validation.Diagnostics);
-        return new(document, validation);
+        return new(document, validation, entityShape.Id, derived);
     }
 }

@@ -144,8 +144,11 @@ public static class TransitionStaticCompiler
         readonly HashSet<ValueBindingId> declaredBindings =
         [
             TransitionBindingIds.Input,
-            TransitionBindingIds.Observation
+            TransitionBindingIds.Observation,
+            TransitionBindingIds.Before,
+            TransitionBindingIds.After
         ];
+        List<(TransitionObservationAccess Access, TransitionCondition Condition, FactOrigin Origin)>? finalReads;
         readonly ImmutableArray<ExprScopeParameter> parameters;
         readonly ValueContract inputContract;
         readonly ValueContract observationContract;
@@ -209,6 +212,11 @@ public static class TransitionStaticCompiler
             }
 
             AddDerivedRecomputationFacts();
+            // An emission can precede a write that supplies its final value.
+            if (finalReads is not null)
+                foreach (var read in finalReads)
+                    AddObservationFact(read.Access, conditions.And(read.Condition, acceptedCondition),
+                        read.Origin, candidateStateReads: true);
             AnalyzeInvariants(stateScope);
             ValidateOverlappingWrites();
             ValidateMachineCoverage();
@@ -228,7 +236,8 @@ public static class TransitionStaticCompiler
                         field.Expression,
                         field.DirectDependencies))],
                     [.. usedMachineEdges.Values
-                        .OrderBy(static edge => edge, TransitionStructuralOrdering.MachineEdges)])
+                        .OrderBy(static edge => edge, TransitionStructuralOrdering.MachineEdges)],
+                    parameters)
                 : null;
 
             return new(document, definition, analysis, plan, validation);
@@ -247,8 +256,6 @@ public static class TransitionStaticCompiler
                     MachineCoverageError("State preservation requires an entity machine binding.");
                 return;
             }
-            if (definition.SubjectCreation is not null)
-                MachineCoverageError("Bound entity creation is not supported yet; author an explicit initialization contract first.");
             foreach (var (state, configuration) in binding.States)
             {
                 var location = "/definition/machineBinding/states/" + Encode(state);
@@ -814,11 +821,15 @@ public static class TransitionStaticCompiler
             TransitionCondition input,
             ScopeState scope)
         {
+            var payloadScope = scope.Clone();
+            var whole = new ObservationDependency(TransitionObservationAccess.Whole, conditions.True);
+            payloadScope.Add(new(TransitionBindingIds.Before, observationContract), [whole]);
+            payloadScope.Add(new(TransitionBindingIds.After, observationContract), [whole]);
             _ = AnalyzeSite(
                 emit.Id,
                 TransitionExpressionSiteKind.EmissionPayload,
                 emit.Payload,
-                scope,
+                payloadScope,
                 ExprExpectation.Any,
                 $"{location}/payload",
                 input,
@@ -1245,11 +1256,11 @@ public static class TransitionStaticCompiler
                         condition);
                     foreach (var dependency in ResolveObservationDependencies(use, scope, useCondition))
                     {
-                        AddObservationFact(
-                            dependency.Access,
-                            dependency.Condition,
-                            Origin(node, location, siteId, influence, use.ExpressionPath),
-                            candidateStateReads);
+                        var origin = Origin(node, location, siteId, influence, use.ExpressionPath);
+                        if (use.Requirement.Binding == TransitionBindingIds.After)
+                            (finalReads ??= []).Add((dependency.Access, dependency.Condition, origin));
+                        else
+                            AddObservationFact(dependency.Access, dependency.Condition, origin, candidateStateReads);
                     }
                 }
 
@@ -1261,11 +1272,11 @@ public static class TransitionStaticCompiler
                         condition);
                     foreach (var dependency in ResolveObservationDependencies(use, scope, useCondition))
                     {
-                        AddObservationFact(
-                            dependency.Access,
-                            dependency.Condition,
-                            Origin(node, location, siteId, influence, use.ExpressionPath),
-                            candidateStateReads);
+                        var origin = Origin(node, location, siteId, influence, use.ExpressionPath);
+                        if (use.Binding == TransitionBindingIds.After)
+                            (finalReads ??= []).Add((dependency.Access, dependency.Condition, origin));
+                        else
+                            AddObservationFact(dependency.Access, dependency.Condition, origin, candidateStateReads);
                     }
                 }
             }
@@ -1553,7 +1564,8 @@ public static class TransitionStaticCompiler
                 yield break;
             }
 
-            if (binding == TransitionBindingIds.Observation)
+            if (binding == TransitionBindingIds.Observation || binding == TransitionBindingIds.Before ||
+                binding == TransitionBindingIds.After)
             {
                 yield return new(TransitionObservationAccess.At(field.Path), useCondition);
                 yield break;

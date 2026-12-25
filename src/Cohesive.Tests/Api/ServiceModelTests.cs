@@ -473,6 +473,33 @@ public sealed class ServiceModelTests
     }
 
     [Fact]
+    public async Task PreflightResolvesOnlyDeclaredWorkersAndKeepsIndependentChecksRunning()
+    {
+        var builder = WebApplication.CreateBuilder();
+        var created = 0;
+        builder.Services.AddKeyedTransient<OwnedResource>("ready", (_, _) => { created++; return new(); });
+        builder.Services.AddKeyedSingleton<OwnedResource>("other", (_, _) => throw new Exception("Unexpected resolution"));
+        builder.Services.AddCohesiveServices(new QueryBindings(), (_, _) =>
+            ValueTask.FromResult<IServicePersistence>(new Persistence()));
+        await using var app = builder.Build();
+        Assert.False(await app.RunPreflightAsync(["--migrate-only"], _ => throw new Exception("Unexpected check")));
+        var plan = new WebApplicationPreflight(app)
+            .Service<QueryBindings>("queries")
+            .Service<CompleteBindings>("missing-api")
+            .Validate<OwnedResource>("missing-storage", (_, _) => Task.CompletedTask)
+            .Workers<OwnedResource>(["absent", "ready"], (_, _) => Task.CompletedTask);
+        Assert.Equal(0, created);
+        var results = await plan.Checks.EvaluateAsync();
+        Assert.Equal(["passed", "failed", "failed", "failed", "skipped", "passed", "passed"],
+            results.Select(r => r.Status));
+        Assert.Equal("services.missingRegistration", results[1].Code);
+        Assert.Contains(nameof(CompleteBindings), results[1].Message);
+        Assert.Contains("absent", results[3].Message);
+        Assert.Equal(1, created);
+        Assert.False(app.Lifetime.ApplicationStarted.IsCancellationRequested);
+    }
+
+    [Fact]
     public async Task Unmapped_registered_API_fails_startup_before_storage_preparation()
     {
         var builder = WebApplication.CreateBuilder();

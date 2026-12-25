@@ -1,5 +1,7 @@
 //! Compiler driver only. The standalone host links no Lean tooling.
-use cohesive_host::{Runtime, package};
+#[path = "shared/database.rs"]
+mod database;
+use cohesive_host::{APPLICATION_PROFILE, Application, Runtime, package, package_application};
 use std::{
     env, fs,
     path::Path,
@@ -23,6 +25,7 @@ fn run(command: &mut Command) -> Result<String, String> {
 struct Compiler {
     entry: String,
     lean_path: String,
+    framed: bool,
 }
 
 impl Compiler {
@@ -42,49 +45,87 @@ impl Compiler {
         Ok(Self {
             entry,
             lean_path: lean_path.trim_end().into(),
+            framed: false,
         })
     }
-    /// Both targets use the same envelope. Their admission checks run before publication.
+    /// The profile selects only the projection. Never inherit one from the shell.
     fn artifact(&self) -> Result<String, String> {
+        self.export(&[])
+    }
+
+    fn export(&self, args: &[&str]) -> Result<String, String> {
         let started = Instant::now();
-        let output = run(Command::new("lean")
+        let mut lean = Command::new("lean");
+        lean.env_remove("COHESIVE_EXPORT_PROFILE");
+        if self.framed {
+            lean.env("COHESIVE_EXPORT_PROFILE", APPLICATION_PROFILE);
+        }
+        let output = run(lean
             .env("LEAN_PATH", &self.lean_path)
-            .args(["-DwarningAsError=true", "--run", &self.entry]))?;
+            .args(["-DwarningAsError=true", "--run", &self.entry])
+            .args(args))?;
         eprintln!("lean_verify_export={:?}", started.elapsed());
         let start = Instant::now();
-        let artifact = package(output.trim());
+        let artifact = if self.framed {
+            package_application(output.trim())?
+        } else {
+            package(output.trim())?
+        };
         eprintln!("package={:?}", start.elapsed());
         Ok(artifact)
     }
 
-    fn compile(&self) -> Result<(String, Runtime), String> {
+    fn compile(&self) -> Result<(String, Application), String> {
         let artifact = self.artifact()?;
         let plan =
-            Runtime::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
+            Application::load(artifact.as_bytes()).map_err(|e| format!("{}: {e}", self.entry))?;
         Ok((artifact, plan))
     }
 }
 
-fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
+// An editor can truncate and rewrite the entry in place. Require two equal
+// samples before invoking Lean. Recheck after both success and failure so an
+// obsolete diagnostic cannot be mistaken for the result of the latest save.
+fn compile_edit<T>(
+    previous: &mut Vec<u8>,
+    mut read: impl FnMut() -> Option<Vec<u8>>,
+    compile: impl FnOnce() -> T,
+) -> Option<T> {
+    let candidate = read()?;
+    if candidate == *previous {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    if read()? != candidate {
+        return None;
+    }
+    let result = compile();
+    if read()? != candidate {
+        return None;
+    }
+    *previous = candidate;
+    Some(result)
+}
+
+fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>, files: database::QueryFiles) {
     // Poll only the application entry. Compile off the request executor.
+    let executor = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(75));
-            let Ok(current) = fs::read(&compiler.entry) else {
+            let started = Instant::now();
+            let Some(compiled) = compile_edit(
+                &mut previous,
+                || fs::read(&compiler.entry).ok(),
+                || compiler.compile(),
+            ) else {
                 continue;
             };
-            if previous == current {
-                continue;
-            }
-            previous = current;
-            let started = Instant::now();
-            // An edit during verification supersedes the result. Leave the old
-            // revision live and let the next poll compile the newest source.
-            let result = compiler.compile().and_then(|(_, plan)| {
-                if fs::read(&compiler.entry).as_ref().ok() != Some(&previous) {
-                    return Err("source changed during compilation".into());
-                }
-                host.publish(plan)
+            let result = compiled.and_then(|(_, plan)| {
+                executor.block_on(async {
+                    host.publish(database::bind(Runtime::bind(plan)?, &files.paths)?)
+                        .await
+                })
             });
             match result {
                 Ok(()) => eprintln!("published reload={:?}", started.elapsed()),
@@ -94,9 +135,126 @@ fn watch(compiler: Compiler, host: Runtime, mut previous: Vec<u8>) {
     });
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match drive().await {
+const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
+
+#[derive(clap::Args)]
+struct Export {
+    /// Lean entry module.
+    entry: String,
+    /// Output .cohesive artifact.
+    file: String,
+}
+
+impl Export {
+    /// Check the exact exported bytes with the runtime loader before replacing the output.
+    fn publish<T>(
+        self,
+        selection: &[&str],
+        load: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<(), String> {
+        let artifact = Compiler::new(self.entry)?.export(selection)?;
+        load(artifact.as_bytes())?;
+        publish(Path::new(&self.file), &artifact)
+    }
+}
+
+/// Compile, inspect and run Lean-authored Cohesive applications.
+#[derive(clap::Parser)]
+#[command(name = "cohesive", version)]
+enum Cli {
+    /// Verify and serve an entry, reloading after each successful edit.
+    Dev {
+        #[arg(default_value = DEFAULT_ENTRY)]
+        entry: String,
+        #[command(flatten)]
+        files: database::QueryFiles,
+    },
+    /// Check Lean elaboration and invariant preservation.
+    Verify {
+        #[arg(default_value = DEFAULT_ENTRY)]
+        entry: String,
+    },
+    /// Verify and package an application.
+    Build {
+        /// Also check the generated TypeScript binding.
+        #[arg(long)]
+        browser: bool,
+        /// Export a versioned application frame.
+        #[arg(long)]
+        framed: bool,
+        #[arg(default_value = DEFAULT_ENTRY)]
+        entry: String,
+        #[arg(default_value = "fleet.cohesive")]
+        file: String,
+    },
+    /// Print application metadata as JSON.
+    Inspect { file: String },
+    /// Print the browser preview data as JSON.
+    PreviewData { file: String },
+    /// Generate TypeScript application bindings.
+    Types { file: String },
+    /// Generate typed effect adapter contracts.
+    EffectTypes {
+        #[arg(value_parser = ["rust", "typescript"])]
+        language: String,
+        file: String,
+    },
+    /// Export a portable computation.
+    Computation(Export),
+    /// Export a workflow schedule.
+    Schedule(Export),
+    /// Export a relational query.
+    Query(Export),
+    /// Export a cross-store migration.
+    Migration(Export),
+    /// Export a rooted mapping.
+    Mapping(Export),
+    /// Export a relational write.
+    MappingUpdate(Export),
+    /// Export a mapping backfill.
+    MappingBackfill(Export),
+    /// Export a deployment with infrastructure bindings.
+    #[cfg(feature = "databases")]
+    Deployment(Export),
+    /// Export a standalone keyed materialization for snapshot adapters.
+    #[cfg(feature = "databases")]
+    Keyed(Export),
+    /// Export a subscription, optionally choosing its declared placement.
+    #[cfg(feature = "databases")]
+    Subscription {
+        #[command(flatten)]
+        output: Export,
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        placement: Option<String>,
+    },
+    /// Export a protocol authority.
+    #[cfg(feature = "databases")]
+    Protocol {
+        #[command(flatten)]
+        output: Export,
+        profile: Option<String>,
+    },
+    /// Export the selected participant role.
+    #[cfg(feature = "databases")]
+    Participant {
+        #[command(flatten)]
+        output: Export,
+        role: String,
+    },
+    /// Generate workflow client bindings.
+    #[cfg(feature = "databases")]
+    WorkflowTypes { deployment: String },
+    /// Generate view client bindings.
+    #[cfg(feature = "databases")]
+    ViewTypes { deployment: String },
+    #[cfg(feature = "databases")]
+    #[command(flatten)]
+    Database(database::Deployment),
+}
+
+fn main() -> std::process::ExitCode {
+    use clap::Parser;
+    match drive(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -105,64 +263,113 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn drive() -> Result<(), String> {
-    let started = Instant::now();
-    let mut args: Vec<_> = env::args().skip(1).collect();
-    let browser =
-        args.first().is_some_and(|s| s == "build") && args.get(1).is_some_and(|s| s == "--browser");
-    if browser {
-        args.remove(1);
-    }
-    if let [mode, path] = args.as_slice()
-        && mode == "types"
-    {
-        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        print!("{}", Runtime::load(&bytes)?.typescript()?);
-        return Ok(());
-    }
-    if let [mode, entry, path] = args.as_slice()
-        && mode == "schedule"
-    {
-        let artifact = Compiler::new(entry.clone())?.artifact()?;
-        cohesive_host::Schedule::load(artifact.as_bytes())?;
-        return publish(Path::new(path), &artifact);
-    }
-    const DEFAULT_ENTRY: &str = "Examples/Fleet.lean";
-    let usage = format!(
-        "usage: cohesive dev|verify|build [--browser] [{DEFAULT_ENTRY}] [fleet.cohesive (build only)] or cohesive types FILE or cohesive schedule ENTRY FILE"
-    );
-    let Some(mode) = args.first() else {
-        return Err(usage);
+fn drive(command: Cli) -> Result<(), String> {
+    use cohesive_host::{
+        BackfillPlan, ComputationPlan, MigrationPlan, QueryPlan, RootedPlan, Schedule, UpdatePlan,
     };
-    if !matches!(mode.as_str(), "dev" | "verify" | "build")
-        || args.len() > if mode == "build" { 3 } else { 2 }
-    {
-        return Err(usage);
-    }
-    let entry = args.get(1).cloned().unwrap_or_else(|| DEFAULT_ENTRY.into());
-    let initial = fs::read(&entry).map_err(|e| format!("{entry}: {e}"))?;
-    run(Command::new("z3").arg("-version"))
-        .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
-    let compiler = Compiler::new(entry)?;
-    let (artifact, plan) = compiler.compile()?;
-    match mode.as_str() {
-        "verify" => {
-            println!("Lean elaboration passed, invariant preservation checked by Z3 (unsat)")
+    #[cfg(feature = "databases")]
+    use cohesive_host::{
+        PostgresDeployment, ProtocolParticipant, ProtocolRuntime, SubscriptionWorker,
+    };
+
+    match command {
+        Cli::Dev { entry, files } => dev(entry, files)?,
+        Cli::Verify { entry } => {
+            verified(entry, false)?;
+            println!("Lean elaboration passed, invariant preservation checked by Z3 (unsat)");
         }
-        "build" => {
+        Cli::Build {
+            entry,
+            file,
+            framed,
+            browser,
+        } => {
+            let (_, artifact, plan) = verified(entry, framed)?;
             if browser {
                 plan.typescript()?;
             }
-            let path = Path::new(args.get(2).map(String::as_str).unwrap_or("fleet.cohesive"));
-            publish(path, &artifact)?;
+            publish(Path::new(&file), &artifact)?;
         }
-        _ => {
-            let host = plan;
-            watch(compiler, host.clone(), initial);
-            host.serve(started).await?
+        Cli::Inspect { file } => {
+            println!("{}", Application::inspect(&database::read_file(&file)?)?)
         }
+        Cli::PreviewData { file } => println!(
+            "{}",
+            Application::preview_data(&database::read_file(&file)?)?
+        ),
+        Cli::Types { file } => print!(
+            "{}",
+            Runtime::load(&database::read_file(&file)?)?.typescript()?
+        ),
+        Cli::EffectTypes { language, file } => print!(
+            "{}",
+            cohesive_host::effect_types(&database::read_file(&file)?, &language)?
+        ),
+        Cli::Computation(out) => out.publish(&[], ComputationPlan::load)?,
+        Cli::Schedule(out) => out.publish(&[], Schedule::load)?,
+        Cli::Query(out) => out.publish(&[], QueryPlan::load)?,
+        Cli::Migration(out) => out.publish(&[], MigrationPlan::load)?,
+        Cli::Mapping(out) => out.publish(&[], RootedPlan::load)?,
+        Cli::MappingUpdate(out) => out.publish(&[], UpdatePlan::load)?,
+        Cli::MappingBackfill(out) => out.publish(&[], BackfillPlan::load)?,
+        #[cfg(feature = "databases")]
+        Cli::Deployment(out) => out.publish(&[], PostgresDeployment::load)?,
+        #[cfg(feature = "databases")]
+        Cli::Keyed(out) => out.publish(&[], cohesive_host::KeyedEvaluator::validate)?,
+        #[cfg(feature = "databases")]
+        Cli::Subscription { output, placement } => match placement {
+            Some(name) => output.publish(&["subscription", &name], SubscriptionWorker::load)?,
+            None => output.publish(&["subscription"], SubscriptionWorker::load)?,
+        },
+        #[cfg(feature = "databases")]
+        Cli::Protocol { output, profile } => match profile {
+            Some(name) => output.publish(&[&name], ProtocolRuntime::load)?,
+            None => output.publish(&[], ProtocolRuntime::load)?,
+        },
+        #[cfg(feature = "databases")]
+        Cli::Participant { output, role } => {
+            output.publish(&["participant", &role], ProtocolParticipant::load)?
+        }
+        #[cfg(feature = "databases")]
+        Cli::WorkflowTypes { deployment } => print!(
+            "{}",
+            PostgresDeployment::load(&database::read_file(&deployment)?)?.workflow_typescript()?
+        ),
+        #[cfg(feature = "databases")]
+        Cli::ViewTypes { deployment } => print!(
+            "{}",
+            PostgresDeployment::load(&database::read_file(&deployment)?)?.view_typescript()?
+        ),
+        #[cfg(feature = "databases")]
+        Cli::Database(op) => deploy(op)?,
     }
     Ok(())
+}
+
+fn verified(entry: String, framed: bool) -> Result<(Compiler, String, Application), String> {
+    run(Command::new("z3").arg("-version"))
+        .map_err(|e| format!("Z3 required on PATH for verification: {e}"))?;
+    let mut compiler = Compiler::new(entry)?;
+    compiler.framed = framed;
+    let (artifact, plan) = compiler.compile()?;
+    Ok((compiler, artifact, plan))
+}
+
+// Synchronous inspection and export commands do not need a Tokio worker pool.
+#[cfg(feature = "databases")]
+#[tokio::main]
+async fn deploy(op: database::Deployment) -> Result<(), String> {
+    op.execute().await
+}
+
+#[tokio::main]
+async fn dev(entry: String, files: database::QueryFiles) -> Result<(), String> {
+    let started = Instant::now();
+    let initial = database::read_file(&entry)?;
+    let (compiler, _, plan) = verified(entry, false)?;
+    let host = database::bind(Runtime::bind(plan)?, &files.paths)?;
+    watch(compiler, host.clone(), initial, files);
+    host.serve(started).await
 }
 
 fn publish(path: &Path, artifact: &str) -> Result<(), String> {
@@ -175,4 +382,55 @@ fn publish(path: &Path, artifact: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     println!("built {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, DEFAULT_ENTRY, compile_edit};
+
+    #[test]
+    fn partial_save_never_reaches_lean() {
+        let mut previous = b"old".to_vec();
+        let mut reads = [vec![], b"complete".to_vec()].into_iter();
+        assert_eq!(
+            compile_edit(&mut previous, || reads.next(), || panic!("partial edit")),
+            None::<()>
+        );
+        assert_eq!(previous, b"old");
+    }
+
+    #[test]
+    fn superseded_results_do_not_consume_the_next_edit() {
+        for result in [Ok("plan"), Err("unknown declaration 'main'")] {
+            let mut previous = b"old".to_vec();
+            let mut reads = [vec![], vec![], b"new".to_vec()].into_iter();
+            assert_eq!(
+                compile_edit(&mut previous, || reads.next(), || result),
+                None
+            );
+            assert_eq!(previous, b"old");
+            assert_eq!(
+                compile_edit(&mut previous, || Some(b"new".to_vec()), || result),
+                Some(result)
+            );
+            assert_eq!(previous, b"new");
+        }
+    }
+
+    #[test]
+    fn sdk_commands() {
+        use clap::{CommandFactory, Parser};
+        Cli::command().debug_assert();
+        assert!(matches!(Cli::try_parse_from(["cohesive", "dev"]),
+        Ok(Cli::Dev {entry, files}) if entry == DEFAULT_ENTRY && files.paths.is_empty()));
+        assert!(
+            matches!(Cli::try_parse_from(["cohesive", "build", "--browser", "model", "out", "--framed"]),
+        Ok(Cli::Build {entry, file, browser: true, framed: true}) if entry == "model" && file == "out")
+        );
+        #[cfg(feature = "databases")]
+        assert!(
+            matches!(Cli::try_parse_from(["cohesive", "subscription", "model", "out", "--placement", "local"]),
+        Ok(Cli::Subscription {placement: Some(p), ..}) if p == "local")
+        );
+    }
 }

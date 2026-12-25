@@ -4,15 +4,30 @@ A local stdio MCP server for inspecting and checking Cohesive domain semantics w
 authoring source. It uses the official `ModelContextProtocol.Core` SDK (pinned to 1.3.0) and the shared
 [`Cohesive.Semantics`](../../Cohesive.Semantics/README.md) workspace. It adds no runtime application access or source mutation tools.
 
-Call `learn` with the topic from a workspace entry to open the corresponding guide.
-The provider and external table guides also include runnable code.
+Start with a topic preview such as `learn(topic: "entity-delivery")`. Request
+`learn(topic: "entity-delivery", full: true)` for the complete guide and runnable example.
+Search, the capability index and the host guide still return their original content.
+
+By default `workspace` lists 10 identities with `id`, `kind` and `displayName`. A name identical
+to the ID is null in the preview. Follow
+`nextOffset` for more. Use `resolve` for a specific identity or `workspace(full: true, limit: 20)`
+for the previous page format with source and fingerprint. Both modes retain snapshot
+identity, freshness, limitations and counts across the whole export.
 
 The `workspace` result begins with a compact `authoringCapabilities` index. Each entry names
 a semantic kind and counts all exported subjects of that kind across pages. Consider the provider and table
 authoring options. A zero count means there are no such subjects in this export. For an entry
-with a non-null `learnTopic`, call `learn` with that `topic` to open its runnable example. Guidance
+with a non-null `learnTopic`, call `learn` with that `topic` for an overview. Guidance
 describes the server's catalog. Check the project's package references and versions before use.
 The index does not establish installation or target support and does not affect snapshot identity.
+
+Use `learn(example: "Subjects")` for just the service binding or `learn(example: "AddCohesiveServices")`
+for the registration. Example names are case-insensitive. A topic preview lists its available snippets.
+An optional topic must match the example. Use search and full-guide requests separately.
+
+Use `workspace(kind: "transition")` to see only transitions. Match the exported kind exactly.
+Follow `nextOffset` with the same kind. The page total counts matches, while capability counts
+still cover the entire export. An absent kind returns an empty page.
 
 Use `learn(topic: "capabilities")` for the SDK index or `learn(query: "atomic database transaction")` to find a guide by goal.
 The standalone `cohesive find` and `cohesive learn` commands use the same catalog.
@@ -23,9 +38,10 @@ Use `learn(query: "order children by sequence")` to find `rooted-view`. Start wi
 
 Pass an exact definition `id` to `check` with the expected snapshot to validate just that subject.
 
-For an external JSON provider, `learn(topic: "provider-requests")` shows how to declare an integration,
-bind keyed lookup and submit, and recover a typed business rejection. For persistent work in a mapped PostgreSQL
-entity, `learn(topic: "entity-delivery")` shows how to bind receipt transitions and recover a lost reply.
+For an HTTP provider, use `learn(example: "Request")` for typed outcomes and
+`learn(example: "BindIdempotentJson")` for transport. For durable delivery from an entity,
+use `learn(example: "RequestEffect")` for the declaration and `learn(example: "DeliverFrom")`
+for worker binding. Request the full `entity-delivery` guide to run a lost-reply demo.
 An `optional: true` lookup hit requires adding the indicated package at the listed version and restoring.
 
 Use `lookup(symbol: "PostgresPersistenceBindings.ReadTables")` to check a method against
@@ -40,9 +56,15 @@ up `ReadTable` can surface `ReadTables` when installed. These are naming hints, 
 representative overload per method. They do not count toward the page limit or total.
 Look up a suggested method by its qualified name to see its overloads.
 
-Use `learn(query: "atomic commands")` then `learn(topic: "atomic-service")` for the
+Use `learn(example: "PostAs")` once for the binding. `IActorCommand`, `ParticipantGrant` and
+`PostgresMembershipDirectory` are aliases for the same snippet. Use `learn(example: "ApproveCard")`
+for the Process and replay path. The CLI equivalents are `cohesive snippet PostAs` and
+`cohesive snippet ApproveCard`.
+
+For the complete host use `learn(topic: "atomic-service", full: true)` for the
 [library example](../../../eng/examples/atomic-service/Program.cs). It issues a card and debits one credit
-atomically, then checks a protected read on a separate host. Set `LIBRARY_DB` to a disposable
+atomically. Use `learn(example: "TryTransition")` to see how the Process acknowledges a repeated suspension
+and `learn(example: "GetMany")` for a protected list scoped to the caller’s campus. Set `LIBRARY_DB` to a disposable
 PostgreSQL database and run `dotnet run --project eng/examples/atomic-service`.
 
 Run the [studio example](../../../eng/examples/entity-delivery/Program.cs) with
@@ -155,8 +177,8 @@ agent's ordinary development tools. `expectedSnapshot` must be the exact ID retu
 | Tool | Required arguments | Result / use |
 | --- | --- | --- |
 | `lookup` | symbol | Public SDK signatures and summaries for a type, method, or Type.Method. Optional expectedSnapshot, offset and limit (1–10). |
-| `learn` | none | Versioned host guidance; no bundle required. |
-| `workspace` | none | Scope, current snapshot, declared-input freshness and subjects. |
+| `learn` | optional topic, query, full, example | Host guidance, search or topic preview. Set full for examples. |
+| `workspace` | optional offset, limit, full, kind | Scope, current snapshot, declared-input freshness and subjects. |
 | `resolve` | `query`, `expectedSnapshot` | Matching identities; resolve ambiguity before inspecting. |
 | `inspect` | `id`, `expectedSnapshot` | Selected JSON, child pointers and source attribution; `pointer` defaults to the root. |
 | `references` | `id`, `expectedSnapshot` | Direct consumers with reference evidence and incomplete coverage. |
@@ -305,7 +327,7 @@ oversized content and reconstruct objects with numeric property names without mi
 callback. Pin the same document and `expectedSnapshot` in that callback; the reader follows all child pages and
 preserves JSON shape. It requires the updated inspection contract rather than guessing the shape of older responses.
 
-Use `learn(topic: "external-postgres")` to retrieve the writer schema and a runnable
+Use `learn(topic: "external-postgres", full: true)` to retrieve the writer schema and a runnable
 .NET example that maps existing tables, sums readings per meter and channel, and
 left-joins rules on the composite key `(site, channel)`. A typed null check
 makes a missing rule fail the meter's all-channel check even for zero units.
@@ -318,3 +340,32 @@ keep the host's existing `Microsoft.AspNetCore.App` framework reference in the
 console project. This supplies the shared framework dependencies that such a feed
 can omit. The example runs with the published adapter package alone when its full
 NuGet dependency closure is available.
+
+## Explain an exported definition
+
+Call `explain(id: "orders/cancel", expectedSnapshot)` after resolving an exact ID.
+This uses the same reader as [the CLI](../../Cohesive.Sdk.Cli/README.md#read-an-exported-application).
+The 2,048-byte default applies to the compact JSON page, excluding JSON-RPC framing.
+Pass `offset: nextOffset` with the same snapshot for more facts, or raise `bytes` up to
+16,384 for an oversized fact. Use `inspect` for omitted details and re-export stale
+inputs. Unavailable sources and incomplete reference coverage are explicit. A summary
+cannot establish what unexported handlers, database bindings or running services do.
+
+### Trace an atomic POST
+
+After registering routes, include both documents in the trusted exporter.
+
+```csharp
+var posts = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+    .Select(endpoint => endpoint.Metadata.GetMetadata<AtomicPostDocuments>())
+    .OfType<AtomicPostDocuments>();
+SemanticWorkspaceExport.Write(root, "workspace.json", inputs, version,
+    _ => SemanticWorkspaceExport.ExecutionCatalog(domain, [], posts));
+```
+
+Call workspace, then trace_post with its expectedSnapshot and the exact route
+template. Check changedInputs. Start at entry and follow next, cases and fallback
+by node index. Use inspect on the process ID at /definition/nodes/{index} for
+predicates and values. The compact view supports relation reads, transition
+invocations, choices, returns and failures up to 16 KiB. It describes possible
+paths. It cannot reveal which path a request took or inspect host callback code.
