@@ -48,6 +48,7 @@ public sealed class HostedPerInputIndexTests
         public MaterializationTargetId Id { get; } = new(Guid.NewGuid().ToString("N"));
         public Dictionary<(string, string), Row[]> Values { get; } = [];
         public string? Active { get; private set; }
+        public (string Generation, string Key)? FailReplacement { get; set; }
         public bool LoseReplaceAck { get; set; }
         public bool LosePromotionAck { get; set; }
         public volatile bool Offline;
@@ -61,6 +62,7 @@ public sealed class HostedPerInputIndexTests
 
         public Task ReplaceAsync(MaterializationGenerationId generation, string key, Row[] rows, CancellationToken ct)
         {
+            if (FailReplacement == (generation.Value, key)) throw new IOException("baseline unavailable");
             Values[(generation.Value, key)] = rows;
             if (LoseReplaceAck)
             {
@@ -294,7 +296,17 @@ public sealed class HostedPerInputIndexTests
             await Assert.ThrowsAsync<IOException>(() => first.RunOnceAsync(ct));
         }
         using var worker = Build().ObservePublication<string>(Read, Enqueue);
-        await worker.InitializeAsync(ct);
+        // A trigger has written to dirty. A restart of an upgraded index must not need ACCESS EXCLUSIVE.
+        await using (var source = await db.OpenConnectionAsync(ct))
+        await using (var transaction = await source.BeginTransactionAsync(ct))
+        {
+            await using var update = new NpgsqlCommand($"UPDATE {table} SET units=10 WHERE location='B'", source, transaction);
+            await update.ExecuteNonQueryAsync(ct);
+            using var restart = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            restart.CancelAfter(TimeSpan.FromSeconds(3));
+            await worker.InitializeAsync(restart.Token);
+            await transaction.RollbackAsync(ct);
+        }
         failEnqueue = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => worker.RunOnceAsync(ct));
         failEnqueue = false;
@@ -317,6 +329,17 @@ public sealed class HostedPerInputIndexTests
         Assert.False(await worker.RunOnceAsync(ct));
         await using var audit = db.CreateCommand($"SELECT string_agg(version||retries, ',' ORDER BY version) FROM {table}_outbox");
         Assert.Equal("first1,later0,race0", await audit.ExecuteScalarAsync(ct));
+
+        Assert.True(await worker.BeginAsync(1000, ct));
+        await Sql($"UPDATE {table} SET units=6,version='during' WHERE location='B'");
+        target.FailReplacement = ("g2", "A");
+        await Assert.ThrowsAsync<IOException>(() => worker.RunOnceAsync(ct));
+        Assert.Equal(6, Assert.Single(target.Values[("g1", "B")]).Units);
+        Assert.Equal("during0,first1,later0,race0", await audit.ExecuteScalarAsync(ct));
+        target.FailReplacement = null;
+        Assert.True(await worker.RunOnceAsync(ct));
+        Assert.True(target.Values.ContainsKey(("g2", "A")));
+        Assert.Equal("during0,first1,later0,race0", await audit.ExecuteScalarAsync(ct));
     }
 
     [NativeFact]

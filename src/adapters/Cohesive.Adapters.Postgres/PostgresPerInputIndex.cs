@@ -180,8 +180,16 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             if (publishObserved is not null)
             {
                 await using var extend = new NpgsqlCommand($"""
-                    ALTER TABLE {schema}.dirty ADD COLUMN IF NOT EXISTS failed_source text,
-                        ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0
+                    DO $upgrade$
+                    BEGIN
+                        -- Even ADD COLUMN IF NOT EXISTS needs ACCESS EXCLUSIVE on the trigger queue.
+                        IF (SELECT count(*) FROM pg_catalog.pg_attribute
+                            WHERE attrelid='{schema}.dirty'::regclass AND NOT attisdropped
+                              AND attname IN ('failed_source','failures')) < 2 THEN
+                            ALTER TABLE {schema}.dirty ADD COLUMN IF NOT EXISTS failed_source text,
+                                ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0;
+                        END IF;
+                    END $upgrade$;
                     """, conn, tx);
                 await extend.ExecuteNonQueryAsync(ct);
             }
@@ -352,6 +360,16 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
     public async Task<bool> RunOnceAsync(CancellationToken ct = default)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
+        var step = await RunStepAsync(conn, baselineOnly: false, ct);
+        // A busy live queue must still give the rebuild its turn. Recheck the generation,
+        // rate and pause state under the control lock after committing the receipt.
+        if (step.BaselineDue)
+            await RunStepAsync(conn, baselineOnly: true, ct);
+        return step.Worked;
+    }
+
+    async Task<(bool Worked, bool BaselineDue)> RunStepAsync(NpgsqlConnection conn, bool baselineOnly, CancellationToken ct)
+    {
         await using var tx = await conn.BeginTransactionAsync(ct);
         await using var state = new NpgsqlCommand($"SELECT active,building,active=0 OR (rate>0 AND due<=clock_timestamp()),promoting,preparing FROM {schema}.control FOR UPDATE", conn, tx);
         int active;
@@ -366,21 +384,22 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             promoting = r.GetBoolean(3);
             preparing = r.GetBoolean(4);
         }
-        if (active == 0 && building is null) return false;
+        if (active == 0 && building is null) return default;
+        if (baselineOnly && (preparing || !due || building is null)) return default;
         if (preparing)
         {
             await StartGeneration(conn, building ?? throw new InvalidOperationException("Missing generation to prepare."), ct);
             await Execute($"UPDATE {schema}.control SET preparing=false");
             await tx.CommitAsync(ct);
-            return true;
+            return (true, false);
         }
 
         // Lock a dirty row before reading the source. Concurrent writers must re-enqueue after deletion.
         // The trigger upsert also takes a row lock, so a writer cannot slip an uncommitted change past the claim.
-        var resolved = mutable.Count > 0 && await ResolveMutable(conn, tx, ct);
-        var observe = active != 0 ? publishObserved : null;
+        var resolved = !baselineOnly && mutable.Count > 0 && await ResolveMutable(conn, tx, ct);
+        var observe = !baselineOnly && active != 0 ? publishObserved : null;
         var observed = observe is null ? null : await LockObserved(tx, ct);
-        var live = observe is null ? await Claim("dirty", "queued,key") : observed?.Key;
+        var live = baselineOnly ? null : observe is null ? await Claim("dirty", "queued,key") : observed?.Key;
         if (live is not null)
         {
             using var permit = await admission.AcquireAsync(resource, MaterializationIndexSyncWorkloadKind.Realtime, limits, ct);
@@ -393,6 +412,11 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
                 if (building.HasValue) await binding.Target.ReplaceAsync(Generation(building.Value), live, result, ct);
             }
         }
+        if (observe is not null && live is not null)
+        {
+            await tx.CommitAsync(ct);
+            return (true, building.HasValue && due);
+        }
         var worked = resolved || live is not null;
         if (building is int next && due)
         {
@@ -403,7 +427,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
                 await binding.Target.ReplaceAsync(Generation(next), key, result, ct);
                 await Execute($"UPDATE {schema}.control SET completed=completed+1,due=clock_timestamp()+interval '1 second'/greatest(rate,1)");
             }
-            else if (!worked)
+            else if (!worked && !baselineOnly)
             {
                 // Prevent source commits between the final queue check and alias exchange. One lock order for all publications.
                 var tables = WatchedTables();
@@ -428,7 +452,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             worked = true;
         }
         await tx.CommitAsync(ct);
-        return worked;
+        return (worked, false);
 
         async Task<string?> Claim(string table, string order)
         {
