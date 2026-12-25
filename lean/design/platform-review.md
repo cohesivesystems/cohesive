@@ -71,6 +71,8 @@ Preserve [Assurance’s distinction](../../docs/assurance/evidence.md) between m
 
 A Lean proof may discharge an identical obligation already scheduled for SMT. A stock theorem over mathematical integers alone leaves intermediate overflow, codec behavior, interpreter conformance and atomic storage open. Bounded checks, simulation and empirical evaluations retain their limits. A digest covers integrity. Production admission also needs a trusted producer and an explicit evidence policy.
 
+The [infrastructure realization study](Realization.md) applies this distinction to entity handoff and development durability. It includes executable Lean proofs, counterexamples and scoped risk decisions.
+
 ### 5. Independent projections and targets
 
 | Block | Meaning to preserve | Qualification example |

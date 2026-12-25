@@ -172,7 +172,16 @@ public sealed record EntitySnapshot(
 public sealed record EntityWriteRequest(
     EntityObservationSnapshot Entity,
     EntityConcurrencyToken? ExpectedConcurrencyToken = null
-);
+)
+{
+    /// <summary>Transient decision for preparing an authoritative action. Never serialize command evidence.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Cohesive.Transitions.Execution.TransitionDecision? Decision { get; init; }
+
+    /// <summary>Transient selector input, excluded from storage.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public PortableValue? CommandInput { get; init; }
+}
 
 /// <summary>A typed authoring projection of an entity write, including its independent storage concurrency fence.</summary>
 /// <typeparam name="TEntity">CLR candidate type mapped into the repository's canonical entity definition.</typeparam>

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Cohesive.Tests.Model;
 
@@ -45,6 +46,57 @@ public sealed class ObservationTypedDecodeTests
         var input = new Hashtable { [key] = 42 };
         if (!accepted) Assert.Throws<InvalidOperationException>(() => ObservationValue.FromObject(input));
         else Assert.Equal(42, ObservationValue.FromObject(input).GetProperty("converted/é🙂").GetInt32());
+    }
+
+    [Fact]
+    public void ReentrantConverterCannotOverwriteTheOuterDocument()
+    {
+        var options = new JsonSerializerOptions { Converters = { new NestedNumberConverter() } };
+        var row = ObservationValue.FromArray([ObservationValue.FromInt64(42)]);
+        for (var i = 0; i < 4; i++)
+            Assert.Equal(new Numeric(42), row.Deserialize<Numeric>(options));
+    }
+
+    sealed class NestedNumberConverter : JsonConverter<Numeric>
+    {
+        public override Numeric Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            Assert.Equal(JsonTokenType.StartArray, reader.TokenType);
+            Assert.Equal(12345, ObservationValue.FromInt64(12345).Deserialize<int>());
+            Assert.True(reader.Read());
+            var number = reader.GetInt64();
+            Assert.True(reader.Read());
+            Assert.Equal(JsonTokenType.EndArray, reader.TokenType);
+            return new(number);
+        }
+
+        public override void Write(Utf8JsonWriter writer, Numeric value, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void PartialWriteAfterBufferGrowthDoesNotPolluteTheNextDecode()
+    {
+        var text = new string('x', 8192);
+        var value = ObservationValue.FromArray([ObservationValue.FromString(text), ObservationValue.FromBytes(new byte[] { 42 })]);
+        Assert.Throws<InvalidOperationException>(() => value.Deserialize<string[]>());
+        Assert.Equal(7, ObservationValue.FromInt64(7).Deserialize<int>());
+        Assert.Equal(new[] { text, "Kg==" }, value.Deserialize<string[]>(bytesEncoding: ObservationBytesJsonEncoding.Base64String));
+    }
+
+    [Fact]
+    public void WarmScalarDecodeReusesWriterAndBuffer()
+    {
+        var value = ObservationValue.FromInt64(42);
+        for (var i = 0; i < 128; i++)
+            _ = value.Deserialize<int>();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var sum = 0;
+        for (var i = 0; i < 1024; i++)
+            sum += value.Deserialize<int>();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(42 * 1024, sum);
+        Assert.True(allocated < 1024, $"Warm scalar decode allocated {allocated} bytes.");
     }
 
     [Fact]

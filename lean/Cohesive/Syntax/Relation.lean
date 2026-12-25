@@ -2,7 +2,7 @@ import Cohesive.Syntax.Expression
 import Cohesive.Syntax.Shape
 import Cohesive.Relations.Plan
 import Cohesive.Relations.Datalog
-import Cohesive.Relations.MultiEnrichment
+import Cohesive.Relations.RootedProjection
 
 namespace Cohesive.RelationSyntax
 open Lean Elab Term Meta
@@ -111,13 +111,18 @@ scoped macro "enrichment" "{" "on" pred:cohesiveExpr "expect" "many"
     else projectValue "source" none value
   `(CollectionEnrichment.mk _ (path% $name) $p $item $output rfl)
 
-private def singleField (rel : Ident) (pred matched : TSyntax `cohesiveExpr)
-    (fallback : Option (TSyntax `cohesiveExpr)) : MacroM Term := do
-  let p ← ExpressionSyntax.lower "source" (some "lookup") pred
-  let v ← projectValue "source" (some "lookup") matched
+/-- A single match introduces a second row only for the predicate and
+selection. Callers provide the resolvers for their lexical names. -/
+def singleField (rel : Ident) (pred matched : TSyntax `cohesiveExpr)
+    (fallback : Option (TSyntax `cohesiveExpr))
+    (source : TSyntax `cohesiveExpr → MacroM Term := ExpressionSyntax.lower "source" none)
+    (both : TSyntax `cohesiveExpr → MacroM Term := ExpressionSyntax.lower "source" (some "lookup")) :
+    MacroM Term := do
+  let p ← both pred
+  let v ← projectWith both matched
   let missing ← match fallback with
     | none => `(none)
-    | some f => `(some $(← projectValue "source" none f))
+    | some f => `(some $(← projectWith source f))
   `(EnrichmentField.single (path% $rel) $p $v $missing)
 
 /-- Each named relation supplies its own lookup binding. No cross product
@@ -140,9 +145,9 @@ scoped macro "enrichment" "{" "select" fs:projectionFields "}" : term =>
 scoped macro "catalog" "[" roots:term,* "]" : term =>
   `(Catalog.mk [ $[⟨_, $roots⟩],* ] (by decide))
 
--- Resolve only the aliases in scope at this projection. A right-hand field
--- cannot occur in the required half, even if both rows share the same shape.
-private def boundExpr (left : Ident) (right : Option Ident) :=
+/-- Resolve only the aliases in scope at this projection. A right-hand field
+cannot occur in the required half, even if both rows share the same shape. -/
+def boundExpr (left : Ident) (right : Option Ident) :=
   let resolve := fun (id : Ident) => withRef id do
     let (receiver, p) ← ExpressionSyntax.splitField id "expected alias.field"
     if receiver.getId == left.getId then `(Expr.left (path% $p))
@@ -210,6 +215,9 @@ scoped syntax ident "(" (cohesiveExpr)? ")" ("where" cohesiveExpr)? : catalogMea
 declare_syntax_cat catalogOutput
 /-- Project fields from each row. -/
 scoped syntax "select" projectionFields : catalogOutput
+/-- Project matching pairs. An explicit fallback can only see the left row. -/
+scoped syntax "join" ident catalogInput "on" cohesiveExpr "select" projectionFields
+  (&"otherwise" projectionFields)? : catalogOutput
 /-- Preserve unmatched left rows with an absent right projection. -/
 scoped syntax "leftJoin" ident catalogInput "on" cohesiveExpr joinOutput : catalogOutput
 /-- Reduce groups or the entire input and optionally filter the summaries. -/
@@ -271,6 +279,181 @@ private def distinctBinder (name : Ident) (others : List Ident) : MacroM Unit :=
   if others.any (fun id => id.getId == name.getId) then
     Macro.throwErrorAt name "duplicate query binding"
 
+/-- An independent child bag. A keyed collection orders by optional sequence then
+identity, whereas an ordinary collect retains all matches in input order. -/
+scoped syntax "collect" "{" "from" ident "in" ident (&"key" ident)?
+  "where" cohesiveExpr (&"orderBy" ident &"asc")? "select" projectionFields "}" : cohesiveExpr
+
+/-- Select one scalar by identity. No match yields null, two matches fail. -/
+scoped syntax "lookup" &"optional" ident "in" ident &"key" ident &"via" ident
+  "select" cohesiveExpr : cohesiveExpr
+
+/-- Correlate a relation without repeating its source, key or selection. -/
+scoped syntax "collect" "{" "from" ident &"of" ident "where" cohesiveExpr
+  (&"orderBy" ident &"asc")? "}" : cohesiveExpr
+
+private partial def lookupPath (row : Ident) (scope : List Ident)
+    (v : TSyntax `cohesiveExpr) : MacroM Term := do
+  match v with
+  | `(cohesiveExpr| lookup optional $target:ident in $rel:ident key $key:ident
+        via $via:ident select $next:cohesiveExpr) =>
+    distinctBinder target scope
+    let id ← ExpressionSyntax.scopedPath target key
+    let ref ← ExpressionSyntax.scopedPath row via
+    let rest ← lookupPath target (target :: scope) next
+    `(LookupPath.step (path% $rel) (path% $id) (path% $ref) $rest)
+  | `(cohesiveExpr| $column:ident) =>
+    let field ← ExpressionSyntax.scopedPath row column
+    `(LookupPath.field (path% $field))
+  | _ => Macro.throwErrorAt v "expected a target column or another optional lookup"
+
+private def childOrder (child : Ident) (order : Option Ident) : MacroM Term := do
+  let some column := order | `(none)
+  let sequence ← ExpressionSyntax.scopedPath child column
+  `(some (path% $sequence))
+
+private partial def relationFields (row : Ident) (parent : Option Ident)
+    (fields : TSyntax `projectionFields) : MacroM Term :=
+  buildFields fields fun _ v => do
+    let scope := row :: parent.toList
+    match v with
+    | `(cohesiveExpr| lookup optional $_:ident in $_:ident key $_:ident via $_:ident select $_:cohesiveExpr) =>
+      `(EnrichmentField.optional $(← lookupPath row scope v))
+    | `(cohesiveExpr| collect { from $child:ident of $selection:ident
+          where $condition:cohesiveExpr $[orderBy $order:ident asc]? }) =>
+      distinctBinder child scope
+      let pred ← boundExpr row (some child) condition
+      `(Rooted.Relation.collectRows $selection $pred $(← childOrder child order))
+    | `(cohesiveExpr| collect { from $child:ident in $rel:ident $[key $identity:ident]?
+          where $condition:cohesiveExpr $[orderBy $order:ident asc]? select $items:projectionFields }) =>
+      distinctBinder child scope
+      let pred ← boundExpr row (some child) condition
+      match identity, order with
+      | none, none => do
+        let item ← joinFields row (some child) items
+        `(EnrichmentField.gather (path% $rel) $pred $item)
+      | some k, _ => do
+        let item ← relationFields child (some row) items
+        let childKey ← ExpressionSyntax.scopedPath child k
+        `(EnrichmentField.keyed (path% $rel) (path% $childKey) $pred $(← childOrder child order)
+            (ChildProjection.ofFields $item))
+      | _, _ => Macro.throwErrorAt v "orderBy requires a child key"
+    | _ => `(EnrichmentField.value $(← projectWith (boundExpr row parent) v))
+
+/-- A keyed relation can be evaluated on its own or collected by another
+relation. Only an inline selection has a lexical parent. -/
+scoped macro "relation" db:term:max "{" "from" row:ident "in" input:ident
+    &"key" key:ident "select" fields:projectionFields "}" : term => do
+  let id ← ExpressionSyntax.scopedPath row key
+  let projected ← relationFields row none fields
+  `(Rooted.Relation.mk (db := $db) (path% $input) (path% $id) $projected)
+
+/-- Direction belongs to each key, including its exclusive continuation. -/
+declare_syntax_cat pageDirection
+private def ascKeyword := Parser.nonReservedSymbol "asc" (includeIdent := true)
+private def descKeyword := Parser.nonReservedSymbol "desc" (includeIdent := true)
+/-- Smaller values first. -/
+scoped syntax ascKeyword : pageDirection
+/-- Larger values first. -/
+scoped syntax descKeyword : pageDirection
+
+/-- A result selector paired with an optional invocation parameter. -/
+declare_syntax_cat pageOrdering
+/-- Backtrack before the next clause so `limit` remains an ordinary identifier. -/
+scoped syntax atomic(ident pageDirection) (&"after" ident)? : pageOrdering
+
+private def pageKeyword := Parser.nonReservedSymbol "page" (includeIdent := true)
+
+/-- Order the result of a catalog plan. Either all keys have a matching
+`after` parameter, or none do and an optional offset follows the limit.
+The two binders are lexical names only. Elaboration produces `Plan.page`. -/
+scoped syntax:lead (name := pageTerm) atomic(pageKeyword term:max "fun") ident ident "=>" "{"
+  &"orderBy" pageOrdering+ &"limit" term:max (&"offset" term:max)? "}" : term
+
+@[term_elab pageTerm] private def elabPage : TermElab := fun stx _ => do
+  let `(page $input:term fun $row:ident $args:ident => {
+    orderBy $[$entries:pageOrdering]* limit $count:term $[offset $skip:term]? }) := stx
+    | throwUnsupportedSyntax
+  liftMacroM <| distinctBinder args [row]
+  let plan ← elabTerm input none
+  let some ty ← whnfUntil (← instantiateMVars (← inferType plan)) ``Catalog.Plan
+    | throwErrorAt input "expected a catalog plan"
+  let #[_, params, result] := ty.getAppArgs | throwErrorAt input "expected a catalog plan"
+  let mut keys : Array Term := #[]
+  let mut seen : Array Name := #[]
+  let mut seek := false
+  for entry in entries do
+    let `(pageOrdering| $field:ident $dir:pageDirection $[after $arg:ident]?) := entry
+      | throwUnsupportedSyntax
+    let path ← liftMacroM <| ExpressionSyntax.scopedPath row field
+    if seen.contains path.getId then throwErrorAt field "duplicate page key '{field.getId}'"
+    if seen.isEmpty then seek := arg.isSome
+    else if seek != arg.isSome then throwErrorAt entry "supply after on every page key or none"
+    seen := seen.push path.getId
+    let (selector, kind) ← ExpressionSyntax.resolvePath path result
+    let ctor ← if ← isDefEq kind (mkConst ``integer) then `(Catalog.PageKey.number)
+      else if ← isDefEq kind (mkConst ``text) then `(Catalog.PageKey.string)
+      else throwErrorAt field "page keys must be required integer or text fields"
+    let direction ← match dir with
+      | `(pageDirection| asc) => `(Catalog.Direction.asc)
+      | `(pageDirection| desc) => `(Catalog.Direction.desc)
+      | _ => throwUnsupportedSyntax
+    let boundary ← match arg with
+      | none => `(none)
+      | some id => do
+        let parameter ← liftMacroM <| ExpressionSyntax.scopedPath args id
+        let (cursor, actual) ← ExpressionSyntax.resolvePath parameter params
+        unless ← isDefEq actual kind do
+          throwErrorAt id "after parameter '{id.getId}' must match the type of '{field.getId}'"
+        `(some $cursor)
+    keys := keys.push (← withRef entry `($ctor $selector $direction $boundary))
+  if seek then
+    if let some offset := skip then throwErrorAt offset "cannot combine offset with after"
+  let offset ← match skip with | some n => pure n | none => `(0)
+  let spec ← `(Catalog.Page.mk [$keys,*] $count $offset)
+  let specType := mkApp (mkConst ``Catalog.Page) (mkApp2 (mkConst ``Catalog.PageKey) result params)
+  mkAppM ``Catalog.Plan.page #[plan, ← elabTermEnsuringType spec specType]
+
+private def sumKeyword := Parser.nonReservedSymbol "windowSum" (includeIdent := true)
+
+/-- Append a partition total, or a strict prefix sum when ordered. A window
+does not reorder its input. The caller must specify a unique order per partition. -/
+scoped syntax:lead (name := sumTerm) atomic(sumKeyword term:max "fun") ident "=>" "{"
+  ident ":=" ident &"partitionBy" "[" ident,* "]" (&"orderBy" pageOrdering+)? "}" : term
+
+@[term_elab sumTerm] private def elabSum : TermElab := fun stx expected => do
+  let `(windowSum $input:term fun $row:ident => {
+      $name:ident := $value:ident partitionBy [$parts:ident,*] $[orderBy $entries:pageOrdering*]? }) := stx
+    | throwUnsupportedSyntax
+  let plan ← elabTerm input none
+  let some ty ← whnfUntil (← instantiateMVars (← inferType plan)) ``Catalog.Plan
+    | throwErrorAt input "expected a catalog plan"
+  let #[_, _, result] := ty.getAppArgs | throwUnsupportedSyntax
+  let mut seen := #[]
+  let mut keys : Array Term := #[]
+  let mut fields := parts.getElems.map fun p => (p, false)
+  for e in entries.getD #[] do
+    let `(pageOrdering| $field:ident $dir:pageDirection) := e
+      | throwErrorAt e "a sum has no cursor boundary"
+    fields := fields.push (field, ← match dir with
+      | `(pageDirection| desc) => pure true
+      | _ => pure false)
+  for (field, desc) in fields do
+    let path ← liftMacroM <| ExpressionSyntax.scopedPath row field
+    if seen.contains path.getId then throwErrorAt field "duplicate window key"
+    seen := seen.push path.getId
+    let (selector, kind) ← ExpressionSyntax.resolvePath path result
+    let ctor ← if ← isDefEq kind (mkConst ``integer) then `(Catalog.PageKey.number)
+      else if ← isDefEq kind (mkConst ``text) then `(Catalog.PageKey.string)
+      else throwErrorAt field "expected an integer or text window key"
+    let direction ← if desc then `(Catalog.Direction.desc) else `(Catalog.Direction.asc)
+    keys := keys.push (← `($ctor $selector $direction none))
+  let field ← liftMacroM <| ExpressionSyntax.scopedPath row value
+  let ks := keys.take parts.getElems.size
+  let os := keys.extract parts.getElems.size keys.size
+  elabTerm (← `(Catalog.Plan.sumOver $(quote (Schema.label name)) $input (path% $field)
+    [$ks,*] [$os,*])) expected
+
 /-- Grouped queries and derived tables. In a binding such as
 `with totals := scalar demand { sku := r.sku }`, later fields use `r.totals`. -/
 scoped syntax "relation" term:max "fun" ident ":" term:max "=>" "{"
@@ -297,6 +480,15 @@ macro_rules
       input ← `(Catalog.Plan.bind $(quote (Schema.label name)) $input $child
         $(← argumentsFor lower arguments) $observation)
     match output with
+    | `(catalogOutput| join $other:ident $rhs:catalogInput on $test:cohesiveExpr
+        select $fs:projectionFields $[otherwise $fallback:projectionFields]?) => do
+      distinctBinder other [row, param]
+      let right ← queryInput db params rhs
+      let onRow ← boundExpr row (some other) test
+      let miss ← match fallback with
+        | none => `(none)
+        | some columns => `(some $(← joinFields row none columns))
+      `(Catalog.Plan.join $input $right $onRow $(← joinFields row (some other) fs) $miss)
     | `(catalogOutput| leftJoin $other:ident $rhs:catalogInput on $test:cohesiveExpr $out:joinOutput) =>
       distinctBinder other [param]
       let (label, a, b) ← joinOutputTerms row other out
@@ -335,7 +527,7 @@ scoped macro "runQuery" plan:term:max snapshot:term:max partition:term:max
     (ExpressionSyntax.lowerWith fun id => Macro.throwErrorAt id "expected a closed argument") args
   `(Catalog.Plan.run $plan $snapshot $partition $values)
 
-/-- A positive query over one snapshot. -/
+/-- A positive query over snapshot or temporal inputs. -/
 declare_syntax_cat relationBody
 /-- Read all input rows. -/
 scoped syntax "scan" : relationBody
@@ -345,10 +537,31 @@ scoped syntax "from" term:max ("where" cohesiveExpr)? "select" projectionFields 
 scoped syntax "from" term:max "join" term:max "on" cohesiveExpr
   "select" projectionFields : relationBody
 
-/-- Positive queries over one snapshot. Sources may be scans or other typed queries. -/
+/-- Bind a named row over a snapshot query or a temporal relation. -/
+scoped syntax atomic("from" ident "in") term:max ("where" cohesiveExpr)?
+  "select" projectionFields : relationBody
+
+/-- A reusable selection. The binder has an input shape but no source identity. -/
+scoped syntax "relation" "fun" ident ":" term:max "=>" "{" ("where" cohesiveExpr)?
+  "select" projectionFields "}" : term
+
+private def selection (row : Ident) (condition : Option (TSyntax `cohesiveExpr))
+    (fs : TSyntax `projectionFields) : MacroM (Term × Term) := do
+  let pred ← match condition with
+    | some test => boundExpr row none test
+    | none => `(Expr.lit (k := flag) true)
+  return (pred, ← joinFields row none fs)
+
+/-- Positive relational queries over snapshot and temporal sources. -/
 scoped syntax "relation" "{" relationBody "}" : term
 
 macro_rules
+  | `(relation { from $row:ident in $src:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let (pred, columns) ← selection row p fs
+    `(($src).select $pred $columns)
+  | `(relation fun $row:ident : $s:term => { $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
+    let (pred, columns) ← selection row p fs
+    `(Transform.mk (input := $s) $pred $columns)
   | `(relation { scan }) => `(Query.scan)
   | `(relation { from $q:term $[where $p:cohesiveExpr]? select $fs:projectionFields }) => do
     let pred ← match p with

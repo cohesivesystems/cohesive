@@ -1,3 +1,4 @@
+using Cohesive.Execution;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Api.Execution.Services;
@@ -100,6 +101,34 @@ public sealed class ServiceApiBindings
 /// <summary>Publishes a prepared API implementation through native ASP.NET routing.</summary>
 public static class ServiceApiBindingsEndpointExtensions
 {
+    /// <summary>Bind a subject service to prepared storage in an existing host. Each command owns one transaction.</summary>
+    /// <remarks>Use AddCohesiveAuthorization for same-named HTTP policies or supply an explicit resolver.
+    /// The service still enforces its declared grant, scope and resource policy.</remarks>
+    /// <typeparam name="T">Command decision enum.</typeparam>
+    /// <param name="routes">Host receiving the staged routes.</param>
+    /// <param name="group">Frozen subject service with a declared access policy.</param>
+    /// <param name="storage">Prepared, caller-owned service persistence.</param>
+    /// <param name="scope">Trusted transaction authority and physical partition.</param>
+    /// <param name="policies">Optional resolver overriding the host's named policies.</param>
+    /// <returns>The original route builder after complete publication.</returns>
+    /// <exception cref="InvalidOperationException">The group or host lacks an authorization policy.</exception>
+    /// <exception cref="ServiceMappingException">Route coverage or uniqueness failed.</exception>
+    public static IEndpointRouteBuilder MapServices<T>(this IEndpointRouteBuilder routes, ServiceSubjectGroup<T> group,
+        IServicePersistence storage, InteractionAuthorityScope scope, AspNetAuthorizationPolicyResolver? policies = null)
+        where T : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(routes);
+        ArgumentNullException.ThrowIfNull(group);
+        ArgumentNullException.ThrowIfNull(storage);
+        ArgumentNullException.ThrowIfNull(scope);
+        var resolve = policies ?? ApiEndpointRouteBuilderExtensions.HostPolicyResolver(routes)
+            ?? throw new InvalidOperationException("Register AddCohesiveAuthorization or provide a policy resolver.");
+        var endpoints = ServiceApiBindingsBuilder.SubjectEndpoints(group);
+        var prepared = ServiceApiBindingsBuilder.PrepareSubjects(group, endpoints, storage, scope,
+            group.ResolveAuthorization(), _ => resolve);
+        return routes.MapServices(new ServiceApiBindings(new ApiDefinition(endpoints), [prepared]));
+    }
+
     /// <summary>Validates all staged routes before publishing any of them to this host.</summary>
     /// <param name="routes">Native host or route group.</param><param name="model">Prepared service model.</param>
     /// <returns>The native route builder.</returns>

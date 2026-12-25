@@ -219,7 +219,7 @@ def mixed(evals):
 
 
 def exercise_mixed(evals, profile):
-    args = argparse.Namespace(host=BIN / 'fulfillment', artifact=TARGET / f'{profile}.cohesive')
+    args = argparse.Namespace(host=BIN.parent / 'cohesive-runtime', artifact=TARGET / f'{profile}.cohesive')
     slot = 0 if profile == 'mixed' else 1
     primary = json.loads((TARGET / 'benchmark.cohesive').read_bytes())
     secondary = json.loads(args.artifact.read_bytes())
@@ -229,9 +229,9 @@ def exercise_mixed(evals, profile):
         tmp = Path(directory)
         gateway = Gateway(endpoint)
         with serve(gateway) as port, temporary_postgres('postgres:17-alpine') as (url, sql):
-            env = dict(os.environ, COHESIVE_POSTGRES_URL=url, COHESIVE_INVENTORY_PORT=port)
+            env = dict(os.environ, COHESIVE_RESOURCE_primary=url, COHESIVE_RESOURCE_inventory=port)
             def inspect(path):
-                return subprocess.run([args.host, path, '--inspect-infra'], env=env,
+                return subprocess.run([args.host, 'inspect-infra', path], env=env,
                                       timeout=8, capture_output=True)
 
             def reject(edit, reason):
@@ -241,6 +241,8 @@ def exercise_mixed(evals, profile):
                 bad.write_bytes(encode(dict(sha256=hashlib.sha256(encode(payload)).hexdigest(), model=payload)))
                 result = inspect(bad)
                 assert result.returncode and reason in result.stderr, result.stderr
+            reject(lambda i, w: i.update(imports=[dict(i['imports'][1], mode='upsert')]),
+                   b'single PostgreSQL authority')
             # Even retaining every remote receipt does not qualify this placement
             # for the single-authority serial journal.
             reject(lambda i, w: i.update(processes={"postgresJournal": "primary"},
@@ -259,13 +261,13 @@ def exercise_mixed(evals, profile):
             reject(lambda i, w: w[2].update(resource='primary'), b'witness mismatch')
             reject(lambda i, w: w[2].update(strategy='transaction'), b'witness mismatch')
             missing = env.copy()
-            del missing['COHESIVE_INVENTORY_PORT']
-            result = subprocess.run([args.host, args.artifact, '--inspect-infra'], env=missing,
+            del missing['COHESIVE_RESOURCE_inventory']
+            result = subprocess.run([args.host, 'inspect-infra', args.artifact], env=missing,
                                     timeout=8, capture_output=True)
             assert result.returncode and b'missing Cosmos connection' in result.stderr
             assert not gateway.reads
             run = check.visible(evals, tmp)
-            os.environ['COHESIVE_INVENTORY_PORT'] = port
+            os.environ['COHESIVE_RESOURCE_inventory'] = port
             seed = run('--seed')
             keys = [row['sku'] for row in seed['inventory']]
             partitions = {'mixed': ['local'], 'bysku': keys,

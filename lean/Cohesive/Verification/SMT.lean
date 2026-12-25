@@ -9,7 +9,7 @@ mutual
     | .object s => Fields s
     -- Scalar predicates cannot inspect collections or optional records.
     -- Revisit this erasure before adding observers to Expr.
-    | .collection _ | .optional _ => Unit
+    | .collection _ | .nullable _ | .optional _ => Unit
   private abbrev Fields : Shape → Type
     | .nil => Unit
     | .field _ k rest => Term k × Fields rest
@@ -45,7 +45,7 @@ private def literal : (k : Scalar) → k.Val → Build String
 mutual
   private def terms : (k : Contract) → Option (Value k) → Build (Term k)
     | .object s, v => fields s v
-    | .collection _, _ | .optional _, _ => pure ()
+    | .collection _, _ | .nullable _, _ | .optional _, _ => pure ()
     | .scalar k, some v => literal k v
     | .scalar k, none => do
       let ctx ← get
@@ -69,6 +69,7 @@ private def compile (x : Fields s) (y : Fields c) : Expr s c k → Build (Term k
   | .eq a b => do return s!"(= {← compile x y a} {← compile x y b})"
   | .both a b => do return s!"(and {← compile x y a} {← compile x y b})"
   | .le a b => do return s!"(<= {← compile x y a} {← compile x y b})"
+  | .scaleBy a n => do return s!"(* {← compile x y a} {n})"
   | .add a b => do return s!"(+ {← compile x y a} {← compile x y b})"
   | .sub a b => do return s!"(- {← compile x y a} {← compile x y b})"
   | .choose p a b => do return s!"(ite {← compile x y p} {← compile x y a} {← compile x y b})"
@@ -135,7 +136,7 @@ mutual
   private def value (ctx : Context) (m : Model) : (k : Contract) → Term k → Except String (Value k)
     | .object s, v => record ctx m s v
     | .collection _, _ => pure []
-    | .optional _, _ => pure none
+    | .nullable _, _ | .optional _, _ => pure none
     | .scalar k, name => do decodeScalar ctx (← requireValue m[name]? "missing assignment") k
   private def record (ctx : Context) (m : Model) : (s : Shape) → Fields s → Except String (Record s)
     | .nil, _ => pure ()

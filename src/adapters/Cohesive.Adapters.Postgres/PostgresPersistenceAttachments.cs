@@ -166,7 +166,8 @@ public sealed partial class PostgresPersistenceBindings
         await PrepareAdmittedSchemaAsync(services, database, missing, cancellationToken).ConfigureAwait(false);
         var receipts = await PrepareReceiptsAsync(database, cancellationToken).ConfigureAwait(false);
         var outbox = await PrepareOutboxAsync(database, cancellationToken).ConfigureAwait(false);
-        return new(Bind(database, authority), receipts, history, outbox);
+        var persistence = await BindAsync(database, authority, cancellationToken).ConfigureAwait(false);
+        return new(persistence, receipts, history, outbox);
     }
 
     /// <summary>Optional adapter-owned history declaration; contains no native clients.</summary>

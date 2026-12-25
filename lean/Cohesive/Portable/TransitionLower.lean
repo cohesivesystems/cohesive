@@ -50,11 +50,11 @@ def lowerDefault : InputDefault c → Lower Default
   | .missing (k := k) p v => do return ⟨← direct p, .missing, k, v⟩
   | .nullValue (k := k) p v => do return ⟨← direct p, .nullValue, k, v⟩
 
-/-- Lower a flat record in declaration order for publication or interaction bindings. -/
-def eventFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
+/-- Lower a flat record in declaration order for events, interactions or imports. -/
+def recordFields : {shape : Shape} → Expr s c (object shape) → Lower (Projection Column shape)
   | .nil, .lit _ => pure .nil
-  | .field _ (.scalar _) _, .cons v rest => do return .cons (.scalar (← term v)) (← eventFields rest)
-  | _, _ => throw "expected a flat event record"
+  | .field _ (.scalar _) _, .cons v rest => do return .cons (.scalar (← term v)) (← recordFields rest)
+  | _, _ => throw "expected a flat projected record"
 
 -- SMT treats text as abstract atoms. Check every assignment, including both
 -- arms of a branch, before claiming preservation of a UTF-16 length bound.
@@ -113,7 +113,7 @@ private def action (s c : Schema) (owner : Subject) (input : InputContract c) :
   | .plain (.object event), .scalar (.enumeration result), t => do
     admit false event
     useEnum result
-    build s c owner input t (.closed (.plain (object event)) result) (fun v => Emission.record <$> eventFields v) fun
+    build s c owner input t (.closed (.plain (object event)) result) (fun v => Emission.record <$> recordFields v) fun
       | .lit value => pure (.closed value)
       | _ => throw "portable transitions require literal outcomes"
   | .named es, .scalar (.enumeration result), t => do
@@ -121,7 +121,7 @@ private def action (s c : Schema) (owner : Subject) (input : InputContract c) :
     for spec in es do admit false spec.fields
     useEnum result
     build s c owner input t (.closed (.named es) result)
-      (fun v => do return .named ⟨v.contract, ← eventFields v.payload, v.declared⟩) fun
+      (fun v => do return .named ⟨v.contract, ← recordFields v.payload, v.declared⟩) fun
         | .lit value => pure (.closed value)
         | _ => throw "portable transitions require literal outcomes"
   | _, _, _ => throw "expected a record event and closed outcome, or text outputs"

@@ -25,6 +25,7 @@ def StockChanged := shape {
   partition : text, sku : text, change : enumeration StockChange, quantity : integer
 }
 
+open scoped Cohesive.Entity in
 /-- Select only the public stock fields. The binding supplies the partition
 used to look up a row and keeps it out of the response. -/
 def availableStock := query InventoryItem "inventory/available" 1 {

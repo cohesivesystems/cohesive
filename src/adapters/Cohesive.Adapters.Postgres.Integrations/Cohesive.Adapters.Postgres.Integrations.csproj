@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Cohesive.Adapters.Postgres/Cohesive.Adapters.Postgres.csproj" />
+    <ProjectReference Include="../../Cohesive.Api.Execution/Cohesive.Api.Execution.csproj" />
     <ProjectReference Include="../../Cohesive.Integrations/Cohesive.Integrations.csproj" />
     <PackageReference Include="Npgsql" Version="10.0.3" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />

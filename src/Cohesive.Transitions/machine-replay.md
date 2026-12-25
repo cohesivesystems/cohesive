@@ -1,5 +1,25 @@
 # Machine-bound transitions and retries
 
+## Creation
+
+The `CreatesFrom` initializer must match the machine's initial state. Move
+through a guarded edge or use `PreserveMachineState()` to stay there.
+
+```csharp
+var accept = orders.Transition<NewOrder, bool>(new("orders/accept"), new("1"), t => t
+    .CreatesFrom(new("initialize"), input => new Order(input.Id, OrderStatus.Draft, input.Quantity))
+    .Move(lifecycle.Submit, (_, _) => false)
+    .Return(true));
+```
+
+Only the accepted candidate is inserted at version zero under an absence
+check. Initializing directly in a noninitial state fails before admission
+with `transitions.execution.machine.initialStateRequired`. Missing or
+ambiguous matches still fail classification. An insert conflict alone
+cannot prove a replay.
+
+## Retries
+
 Use Cohesive.Transitions.IR for TransitionDecisionKind and TransitionOutcomeDisposition.
 A successful branch must cover its machine effect. For an action that can repeat, declare
 both the ordinary edge and a self-edge on the same action. Guard repeats using stored state

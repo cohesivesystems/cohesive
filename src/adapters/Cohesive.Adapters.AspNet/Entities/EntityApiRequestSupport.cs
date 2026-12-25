@@ -27,10 +27,11 @@ static class EntityApiRequestSupport
         EntityApiCommitContext context,
         EntityApiEndpointOptions options,
         EntityConcurrencyToken? expectedConcurrencyToken,
-        ImmutableArray<InteractionEnvelope> envelopes = default
+        ImmutableArray<InteractionEnvelope> envelopes = default, PortableValue? commandInput = null
         )
     {
-        var write = new EntityWriteRequest(context.NewState.Snapshot, expectedConcurrencyToken);
+        var write = new EntityWriteRequest(context.NewState.Snapshot, expectedConcurrencyToken)
+            { Decision = context.Decision, CommandInput = commandInput };
         if (!envelopes.IsDefaultOrEmpty)
         {
             var outboxRepository = options.OutboxRepositoryResolver(context.HttpContext.RequestServices, options.Entity);

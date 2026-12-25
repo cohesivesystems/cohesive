@@ -30,14 +30,18 @@ impl Adapter {
     }
 
     pub(super) fn methods(&self) -> Vec<Method> {
-        if self.native().is_some() {
-            vec![
+        if let Some((_, table)) = self.native() {
+            let mut methods = vec![
                 Method::ScopedLookup,
                 Method::OrderedLeftJoin,
                 Method::ScopedAggregate,
                 Method::AggregateJoin,
                 Method::CorrelatedAggregate,
-            ]
+            ];
+            if table.page_access.is_some() {
+                methods.push(Method::OrderedPage);
+            }
+            methods
         } else {
             vec![Method::PartitionBatch]
         }
@@ -74,16 +78,55 @@ impl Adapter {
 
 impl Input<'_> {
     pub(super) fn indexed(&self) -> bool {
+        let prefix = |first: Option<&str>, second: Option<&str>| {
+            first == Some(self.name(self.partition))
+                && (self.partition == self.key || second == Some(self.name(self.key)))
+        };
         self.binding.indexes.iter().any(|cols| {
-            cols.first().is_some_and(|s| s == self.name(self.partition))
-                && (self.partition == self.key
-                    || cols.get(1).is_some_and(|s| s == self.name(self.key)))
-        })
+            prefix(
+                cols.first().map(String::as_str),
+                cols.get(1).map(String::as_str),
+            )
+        }) || self
+            .binding
+            .adapter
+            .native()
+            .and_then(|(_, t)| t.page_access.as_ref())
+            .is_some_and(|access| {
+                access.ordered_indexes.iter().any(|cols| {
+                    prefix(
+                        cols.first().map(|k| k.0.as_str()),
+                        cols.get(1).map(|k| k.0.as_str()),
+                    )
+                })
+            })
     }
 
     /// Validate source affinity, the ordered lookup prefix and only guarantees
     /// needed by the demanded slots. SQL-specific evidence lives in the dialect.
     pub(super) fn validate(&self, q: &QueryPlan, slots: &BTreeSet<usize>) -> Admission<()> {
+        self.validate_mapping(q, slots)?;
+        self.require_index()
+    }
+
+    pub(super) fn require_index(&self) -> Admission<()> {
+        let b = self.binding;
+        let fail = |code, reason: String| reject(code, &self.node, format!("{}: {reason}", b.id));
+        if !self.indexed() {
+            return Err(fail(
+                RejectionCode::ScopedIndex,
+                format!(
+                    "missing scoped index ({}, {})",
+                    self.name(self.partition),
+                    self.name(self.key)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    // Page planning can suggest a missing index once mapping is known safe.
+    pub(super) fn validate_mapping(&self, q: &QueryPlan, slots: &BTreeSet<usize>) -> Admission<()> {
         use Guarantee::*;
         let b = self.binding;
         let fail = |code, reason: String| reject(code, &self.node, format!("{}: {reason}", b.id));
@@ -110,16 +153,6 @@ impl Input<'_> {
             return Err(fail(
                 RejectionCode::PartitionDriver,
                 "partition-only access needs allowPartitionDriver".into(),
-            ));
-        }
-        if !self.indexed() {
-            return Err(fail(
-                RejectionCode::ScopedIndex,
-                format!(
-                    "missing scoped index ({}, {})",
-                    self.name(self.partition),
-                    self.name(self.key)
-                ),
             ));
         }
         let numeric = slots

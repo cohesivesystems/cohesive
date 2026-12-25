@@ -8,13 +8,91 @@ namespace Cohesive.Semantics.Tests;
 
 public sealed class DiscoveryCommandTests
 {
-    static async Task<(int Exit, string Output, string Error)> Run(params string[] args)
+    internal static async Task<(int Exit, string Output, string Error)> Run(params string[] args)
     {
         using var output = new MemoryStream();
         using var errors = new StringWriter();
         var io = new CommandIo(Stream.Null, output, errors);
         int code = await Sdk.Cli.Program.Create(io).RunAsync(args);
         return (code, Encoding.UTF8.GetString(output.ToArray()).TrimEnd(), errors.ToString());
+    }
+
+    [Fact]
+    public async Task PreflightSkipsDependentsButStillChecksIndependentBindings()
+    {
+        var plan = new ApplicationPreflight();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plan.EvaluateAsync());
+        Assert.Throws<ArgumentException>(() => plan.Add("consumer", _ => Task.CompletedTask, "unknown"));
+        plan.Add("registration", _ => throw new ArgumentException("duplicate binding"))
+            .Add("worker", _ => throw new Exception("must not execute"), "registration")
+            .Add("catalog", _ => Task.CompletedTask)
+            .Add("unavailable", _ => throw new IOException("sensitive provider text"));
+        Assert.Throws<ArgumentException>(() => plan.Add("catalog", _ => Task.CompletedTask));
+        var results = await plan.EvaluateAsync();
+        Assert.Equal(["failed", "skipped", "passed", "failed"], results.Select(x => x.Status));
+        Assert.Equal("check.prerequisite", results[1].Code);
+        Assert.DoesNotContain("sensitive", results[3].Message);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => plan.EvaluateAsync(new(true)));
+    }
+
+    [Fact]
+    public async Task CheckBuildsAndRunsOnlyOptedInProjectsAndRejectsFalseSuccess()
+    {
+        var directory = Directory.CreateTempSubdirectory("preflight test ");
+        try
+        {
+            var project = Path.Combine(directory.FullName, "Example.csproj");
+            var program = Path.Combine(directory.FullName, "Program.cs");
+            var schema = """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <OutputType>Exe</OutputType>
+                    <NuGetAudit>false</NuGetAudit>
+                  </PropertyGroup>
+                </Project>
+                """;
+            File.WriteAllText(project, schema);
+            File.WriteAllText(Path.Combine(directory.FullName, "NuGet.config"),
+                "<configuration><packageSources><clear/></packageSources></configuration>");
+            File.WriteAllText(program, """System.IO.File.WriteAllText("started", "unexpected");""");
+            using var restore = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("dotnet")
+            {
+                WorkingDirectory = directory.FullName,
+                ArgumentList = { "restore", project },
+                UseShellExecute = false
+            })!;
+            await restore.WaitForExitAsync();
+            Assert.Equal(0, restore.ExitCode);
+
+            var unsupported = await Run("check", "--project", project);
+            Assert.Equal(2, unsupported.Exit);
+            Assert.Contains("check.unsupported", unsupported.Output);
+            Assert.False(File.Exists(Path.Combine(directory.FullName, "started")));
+
+            File.WriteAllText(project, schema.Replace("</PropertyGroup>", "<CohesiveCheck>true</CohesiveCheck></PropertyGroup>"));
+            File.WriteAllText(program, "return 0;");
+            var absent = await Run("check", "--project", project);
+            Assert.Equal(2, absent.Exit);
+            Assert.Contains("check.protocol", absent.Output);
+            File.WriteAllText(program, "this is invalid C#");
+            var broken = await Run("check", "--project", project);
+            Assert.Equal(1, broken.Exit);
+            Assert.Contains("check.build", broken.Output);
+
+            File.WriteAllText(program, """"
+                if (args is not ["--cohesive-check"]) return 3;
+                System.Console.WriteLine("host detail");
+                System.Console.WriteLine("""cohesive.check/v1 [{"name":"catalog","status":"passed"}]""");
+                return 0;
+                """");
+            var valid = await Run("check", "--project", project);
+            Assert.Equal(0, valid.Exit);
+            Assert.DoesNotContain("host detail", valid.Output);
+            using var result = JsonDocument.Parse(valid.Output);
+            Assert.Equal("catalog", result.RootElement.GetProperty("checks")[0].GetProperty("name").GetString());
+        }
+        finally { directory.Delete(recursive: true); }
     }
 
     [Fact]
@@ -99,6 +177,9 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData("durable external HTTP requests", "entity-delivery")]
+    [InlineData("second approval membership", "atomic-service")]
+    [InlineData("PostAs", "atomic-service")]
+    [InlineData("ParticipantGrant", "atomic-service")]
     [InlineData("TryTransition", "atomic-service")]
     [InlineData("GetMany", "atomic-service")]
     [InlineData("handle a rejected transition", "atomic-service")]
@@ -112,6 +193,12 @@ public sealed class DiscoveryCommandTests
     [InlineData("transactional entity creation", "atomic-service")]
     [InlineData("existing ASP.NET host", "atomic-service")]
     [InlineData("ForServices", "atomic-service")]
+    [InlineData("202 204", "atomic-service")]
+    [InlineData("initialize partition", "atomic-service")]
+    [InlineData("PointRead absent", "atomic-service")]
+    [InlineData("per-site settings", "atomic-service")]
+    [InlineData("initialForPartition", "atomic-service")]
+    [InlineData("seed required row", "atomic-service")]
     [InlineData("service composition", "atomic-service")]
     [InlineData("atomic commands", "atomic-service")]
     [InlineData("protected entity reads", "atomic-service")]
@@ -205,6 +292,7 @@ public sealed class DiscoveryCommandTests
 
     [Theory]
     [InlineData(typeof(Cohesive.Processes.Authoring.ProcessContext), "ProcessContext.Transition", "TryTransition")]
+    [InlineData(typeof(Cohesive.Api.Execution.Services.ServiceSubjectBuilder<>), "ServiceSubjectBuilder.Post", "PostAs")]
     [InlineData(typeof(Cohesive.Api.Execution.Services.ServiceSubjectBuilder<>), "ServiceSubjectBuilder.Get", "GetMany")]
     public void ServiceLookupsSuggestRelatedMethods(Type type, string symbol, string related)
     {
@@ -214,6 +302,115 @@ public sealed class DiscoveryCommandTests
         Assert.Contains(result.Related, hit => hit.Signature.Contains("." + related, StringComparison.Ordinal));
         Assert.Contains(related, result.Guidance);
         Assert.Contains("atomic-service", lookup(related, 0).Guidance);
+    }
+
+    [Theory]
+    [InlineData("PostgresDeliveryOptions", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("RequestTimeout", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("RetryAfter", "DeliverFrom", "RequestTimeout + 250 ms")]
+    [InlineData("MaximumRetryDelay", "DeliverFrom", "cap must cover")]
+    [InlineData("outstanding", "RequestEffect", "Use Requires for predicates")]
+    public async Task DeliveryAliasesExposeTheSameConstraintsInCliAndMcp(string alias, string example, string hint)
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", alias);
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains(hint, cli.Output);
+        Assert.Equal(tools.Learn(example: example).Content, cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: alias).Content);
+        Assert.Contains(alias, tools.Learn("entity-delivery").Content);
+    }
+
+    [Fact]
+    public void PreviewAndErrorsGroupAliasesAndPointToTheProcessSeparately()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var names = SdkCatalog.Examples.SelectMany(e => e.Aliases.Prepend(e.Name)).ToArray();
+        Assert.Equal(names.Length, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        const string label = "PostAs (also ParticipantGrant, IActorCommand, PostgresMembershipDirectory)";
+        Assert.Contains(label, tools.Learn("atomic-service").Content);
+        var error = Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn(example: "Unknown"));
+        Assert.Contains(label, error.Message);
+        Assert.Throws<ModelContextProtocol.McpException>(() => tools.Learn("entity-delivery", example: "ParticipantGrant"));
+        var binding = tools.Learn(example: "participantgrant").Content;
+        Assert.Contains(label, binding);
+        Assert.Contains("requireEmptyObject: true", binding);
+        Assert.Contains("snippet ApproveCard", binding);
+        var process = tools.Learn(example: "ApproveCard").Content;
+        Assert.Contains("process.Transition(Approve", process);
+        Assert.DoesNotContain(".PostAs(", process);
+    }
+
+    [Theory]
+    [InlineData("Transition", "if (!changed)")]
+    [InlineData("TryTransition", "Transition aborts on rejection")]
+    [InlineData("PointRead", "card.Entity?.Active ?? false")]
+    public async Task ProcessExamplesExplainTheResultAtTheCallSite(string method, string guidance)
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", method);
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains(guidance, cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: "ProcessContext." + method).Content);
+        var lookup = PackageLookup(typeof(Cohesive.Processes.Authoring.ProcessContext));
+        Assert.Contains(guidance, lookup("ProcessContext." + method, 0).Guidance);
+    }
+
+    [Fact]
+    public void ApprovalLookupsLeadToOneBindingAndDistinguishCallerFromParticipant()
+    {
+        var lookup = PackageLookup(typeof(Cohesive.Api.Execution.Services.ParticipantGrant));
+        Assert.Contains("PostAs", lookup("ParticipantGrant", 0).Guidance);
+        var example = SdkCatalog.FindExample("PostAs").Snippet;
+        Assert.Contains("caller.Id", example);
+        Assert.Contains("r => r.RequestedBy", example);
+        foreach (var name in new[] { "ParticipantGrant", "IActorCommand", "PostgresMembershipDirectory" })
+            Assert.Equal(example, SdkCatalog.FindExample(name).Snippet);
+    }
+
+    [Fact]
+    public async Task ReadinessExamplesLinkHostedChecksToIndependentReads()
+    {
+        var cli = await Run("snippet", "UseStartupReadiness");
+        Assert.Equal(0, cli.Exit);
+        Assert.Contains("AllowDuringStartup(published)", cli.Output);
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        Assert.Equal(cli.Output, tools.Learn(example: "StartupReadPolicy").Content);
+        var lookup = PackageLookup(typeof(Cohesive.Adapters.Postgres.PostgresPartitionServiceExtensions));
+        Assert.Contains("snippet UseStartupReadiness", lookup("IsPostgresPartitionReady", 0).Guidance);
+    }
+
+    [Fact]
+    public async Task RequiredRowsHaveTheSameStartupExampleAcrossDiscoverySurfaces()
+    {
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var cli = await Run("snippet", "AddPostgresPartition");
+        Assert.Equal(0, cli.Exit);
+        var mapping = await Run("snippet", "initialForPartition");
+        Assert.Contains("initialForPartition: campus => new Member", mapping.Output);
+        Assert.Contains("AddPostgresPartition(\"north\")", cli.Output);
+        Assert.Equal(mapping.Output, tools.Learn(example: "initialForPartition").Content);
+        var services = PackageLookup(typeof(Cohesive.Adapters.AspNet.Services.ServiceApiDependencyInjection));
+        Assert.Contains("initialForPartition", services("AddCohesiveServices", 0).Guidance);
+        Assert.Contains("preserves existing values", cli.Output);
+        Assert.Equal(cli.Output, tools.Learn(example: "InitializePartitionAsync").Content);
+        var lookup = PackageLookup(typeof(Cohesive.Processes.Authoring.ProcessContext));
+        foreach (var method in new[] { "PointRead", "RequireValue" })
+            Assert.Contains("AddPostgresPartition", lookup("ProcessContext." + method, 0).Guidance);
+    }
+
+    [Theory]
+    [InlineData("PostgresPersistenceBindings.Bind")]
+    [InlineData("PostgresPersistenceBindings.Entity")]
+    [InlineData("PostgresPersistenceBindings")]
+    [InlineData("PostgresPersistenceRegistration")]
+    [InlineData("PostgresPersistenceRegistration.ValidatePartitionRowAsync")]
+    [InlineData("PostgresPartitionInitialization.Ensure")]
+    [InlineData("AddPostgresPartition")]
+    public void PartitionLookupsPointToTheStartupSnippet(string symbol)
+    {
+        var lookup = PackageLookup(typeof(Cohesive.Adapters.Postgres.PostgresPersistenceBindings));
+        Assert.Contains("snippet AddPostgresPartition", lookup(symbol, 0).Guidance);
     }
 
     [Fact]

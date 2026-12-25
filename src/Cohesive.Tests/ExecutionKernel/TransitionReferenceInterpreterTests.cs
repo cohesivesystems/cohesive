@@ -16,6 +16,37 @@ public sealed class TransitionReferenceInterpreterTests
     static readonly ValueContract Int64Contract = new(new ScalarTypeRef(ScalarTypeKind.Int64));
 
     [Fact]
+    public void EmptyAndSingletonFramesPreserveExactAccessAndDoNotRebuildIndexes()
+    {
+        var access = TransitionObservationAccess.At(FieldPath.FromField("status"));
+        var value = PortableValue.Concrete(StringContract, ObservationValue.FromString("draft"));
+        var entry = new TransitionObservationEntry(access, value);
+        var sparse = TransitionObservationFrame.Sparse([entry]);
+        var full = TransitionObservationFrame.Full(value);
+        var empty = TransitionObservationFrame.Sparse([]);
+
+        Assert.True(sparse.TryGetExact(TransitionObservationAccess.At(FieldPath.FromField("status")), out var found));
+        Assert.Same(value, found);
+        Assert.False(sparse.TryGetExact(TransitionObservationAccess.Whole, out _));
+        Assert.False(sparse.TryGetExact(TransitionObservationAccess.At(FieldPath.FromField("other")), out _));
+        Assert.True(full.TryGetExact(TransitionObservationAccess.Whole, out var whole));
+        Assert.Same(value, whole);
+        Assert.False(full.TryGetExact(access, out _));
+        Assert.False(empty.TryGetExact(access, out _));
+        Assert.Throws<ArgumentException>(() => TransitionObservationFrame.Sparse([entry, entry]));
+        Assert.Throws<ArgumentException>(() => TransitionObservationFrame.Sparse(full.Entries));
+
+        // Full needs a frame, one entry and an array. Empty needs no per-decision index.
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 1024; i++)
+        {
+            GC.KeepAlive(TransitionObservationFrame.Full(value));
+            GC.KeepAlive(TransitionObservationFrame.Sparse([]));
+        }
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 192 * 1024);
+    }
+
+    [Fact]
     public void PreparedObservationContracts_ExtraSparsePathsRetainValidationAndEvidence()
     {
         var fixture = Ek01Fixture();
@@ -215,6 +246,28 @@ public sealed class TransitionReferenceInterpreterTests
     }
 
     [Fact]
+    public void AdmissionDetailFollowsTheCurrentObservationAcrossRepeatedDecisions()
+    {
+        var fixture = Ek01Fixture();
+        var input = Object(fixture.Definition.Input,
+            ("approved", ObservationValue.FromBool(true)),
+            ("decision", ObservationValue.FromString("hold")));
+        TransitionTraceEvent Check(string status)
+        {
+            var decision = TransitionReferenceInterpreter.DecideSparse(fixture.Plan, new(status), input,
+                [Entry(fixture.Plan, "status", ObservationValue.FromString(status)),
+                 Entry(fixture.Plan, "eligible", ObservationValue.FromBool(true))]);
+            return Assert.Single(decision.Evidence.Trace, e => e.Kind == TransitionTraceEventKind.AdmissionEvaluated);
+        }
+
+        var rejected = Check("closed");
+        var admitted = Check("pending");
+        Assert.Equal("false", rejected.Detail);
+        Assert.Equal("true", admitted.Detail);
+        Assert.Same(rejected, Check("closed"));
+    }
+
+    [Fact]
     public void Decide_AdmissionRejectedShortCircuitsBodyAndCommit()
     {
         var fixture = Ek01Fixture();
@@ -380,6 +433,188 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.True(decision.GuaranteeDemands.CommitRequired);
         Assert.False(decision.GuaranteeDemands.AtomicPatchAndEmissions);
         Assert.Equal([FieldPath.FromField("status")], decision.Evidence.ChangedPaths.ToArray());
+    }
+
+    [Theory]
+    [InlineData("same", false)]
+    [InlineData("updated", true)]
+    public void Decide_RepeatedReadsRetainOriginalValueTraceAndFirstReadOrder(string next, bool changed)
+    {
+        var definition = Definition(
+            Sequence("root",
+                Set("write-source", "source", Expr.Const(next)),
+                Set("copy", "copy", Expr.Field("source")),
+                Outcome("done", TransitionOutcomeDisposition.Applied)),
+            observation: ObjectContract(
+                new ObjectFieldTypeDef("copy", StringContract.Type!),
+                new ObjectFieldTypeDef("source", StringContract.Type!)));
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        var original = new[]
+        {
+            Entry(plan, "copy", ObservationValue.FromString("old")),
+            Entry(plan, "source", ObservationValue.FromString("same"))
+        };
+
+        var decision = TransitionReferenceInterpreter.DecideSparse(plan, new("mixed"), input, original);
+        Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Equal(changed ? 2 : 1, decision.Patch.Length);
+        Assert.Equal("copy", decision.Patch[^1].Path.ToString());
+        Assert.Equal("same", decision.Patch[^1].After.Value?.String);
+        var full = TransitionReferenceInterpreter.DecideFullState(plan, new("mixed"), input,
+            Object(definition.Observation, ("copy", ObservationValue.FromString("old")),
+                ("source", ObservationValue.FromString("same"))));
+        Assert.Equivalent(decision, full, strict: true);
+        Assert.Equal(["source", "copy", "source"], decision.Evidence.Trace
+            .Where(item => item.Kind == TransitionTraceEventKind.ObservationRead)
+            .Select(item => item.Access!.Path!.Value.ToString()).ToArray());
+        Assert.Equal([changed, true], decision.Evidence.Trace
+            .Where(item => item.Kind == TransitionTraceEventKind.PatchExecuted)
+            .Select(item => item.Changed!.Value).ToArray());
+        Assert.Equal(["source", "copy"], decision.GuaranteeDemands.ConcurrencyObservations
+            .Select(access => access.Path!.Value.ToString()).ToArray());
+
+        var conflict = TransitionReferenceInterpreter.DecideSparse(plan, new("stale"), input, original,
+            [Entry(plan, "copy", ObservationValue.FromString("new")),
+             Entry(plan, "source", ObservationValue.FromString("different"))]);
+        Assert.Equal(TransitionDecisionKind.Conflict, conflict.Kind);
+        Assert.Equal(["source", "copy"], conflict.Conflicts.Select(c => c.Access.Path!.Value.ToString()).ToArray());
+        Assert.Empty(conflict.Patch);
+    }
+
+    [Theory]
+    [InlineData(2, -1)]
+    [InlineData(3, 1)]
+    [InlineData(4, -1)]
+    [InlineData(6, -1)]
+    public void CandidateReadsPreserveWritesAndEvidenceAcrossIndexCreation(int count, int unchanged)
+    {
+        var names = Enumerable.Range(0, count).Select(i => $"value{i}").ToArray();
+        var observation = ObjectContract([.. names.Select(name => new ObjectFieldTypeDef(name, Int64Contract.Type!))]);
+        var definition = new CanonicalTransitionDefinition(
+            new(new ObjectTypeRef([])), observation, StringContract, [],
+            Sequence("root",
+                [.. names.Select((name, i) => (TransitionNode)Set($"set-{i}", name, Expr.Const(i + 1))),
+                 Outcome("done", TransitionOutcomeDisposition.Applied)]),
+            [.. names.Select((name, i) => new TransitionInvariant(
+                new($"check-{i}"), Expr.Eq(Expr.Field(name), Expr.Const(i + 1))))]);
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        var values = names.Select((name, i) => (name, value: ObservationValue.FromInt64(i == unchanged ? i + 1 : 0))).ToArray();
+        var full = TransitionReferenceInterpreter.DecideFullState(
+            plan, new("update"), input, Object(observation, values));
+        var sparse = TransitionReferenceInterpreter.DecideSparse(
+            plan, new("update"), input, [.. values.Select(pair => Entry(plan, pair.name, pair.value))]);
+
+        Assert.Equivalent(full, sparse, strict: true);
+        Assert.Equal(TransitionDecisionKind.Applied, full.Kind);
+        Assert.Equal(names.Where((_, i) => i != unchanged), full.Patch.Select(patch => patch.Path.ToString()));
+        Assert.Equal(names, full.Evidence.Trace.Where(item => item.Kind == TransitionTraceEventKind.ObservationRead)
+            .Select(item => item.Access!.Path!.Value.ToString()));
+        var writes = full.Evidence.Trace.Where(item => item.Kind == TransitionTraceEventKind.PatchExecuted).ToArray();
+        Assert.Equal(count, writes.Length);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal(values[i].value.Int64, writes[i].Before!.Value?.Int64);
+            Assert.Equal(i + 1L, writes[i].After!.Value?.Int64);
+            Assert.Equal(i != unchanged, writes[i].Changed);
+        }
+    }
+
+    [Fact]
+    public void NestedCandidateReconstructsParentWithoutChangingOriginalOrTrace()
+    {
+        var profile = new ObjectTypeRef([new("status", StringContract.Type!), new("id", Int64Contract.Type!)]);
+        var observation = ObjectContract(new("profile", profile), new("expected", profile));
+        var definition = new CanonicalTransitionDefinition(
+            new(new ObjectTypeRef([])), observation, StringContract, [],
+            Sequence("root",
+                new UpdateTransitionNode(new("approve"), FieldPath.Parse("profile.status"),
+                    new SetTransitionPatch(Expr.Const("approved"))),
+                Outcome("done", TransitionOutcomeDisposition.Applied)),
+            [new(new("check"), Expr.Eq(Expr.Field("profile"), Expr.Field("expected")))]);
+        var plan = Compile(definition);
+        var original = ObservationValue.FromObject(new { status = "pending", id = 1 });
+        var expected = ObservationValue.FromObject(new { status = "approved", id = 1 });
+        var decision = TransitionReferenceInterpreter.DecideFullState(plan, new("parent"),
+            EmptyInput(definition.Input), Object(observation, ("profile", original), ("expected", expected)));
+
+        Assert.Equal(TransitionDecisionKind.Applied, decision.Kind);
+        Assert.Equal("pending", original.GetProperty("status").String);
+        Assert.Equal("profile.status", Assert.Single(decision.Patch).Path.ToString());
+        Assert.Equal(["profile.status", "profile", "expected"],
+            decision.Evidence.ActualReads.Select(access => access.Path!.Value.ToString()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiteralOutcomeSharesImmutableValueAndMetadataAcrossActivations(bool typed)
+    {
+        Expr result = typed
+            ? new LiteralExpr(StringContract.Type!, ObservationValue.FromString("ok"))
+            : Expr.Const("ok");
+        var plan = Compile(Definition(Sequence("root",
+            new OutcomeTransitionNode(new("done"), TransitionOutcomeDisposition.NoChange, result))));
+        TransitionDecision Run(string id) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(id), EmptyInput(plan.Definition.Input), []);
+
+        var first = Run("first");
+        var second = Run("second");
+        Assert.Equal("ok", first.Outcome?.Value?.String);
+        Assert.Same(first.Outcome, second.Outcome);
+        Assert.NotEqual(first.Evidence.Activation, second.Evidence.Activation);
+        Assert.Equal(TransitionTraceEventKind.OutcomeReturned, Assert.Single(first.Evidence.Trace).Kind);
+        Assert.Equal(first.Evidence.Trace.ToArray(), second.Evidence.Trace.ToArray());
+    }
+
+    [Fact]
+    public async Task ReusedTraceMetadataDoesNotShareWritesOrNormalizedOutcomes()
+    {
+        var definition = Definition(Sequence("root",
+            Set("set-status", "status", Expr.Const("same")),
+            Outcome("outcome", TransitionOutcomeDisposition.Applied, "ok")),
+            observation: ObjectContract(new ObjectFieldTypeDef("status", StringContract.Type!)));
+        var plan = Compile(definition);
+        var input = EmptyInput(definition.Input);
+        TransitionDecision Run(string value) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(value), input, [Entry(plan, "status", ObservationValue.FromString(value))]);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 64)
+            .Select(i => Task.Run(() => Run(i % 2 == 0 ? "same" : $"old-{i}"))));
+        var reference = Run("other").Evidence.Trace;
+        for (var i = 0; i < results.Length; i++)
+        {
+            var decision = results[i];
+            var events = decision.Evidence.Trace;
+            Assert.Equal([0, 1, 2], events.Select(item => item.Sequence));
+            Assert.Equal(TransitionTraceEventKind.ObservationRead, events[0].Kind);
+            Assert.Equal("status", events[0].Access!.Path!.Value.ToString());
+            Assert.NotSame(reference[1], events[1]);
+            Assert.Equal(i % 2 == 0 ? "same" : $"old-{i}", events[1].Before!.Value?.String);
+            Assert.Equal(i % 2 != 0, events[1].Changed);
+            Assert.Equal(i % 2 == 0 ? TransitionDecisionKind.NoChange : TransitionDecisionKind.Applied, decision.Kind);
+            Assert.Equal(decision.Kind.ToString(), events[2].Detail);
+        }
+        var next = Run("other").Evidence.Trace;
+        Assert.Same(reference[0], next[0]);
+        Assert.Same(reference[2], next[2]);
+        Assert.NotSame(reference[1], next[1]);
+    }
+
+    [Fact]
+    public void InputDependentOutcomeRemainsLocalToEachActivation()
+    {
+        var plan = Compile(Definition(Sequence("root",
+            new OutcomeTransitionNode(new("done"), TransitionOutcomeDisposition.NoChange, Expr.Param("message"))),
+            input: ObjectContract(new ObjectFieldTypeDef("message", StringContract.Type!))));
+        TransitionDecision Run(string message) => TransitionReferenceInterpreter.DecideSparse(
+            plan, new(message), Object(plan.Definition.Input, ("message", ObservationValue.FromString(message))), []);
+
+        var first = Run("first");
+        var second = Run("second");
+        Assert.Equal("second", second.Outcome?.Value?.String);
+        Assert.Equal("first", first.Outcome?.Value?.String);
     }
 
     [Fact]
@@ -587,6 +822,8 @@ public sealed class TransitionReferenceInterpreterTests
             [],
             Sequence(
                 "root",
+                new EmitTransitionNode(new("emit-eligible"), InteractionReference(),
+                    Expr.Field(TransitionBindingIds.After, "eligible")),
                 new UpdateTransitionNode(new("set-raw"), FieldPath.FromField("raw"), new SetTransitionPatch(Expr.Const(10))),
                 Outcome("outcome", TransitionOutcomeDisposition.Applied, "ok")),
             [new(new("eligible-invariant"), Expr.Eq(Expr.Field("eligible"), Expr.Const(true)))]);
@@ -622,11 +859,17 @@ public sealed class TransitionReferenceInterpreterTests
         Assert.Equal(System.Text.Json.JsonSerializer.Serialize(full), System.Text.Json.JsonSerializer.Serialize(fromOrdinal));
         Assert.Equal(TransitionDecisionKind.Applied, full.Kind);
         Assert.Equal(["raw", "normalized", "eligible"], full.Patch.Select(static patch => patch.Path.ToString()));
+        Assert.Equal(ObservationValue.FromBool(true), Assert.Single(full.Emissions).Payload.Value);
         AssertTraceOrder(
             full,
             TransitionTraceEventKind.PatchExecuted,
             TransitionTraceEventKind.DerivedFieldRecomputed,
             TransitionTraceEventKind.InvariantEvaluated);
+        AssertTraceOrder(
+            full,
+            TransitionTraceEventKind.DerivedFieldRecomputed,
+            TransitionTraceEventKind.InvariantEvaluated,
+            TransitionTraceEventKind.EmissionProduced);
     }
 
     [Fact]

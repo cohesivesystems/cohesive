@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -515,43 +514,37 @@ public static class ProcessReferenceIdentities
 
     static string Derive(string prefix, string purpose, params ReadOnlySpan<string> fields)
     {
-        var canonical = new ArrayBufferWriter<byte>();
-        Append(canonical, Version);
-        Append(canonical, purpose);
+        // Preserve the v1 decimal UTF-8 byte lengths and delimiters. Keep stack
+        // use bounded even for long caller-supplied identities.
+        var capacity = checked(FieldCapacity(Version) + FieldCapacity(purpose));
         foreach (var field in fields)
-        {
-            Append(canonical, field);
-        }
+            capacity = checked(capacity + FieldCapacity(field));
+        Span<byte> canonical = capacity <= 512 ? stackalloc byte[capacity] : new byte[capacity];
+        var used = Append(canonical, Version);
+        used += Append(canonical[used..], purpose);
+        foreach (var field in fields)
+            used += Append(canonical[used..], field);
 
-        return prefix + Convert.ToHexStringLower(SHA256.HashData(canonical.WrittenSpan));
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(canonical[..used], digest);
+        Span<char> hex = stackalloc char[2 * SHA256.HashSizeInBytes];
+        if (!Convert.TryToHexStringLower(digest, hex, out var written))
+            throw new InvalidOperationException("Invalid Process identity digest length.");
+        return string.Concat(prefix, hex[..written]);
     }
 
-    static void Append(ArrayBufferWriter<byte> writer, string value)
+    // A nonnegative Int32 needs at most ten decimal digits plus ':' and ';'.
+    static int FieldCapacity(string value) => checked(12 + Encoding.UTF8.GetByteCount(value));
+
+    static int Append(Span<byte> destination, string value)
     {
         var byteCount = Encoding.UTF8.GetByteCount(value);
-        WriteAscii(writer, byteCount.ToString(CultureInfo.InvariantCulture));
-        WriteByte(writer, (byte)':');
-
-        var destination = writer.GetSpan(byteCount);
-        writer.Advance(Encoding.UTF8.GetBytes(value, destination));
-        WriteByte(writer, (byte)';');
-    }
-
-    static void WriteAscii(ArrayBufferWriter<byte> writer, string value)
-    {
-        var destination = writer.GetSpan(value.Length);
-        for (var index = 0; index < value.Length; index++)
-        {
-            destination[index] = (byte)value[index];
-        }
-
-        writer.Advance(value.Length);
-    }
-
-    static void WriteByte(ArrayBufferWriter<byte> writer, byte value)
-    {
-        writer.GetSpan(1)[0] = value;
-        writer.Advance(1);
+        if (!byteCount.TryFormat(destination, out var used, provider: CultureInfo.InvariantCulture))
+            throw new InvalidOperationException("Invalid Process identity field length.");
+        destination[used++] = (byte)':';
+        used += Encoding.UTF8.GetBytes(value, destination[used..]);
+        destination[used++] = (byte)';';
+        return used;
     }
 
     static void RequireContinuation(ProcessContinuationIdentity continuation)

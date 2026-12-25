@@ -13,7 +13,7 @@ implementation and operating conditions that earned it.
 | --- | --- | --- |
 | [Native target](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryTargetProfile.cs) and [source reader](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQuerySourceTargetProfile.cs) | A tagged [adapter](src/plan/query/adapter.rs) couples its version to its own evidence. The planner distinguishes a statement compiler from a key reader. | A shared domain alone cannot qualify a join between different compilers. |
 | [Binding validator](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryBindingSemanticValidator.cs) and [compiler tests](../src/Cohesive.Tests/Postgres/PostgresRelationQueryCompilerTests.cs) | Derive field demand from both sides of the predicate, scope, projections and correlation. Check SQL encoding and nullability for the selected fields. | An ID-only query requires ID, partition and order key. Dropping the predicate column fails. Omitting quantity and inventory succeeds. |
-| [SQL construction](../src/adapters/Cohesive.Adapters.Sql/README.md), [parameter slots](../src/adapters/Cohesive.Adapters.Sql/SqlParameterSlots.cs) and [PostgreSQL dialect](../src/adapters/Cohesive.Adapters.Postgres/PostgresSqlDialect.cs) | The [SQL renderer](src/plan/query/sql.rs) shares quoting, slot reuse, ordering and query construction. Dedicated typed partition and argument slots avoid name collisions. | Check quoted physical names, 63 versus 64 UTF-8 bytes, one reused partition slot and deterministic fingerprints after mapping reordering. |
+| [SQL construction](../src/adapters/Cohesive.Adapters.Sql/README.md), [parameter slots](../src/adapters/Cohesive.Adapters.Sql/SqlParameterSlots.cs) and [PostgreSQL dialect](../src/adapters/Cohesive.Adapters.Postgres/PostgresSqlDialect.cs) | The [SQL DSL](SQL.md) shares identifier validation, quoting and slot reuse across [query lowering](src/plan/query/sql.rs) and mutations. Dedicated typed partition and argument slots avoid name collisions. | Check quoted physical names, 63 versus 64 UTF-8 bytes, one reused partition slot and deterministic fingerprints after mapping reordering. |
 | [SQLite compiler](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs) and [target](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryTargetProfile.cs) | Dialects own equality, Boolean representation, identifier comparison and JSON construction. A dedicated non-null ordinal witnesses right-side presence and preserves input occurrence order. | Execute both dialects. Compare missing inventory, zero stock, Boolean values, repeated matches and cross-partition keys with Lean. |
 | [Composed preparation](../src/adapters/Cohesive.Adapters.Postgres/PostgresComposedQueryPreparation.cs) and [prefix selection](../src/adapters/Cohesive.Adapters.Postgres/PostgresPersistenceBindings.Split.cs) | The [lookup planner](src/plan/query/access.rs) checks one closed split below the final join. It prepares the transferred fields once and prefers a complete statement. | Project only permitted columns. Reject a split under database-only or single-snapshot policy. |
 | [Reader policy](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQuerySourcePolicy.cs) and [reader tests](../src/Cohesive.Tests/Postgres/PostgresRelationQuerySourceReaderTests.cs) | Validate requested batch width against reader capacity. Check each distinct key's UTF-8 length before lookup. Probe for one excess driver row. | Reject a multibyte oversized key and exhausted transfer, fan-out, result or trip budgets without partial results. |
@@ -229,8 +229,141 @@ quota. A failed automatic checkpoint fails publication of that delivery.
   completeness guarantees.
 - **Runtime qualification.** The Rust CLI trusts supplied storage evidence.
   Registration against actual metadata, connection affinity across registries,
-  keyset paging, continuation integrity and provider telemetry remain open.
+  provider continuation tokens and provider telemetry remain open.
+  [Native keyset paging](../lean/design/Storage.md#native-page-placement)
+  uses parameterized SQL on PostgreSQL and SQLite.
   The work guard and simulated payload counters do not measure provider
   memory, wire bytes or billed reads. The current SQL recipe requires
   non-null scalar inputs and a unique ordinal. Nullable operands, contributor
-  identity, wider joins, temporal values and paging need separate contracts.
+  identity, wider joins, temporal values and nested paging need separate contracts.
+
+## Joined and grouped page orders
+
+[SQLite join compilation](../src/adapters/Cohesive.Adapters.SQLite/SqliteRelationQueryCompiler.cs)
+retains left identity when the matched right fields cover a unique key.
+Its [multiplication tests](../src/Cohesive.Adapters.SQLite.Tests/SqliteRelationQueryCompilerTests.cs)
+show why a left ID alone can fail. Rust admits the same cardinality
+argument for a direct right lookup. The Lean optional right record has
+no required identity to break a one-to-many tie. A subsequent GROUP BY
+can recover a total key after counting every match.
+
+[PostgreSQL compilation](../src/adapters/Cohesive.Adapters.Postgres/PostgresRelationQueryCompiler.cs)
+requires an exact unique final order independent of outer absence and
+separates grouping from paging. Rust proves uniqueness across the tuple,
+including fixed equality fields and varying group keys. It retains the
+[whole-input checks](AGGREGATES.md) for both dialects. See the
+[worked plans](../lean/design/Storage.md#paging-joined-rows-and-totals)
+for the ASCII constraint and separate index recommendations.
+
+## Ordered relational computations
+
+The warehouse C# implementation in `cohesive-evals` builds claims with
+`RelationQuery` and then walks sorted tickets with a per-SKU dictionary.
+The C# [SQL window builder](../src/adapters/Cohesive.Adapters.Sql/SqlWindowExpressions.cs)
+keeps the ordering inside the window. The Lean query model makes the
+calculation explicit and preserves encounter order for later operators.
+
+```lean
+def totals := windowSum demand fun d => {
+  total := d.requested partitionBy [d.orderId]
+}
+
+def competition := windowSum claims fun c => {
+  prior := c.requested partitionBy [c.sku] orderBy c.priority desc c.orderId asc
+}
+```
+
+Both computations add one integer column to every input row. An empty
+partition key list means one global partition. Without an ordering the
+frame contains the whole partition. With an ordering it contains only
+strictly preceding rows, so the first prefix is zero. Keys must be distinct
+integer or text fields. Ties in a partition fail the query. Text follows
+UTF-16 ordinal order, including across the supplementary character boundary.
+[Lean](../lean/Cohesive/Relations/Plan.lean) enumerates peers directly.
+[Rust](src/plan/query/page.rs) sorts positions and accumulates in i128.
+Each published sum must fit i64.
+
+For allocation, combine repeated lines before checking completeness. Filter
+out invalid tickets before computing competition. A projected join with
+`otherwise` emits one left-only projection on a miss, for example zero stock.
+With fixed nonnegative stock and positive demands, the amount consumed by
+earlier tickets equals `min(stock, prior)`. Each grant is the smaller of the
+request and the remaining stock. Only then compute each order's granted total.
+
+### Grouped reads on PostgreSQL
+
+A Lean `GroupedView` binds a catalog query to a paired list and detail GET.
+The query must use one text parameter and the exact registered sources of
+a single PostgreSQL deployment. The [compiler](src/plan/query/sql/ordered.rs)
+supports flat scans, filters, projections, projected joins, grouping with
+keys, counts and sums, and both sum frames. It rejects other operators at
+admission. The deployment pins the additional query separately so adding
+the read preserves the application ledger identity.
+
+A single statement reads the ledger and the external tables under one snapshot.
+The strict frame uses `ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING`.
+PostgreSQL sums bigint inputs in numeric and checks narrowing. A separate
+duplicate check in the statement rejects ambiguous orders even if a later
+filter would hide the offending rows. Location equality preserves native
+index access and verifies ordinal equality. Ledger identities use the key
+column. Quantities reuse the same precise-or-scaled read as online migration.
+
+The [group projection](src/plan/view/grouped.rs) requires constant header,
+priority and visibility per key and unique child keys. The list selects
+visible groups by descending priority and ascending key, then applies
+`take`. Detail appends the key to the route and can return hidden or
+lower-ranked groups. Both read the complete result before selection.
+The row limit applies to the flat result and the byte limit to both
+the transferred JSON and the final web-encoded response. As with ordinary
+views, exceeding either budget returns 422 `ReadResultTooLarge`. The C#
+collection reader similarly treats exceeding a result limit as a domain
+error. Missing storage returns 503 `repositoryUnavailable`, while ambiguous
+ordering or invalid computation data returns 500 `executionFailed`. Both
+routes return 405 with `Allow: GET` for other methods.
+
+The SQL limit allows one extra row. Regardless of branch order, a duplicate
+marker either reaches the host or the host has already received too many rows
+to publish a result. These limits do not cap database work. SQL execution recomputes on demand.
+
+SQLite shares window rendering. The grouped executor currently requires
+PostgreSQL for exact accumulation, ordinal order and the ledger snapshot.
+Standalone normalized database placement rejects these new operators
+until the adapter can also preserve encounter order and semantic failures.
+See [differential fixtures](../lean/Tests/Queries.lean) and the
+[live read checks](examples/fulfillment/remainder.py).
+
+## Optional keyed members on a point GET
+
+The C# warehouse reads a projected inventory entity with an embedded order
+limit. The inherited Lean ledger has no such field. The allocation contract
+requires the response to omit the limit on legacy rows. A deployment can
+extend just the GET, leaving workflow reads and the existing row shape alone.
+
+```lean
+private def limits := shape { sku : text, max_per_order : integer }
+
+def withLimits (base : Deployment) : Deployment :=
+  { base with lookups := [
+      .integerField "stock" stockSummary "warehouse_limits" limits
+        (fun l => l.sku) (fun l => l.max_per_order) "maxPerOrder" 1 2147483647] }
+```
+
+The deployment digest pins this GET. The linker requires the actual point
+query and a fresh response label. The PostgreSQL interpreter supports one
+optional int32 member per GET and one dedicated table per binding. The
+table belongs exclusively to this deployment scope. Keys are local entity
+IDs. Shared multi-tenant tables and remote authorities are unsupported.
+
+Run `cohesive-runtime lookup-schema <deployment>` and apply the printed
+DDL with the migration role before verification. The command never connects
+or modifies existing tables. The host verifies the text primary key and
+required integer column, then checks the declared range at read time even
+on preexisting tables. There is no write grant or default value.
+
+The [SQL compiler](src/plan/query/tables.rs) uses one statement and the
+normal ledger route. As in the C# PostgreSQL and SQLite left joins, a
+missing right row preserves the left row. The [reader](src/host/postgres/lookup.rs)
+projects through the linked point query, omits the unmatched member and
+returns 404 for a missing entity even if a lookup exists. Invalid values
+and duplicate matches fail with 500. Storage outages return 503. This
+presentation adds no order acceptance or reservation policy.

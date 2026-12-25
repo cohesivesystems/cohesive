@@ -18,25 +18,17 @@ def selection : IR.Selection F → Expr F
   | .left p => .entity p
   | .right p => .command p
 
-/-- Erase result indices after checking the expression. The caller supplies
-the lexical binding projection for its evaluation context. -/
-def expression (field : F → Expr G) : {k : Scalar} → IR.Expression F k → Expr G
-  | .enumeration e, .lit v => .«case» e.id v.id
-  | k, .lit v => .lit ⟨k, v⟩
-  | _, .field p => field p
-  | _, .eq a b => .eq (expression field a) (expression field b)
-  | _, .le a b => .le (expression field a) (expression field b)
-  | _, .both a b => .both (expression field a) (expression field b)
-  | _, .choose p a b => .choose (expression field p) (expression field a) (expression field b)
-  | _, .add a b => .add (expression field a) (expression field b)
-  | _, .sub a b => .sub (expression field a) (expression field b)
-
 private def term (e : IR.Transition.Term k) : Expr String := expression selection e
 
-/-- Erase the checked field indices at the wire boundary. -/
-def columns : {s : Shape} → Projection IR.Transition.Column s → List (String × Expr String)
+/-- Erase checked row indices with the caller's lexical binding projection. -/
+def scalarColumns (field : F → Expr String) :
+    {s : Shape} → Projection (IR.ScalarColumn F) s → List (String × Expr String)
   | .nil, .nil => []
-  | .field name _ _, .cons (.scalar v) rest => (name, term v) :: columns rest
+  | .field name _ _, .cons (.scalar v) rest =>
+    (name, expression field v) :: scalarColumns field rest
+
+/-- A transition can reference both state and command fields. -/
+def columns {s : Shape} (xs : Projection IR.Transition.Column s) := scalarColumns selection xs
 
 private def emission : IR.Transition.Emission out → Emission String
   | .text v => .text (term v)

@@ -24,6 +24,12 @@ public sealed class AtomicProcessExecution<TResult>
     /// </summary>
     public bool IsCardinalityMismatch => FailedWith(ProcessExecutionDiagnosticCodes.AtomicCardinalityMismatch);
 
+    /// <summary>A required reaction refused the publication and the entire attempt rolled back.</summary>
+    public bool IsAdmissionRejected => FailedWith(ProcessExecutionDiagnosticCodes.AtomicAdmissionRejected);
+
+    /// <summary>The target of a strict atomic transition was absent.</summary>
+    public bool IsSubjectMissing => FailedWith(ProcessExecutionDiagnosticCodes.AtomicSubjectMissing);
+
     bool FailedWith(string code) => Execution.Decision.Disposition == ProcessActivationDisposition.Failed
         && Execution.Evidence.CompletedOperations.Values.Any(operation => operation.Failure?.Code == code);
 

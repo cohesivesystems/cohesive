@@ -51,6 +51,13 @@ operands `F`, so Rust reuses the same tree with table and column slots. -/
 inductive Node (F S : Type) where
   /-- An exact entity revision on the wire. -/
   | scan : S → Node F S
+  /-- Ordered page with resolved sort and continuation fields. -/
+  | page : Node F S → Catalog.Page (Catalog.PageColumn F) → Node F S
+  /-- Partition total or strictly preceding sum. -/
+  | sumOver : String → Node F S → F → List (Catalog.PageColumn F) → List (Catalog.PageColumn F) → Node F S
+  /-- A missed pair produces either no output or one fallback row. -/
+  | join : Node F S → Node F S → Expr F → List (String × Expr F) →
+      Option (List (String × Expr F)) → Node F S
   /-- Retain matching occurrences. -/
   | filter : Node F S → Expr F → Node F S
   /-- Named output expressions in slot order. -/

@@ -79,4 +79,56 @@ def orderCoverage := relation sources fun p : DemandFilter => {
   select { id := o.id, lines := o.lines }
 }
 
+/-- Retain both ordered values of the last row returned for this order. -/
+def ReservationSeek := shape { orderId : text, afterQuantity : integer, afterId : text }
+
+/-- Keep column aliases independent of physical names and filter out releases. -/
+def scopedLines := relation sources fun p : ReservationSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  select { line := r.id, units := r.quantity, released := r.released }
+}
+
+/-- Continue with lower quantities or greater line IDs at equal quantity. -/
+def seekLines := page scopedLines fun row p => {
+  orderBy
+    row.units desc after p.afterQuantity
+    row.line asc after p.afterId
+  limit 2
+}
+
+/-- The optional stock lookup must preserve the identity of each reservation. -/
+def linesWithStock := relation sources fun p : ReservationSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  leftJoin i in InventoryItem on r.sku == i.sku
+  select { line := r.id, units := r.quantity, sku := r.sku }
+  optional stock { available := i.available }
+}
+
+/-- Continue the reservation order with stock attached to each selected line. -/
+def seekStockLines := page linesWithStock fun row p => {
+  orderBy
+    row.units desc after p.afterQuantity
+    row.line asc after p.afterId
+  limit 2
+}
+
+/-- Rank the aggregate result using the complete varying group key for ties. -/
+def DemandSeek := shape { orderId : text, minimum : integer, afterUnits : integer, afterSku : text }
+
+/-- Filter active reservations before grouping, then test the demand threshold. -/
+def rankedDemand := relation sources fun p : DemandSeek => {
+  from r in Reservation where r.orderId == p.orderId && r.released == false
+  groupBy { orderId := r.orderId, sku := r.sku } into g
+  aggregate { product := g.sku, total := sum(r.quantity) }
+  having d => p.minimum <= d.total
+}
+
+/-- A stable page of totals even if many SKUs have equal demand. -/
+def seekDemand := page rankedDemand fun row p => {
+  orderBy
+    row.total desc after p.afterUnits
+    row.product asc after p.afterSku
+  limit 2
+}
+
 end Fulfillment

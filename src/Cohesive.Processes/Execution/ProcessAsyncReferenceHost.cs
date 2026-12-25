@@ -6,8 +6,8 @@ namespace Cohesive.Processes.Execution;
 /// <remarks>
 /// <para>
 /// This port does not replace <see cref="IProcessReferenceHost"/> or define another Process interpreter.
-/// <see cref="ProcessReferenceInterpreter.ActivateAsync"/> materializes results from this port into the existing
-/// synchronous evidence seam and re-enters the same pure reducer.
+/// <see cref="ProcessReferenceInterpreter.ActivateAsync"/> awaits this port at each host operation and resumes
+/// the same invocation-local reducer in canonical token order.
 /// </para>
 /// <para>
 /// Implementations may perform naturally asynchronous infrastructure work. They must preserve the complete

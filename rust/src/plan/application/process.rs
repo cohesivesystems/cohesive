@@ -1,7 +1,37 @@
 //! Prepare structured workflows once. All branches, including compensation,
 //! are admitted before execution. A task references one immutable catalog slot.
+mod collections;
+mod completion;
+mod environment;
+use crate::plan::codec::process::BoundOperand;
+use environment::{Environment, Formula, Operand, Projection};
+mod correction;
+mod finalizer;
+mod groups;
+mod invocation;
+mod joins;
+mod partitions;
+#[cfg(all(feature = "databases", unix))]
+use partitions::ChildJob;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use partitions::{ChildMode, ChildRound};
+mod exchange;
+mod inbound;
+mod recurrence;
+mod reply;
+use joins::RoundPolicy;
+mod selection;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use selection::{Bound as MatchPlan, Snapshot};
+mod suspension;
+use suspension::External;
+#[cfg(all(feature = "databases", unix))]
+pub(crate) use suspension::{
+    Activation, MAX_BLOCKS, OutboundMessage, ProtocolSend, Saved, Serial, SerialExit,
+};
 mod waits;
 use super::{Action, Application, Linker, Target};
+use crate::plan::codec::Isolation;
 use crate::plan::journal::Wait;
 #[cfg(unix)]
 use crate::plan::journal::{ChildRequest, ChildStep};
@@ -9,6 +39,7 @@ use crate::plan::{
     Bindings, Catalog, Check, Expr, Failure, Kind, Object, Row, Shape, Value, expect, valid_id,
     validation,
 };
+use correction::Correction;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value as Json;
@@ -30,6 +61,7 @@ pub(in crate::plan) fn dependencies(
     use crate::plan::codec::DefinitionKind as Kind;
     fn task(t: Task) -> (Kind, Target) {
         match t {
+            Task::Capture(_, _, source) => task(*source),
             Task::SomeRows(q, _) => (Kind::Query, q),
             Task::EvaluateRelation(q, ..) => (Kind::Read, q),
             Task::InvokeTransition(op, ..) => (Kind::Transition, op),
@@ -41,16 +73,48 @@ pub(in crate::plan) fn dependencies(
                 calls.insert((Kind::Query, query));
                 return visit(*next, calls);
             }
+            Flow::CompensationScope { groups, .. } => {
+                calls.extend(groups.into_iter().map(|g| (Kind::Workflow, g.process)));
+                return;
+            }
+            Flow::ForkProjected { branches, .. } => {
+                calls.extend(branches.into_iter().map(|b| (Kind::Workflow, b.process)));
+                return;
+            }
+            Flow::ForkOwned { process, .. } | Flow::InvokeOwned { process, .. } => {
+                calls.insert((Kind::Workflow, process));
+                return;
+            }
+            Flow::ForEachPartition { work, .. } => {
+                calls.insert((Kind::Workflow, work.child.process));
+                return;
+            }
             Flow::InvokeProcess(child, ..) => {
                 calls.insert((Kind::Workflow, child));
                 return;
             }
-            Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => return visit(*next, calls),
+            Flow::Rollback(_, next) | Flow::Nonempty(_, _, next) | Flow::One(_, _, _, next) => {
+                return visit(*next, calls);
+            }
+            Flow::MatchOne(_, empty, multiple, next) => {
+                visit(*next, calls);
+                (empty, multiple)
+            }
+            Flow::PerformInto(action, ..) => {
+                calls.insert(task(action));
+                return;
+            }
             Flow::Perform(action, yes, no) => {
                 calls.insert(task(action));
                 (yes, no)
             }
-            Flow::Choice(_, yes, no)
+            Flow::Saga(_, forward, _, undo, next) => {
+                visit(*forward, calls);
+                (undo, next)
+            }
+            Flow::Atomic(_, yes, no)
+            | Flow::BoundChoice(_, yes, no)
+            | Flow::Choice(_, yes, no)
             | Flow::Match(_, _, yes, no)
             | Flow::ForEach(_, _, yes, no) => (yes, no),
             Flow::Fork { branches, join, .. } => {
@@ -61,7 +125,16 @@ pub(in crate::plan) fn dependencies(
                 visit(yes, calls);
                 return visit(no, calls);
             }
-            Flow::DurableCut { .. }
+            Flow::ProtocolTurn(..)
+            | Flow::SendExchange(..)
+            | Flow::CompleteRecord { .. }
+            | Flow::Request { .. }
+            | Flow::Exchange { .. }
+            | Flow::SendSignal { .. }
+            | Flow::Reply { .. }
+            | Flow::EmitEvent { .. }
+            | Flow::RepeatAcrossActivation(_)
+            | Flow::DurableCut { .. }
             | Flow::Timer { .. }
             | Flow::AwaitMatch { .. }
             | Flow::Advance
@@ -72,6 +145,18 @@ pub(in crate::plan) fn dependencies(
         visit(*no, calls);
     }
     let mut calls = BTreeSet::new();
+    // Only the keyed correction calls a local definition. A bounded
+    // finalizer pins the external process and contract in the parent body.
+    if body.get("finalizerTimeoutMs").is_none()
+        && let Some(value) = body.get("finalizer").filter(|v| !v.is_null())
+    {
+        use crate::plan::codec::process::Effect;
+        if let Effect::CancellationFinalizer { child } =
+            Effect::deserialize(value).map_err(|e| format!("finalizer dependency: {e}"))?
+        {
+            calls.insert((Kind::Workflow, child.process));
+        }
+    }
     let blocks = body["continuations"]
         .as_array()
         .ok_or("expected workflow continuations")?;
@@ -84,7 +169,15 @@ pub(in crate::plan) fn dependencies(
     Ok(calls)
 }
 
+#[derive(Default)]
+struct Frame {
+    base: usize,
+    results: Environment<Value>,
+}
+
 struct Step {
+    projection: Option<Projection>,
+    operands: Vec<Operand>,
     operation: usize,
     // Only local point reads and transitions address an entity key.
     key: Option<usize>,
@@ -128,7 +221,9 @@ enum Test {
     Task(usize),
     Nonempty(usize),
     Predicate(Expr<usize>),
+    Bound(Box<Formula>),
     Fork {
+        recovery: Option<RoundPolicy>,
         branches: Vec<Vec<usize>>,
         width: usize,
         threshold: usize,
@@ -136,7 +231,18 @@ enum Test {
 }
 
 enum Node {
+    Atomic {
+        slot: usize,
+        correction: Option<Box<Self>>,
+        isolation: Isolation,
+        // Slots belong to this body alone. Handler operations run after rollback.
+        subjects: Vec<usize>,
+        body: Box<Self>,
+        next: Box<Self>,
+    },
+    Rollback(Box<Self>),
     Wait(Box<Wait<usize>>),
+    External(Box<External>),
     // Sole action of a keyed row. The step carries the compiled input
     // projection, while the journal controls dispatch and joining.
     Child {
@@ -150,8 +256,8 @@ enum Node {
     Fetch(usize, Box<Self>),
     One {
         slot: usize,
-        empty: String,
-        multiple: String,
+        empty: Box<Self>,
+        multiple: Box<Self>,
         rest: Box<Prepared>,
     },
     ForEach {
@@ -169,6 +275,18 @@ enum Node {
 }
 
 pub(crate) struct Prepared {
+    // Parent-owned partition jobs cannot bypass independent admission.
+    requires_admission: bool,
+    #[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
+    pub(crate) owns_partitions: bool,
+    correction: Option<Correction>,
+    pub(crate) finalizer: Option<Box<finalizer::Finalizer>>,
+    pub(crate) durable_forks: bool,
+    // A singleton tail has its own argument layout and local step indices.
+    // Its receipt slots must be disjoint from the prefix that selected it.
+    receipt_base: usize,
+    pub(crate) atomic_isolation: Option<Isolation>,
+    pub(crate) scopes: Vec<Isolation>,
     pub(in crate::plan) input: Shape,
     pub(in crate::plan) refinements: validation::Refinements,
     validation: Option<validation::Prepared>,
@@ -196,6 +314,13 @@ struct Compiler<'a> {
     input: &'a Shape,
     bindings: BTreeMap<String, usize>,
     scope: Scope,
+    scopes: Vec<Isolation>,
+    active: Option<Vec<usize>>,
+    saga: bool,
+    external: bool,
+    durable: bool,
+    owns_partitions: bool,
+    durable_forks: bool,
     steps: Vec<Step>,
     outcomes: BTreeSet<String>,
     can_fail: bool,
@@ -207,6 +332,13 @@ impl<'a> Compiler<'a> {
             linker,
             input,
             scope,
+            scopes: vec![],
+            active: None,
+            saga: false,
+            external: false,
+            durable: false,
+            owns_partitions: false,
+            durable_forks: false,
             bindings: BTreeMap::new(),
             steps: vec![],
             outcomes: BTreeSet::new(),
@@ -228,6 +360,7 @@ impl<'a> Compiler<'a> {
         enums: &Catalog,
         mut args: BTreeMap<String, Arg>,
         copies: &mut Vec<(usize, usize)>,
+        mut operands: Option<&mut Vec<Operand>>,
     ) -> Check<Row> {
         if args.len() != shape.0.len() {
             return Err(format!("{}: invalid workflow fields", operation));
@@ -238,6 +371,26 @@ impl<'a> Compiler<'a> {
                 .remove(name)
                 .ok_or_else(|| format!("missing argument '{name}'"))?
             {
+                arg @ (Arg::Bound(_) | Arg::Computed(_)) => {
+                    if !self.durable || self.scope != Scope::Request || self.active.is_some() {
+                        return Err("expected a serial scalar binding".into());
+                    }
+                    operands
+                        .as_deref_mut()
+                        .ok_or("expected command argument")?
+                        .push(Operand {
+                            expr: Formula::new(match arg {
+                                Arg::Bound(path) => Expr::Entity(BoundOperand::Value(
+                                    std::iter::once(path.binding).chain(path.fields).collect(),
+                                )),
+                                Arg::Computed(expr) => expr,
+                                _ => unreachable!(),
+                            }),
+                            slot: row.len(),
+                            kind: kind.clone(),
+                        });
+                    row.push(Value::Invalid);
+                }
                 Arg::Input(field) => {
                     let (slot, actual) = self.input.resolve(&field)?;
                     expect(actual, kind.clone())?;
@@ -263,7 +416,9 @@ impl<'a> Compiler<'a> {
 
     fn step(&mut self, task: Task) -> Check<usize> {
         let mut copies = Vec::new();
+        let mut operands = Vec::new();
         let (operation, key, payload) = match task {
+            Task::Capture(..) => return Err("result binding requires a serial decision".into()),
             Task::EvaluateRelation(target, key, policy) => {
                 if policy.is_some() {
                     return Err("read policy requires a scheduling adapter".into());
@@ -279,7 +434,7 @@ impl<'a> Compiler<'a> {
                 let Action::Catalog(q) = &self.linker.ops[i].action else {
                     return Err("workflow requires a catalog query".into());
                 };
-                let row = self.payload(q.id(), &q.params, &q.enums, args, &mut copies)?;
+                let row = self.payload(q.id(), &q.params, &q.enums, args, &mut copies, None)?;
                 (i, None, Some(row))
             }
             Task::InvokeTransition(target, key, args) => {
@@ -293,14 +448,21 @@ impl<'a> Compiler<'a> {
                     &plan.enums,
                     args,
                     &mut copies,
+                    Some(&mut operands),
                 )?;
-                if copies.is_empty() {
+                if copies.is_empty() && operands.is_empty() {
                     plan.check_workflow_command(&row)?;
                 }
                 (i, Some(self.key(&key)?), Some(row))
             }
         };
+        // Keep scans for placement checks. Only keyed tasks take row locks.
+        if let Some(slots) = &mut self.active {
+            slots.push(self.steps.len());
+        }
         self.steps.push(Step {
+            projection: None,
+            operands,
             operation,
             key,
             payload,
@@ -333,14 +495,23 @@ impl<'a> Compiler<'a> {
         {
             return Err("unsupported fork limits or join threshold".into());
         }
-        if policy.cancellation != Remaining::Await
-            || policy.failure != JoinFailure::ExcludeFailed
-            || policy.order != Arbitration::BranchIdentity
+        if policy.order != Arbitration::BranchIdentity
             || policy.winners.is_some()
             || policy.on_cancellation.is_some()
         {
             return Err("join requires a scheduling adapter".into());
         }
+        let recovery = if self.durable {
+            self.durable_forks = true;
+            Some(RoundPolicy::check(&branches, &limits, &policy)?)
+        } else {
+            if policy.cancellation != Remaining::Await
+                || policy.failure != JoinFailure::ExcludeFailed
+            {
+                return Err("join requires a scheduling adapter".into());
+            }
+            None
+        };
         let mut work = Vec::with_capacity(n);
         let mut last = String::new();
         for b in branches {
@@ -351,11 +522,18 @@ impl<'a> Compiler<'a> {
             work.push(
                 b.tasks
                     .into_iter()
-                    .map(|t| self.step(t))
+                    .map(|t| {
+                        let slot = self.step(t)?;
+                        if !self.steps[slot].operands.is_empty() {
+                            return Err("bound arguments require a serial step".into());
+                        }
+                        Ok(slot)
+                    })
                     .collect::<Check<_>>()?,
             );
         }
         Ok(Test::Fork {
+            recovery,
             branches: work,
             width: usize::try_from(limits.maximum_parallelism)
                 .map_err(|_| "fork width exceeds host size")?,
@@ -385,12 +563,24 @@ impl<'a> Compiler<'a> {
         self.outcomes.extend(child.outcomes.iter().cloned());
         self.can_fail |= child.can_fail;
         Ok(Box::new(Prepared {
+            requires_admission: false,
+            owns_partitions: false,
+            correction: None,
+            finalizer: None,
+            durable_forks: false,
+            receipt_base: if scope == Scope::Singleton {
+                self.steps.len()
+            } else {
+                0
+            },
             // Lexical row scopes extend an already validated request.
             refinements: Default::default(),
             validation: None,
             blocks: BTreeMap::new(),
             steps: child.steps,
             outcomes: child.outcomes.into_iter().collect(),
+            atomic_isolation: None,
+            scopes: vec![],
             can_fail: child.can_fail,
             entry,
             input,
@@ -404,10 +594,302 @@ impl<'a> Compiler<'a> {
         Ok(Node::Wait(Box::new(plan?)))
     }
 
+    // A paired body must commit at least one command on every successful
+    // path. A point read may guard absence. All task refusals must abort.
+    fn participant(mut node: &Flow) -> bool {
+        let mut wrote = false;
+        loop {
+            let (yes, no) = match node {
+                Flow::Perform(Task::EvaluateRelation(..), yes, no)
+                    if matches!(**yes, Flow::Fail(_)) =>
+                {
+                    (no, yes)
+                }
+                Flow::Perform(task, yes, no) => {
+                    wrote |= matches!(task, Task::InvokeTransition(..));
+                    (yes, no)
+                }
+                Flow::Choice(_, yes, no) | Flow::Match(_, _, yes, no) => (yes, no),
+                Flow::Advance => return wrote,
+                _ => return false,
+            };
+            if !matches!(**no, Flow::Fail(_)) {
+                return false;
+            }
+            node = yes;
+        }
+    }
+
+    fn atomic(
+        &mut self,
+        isolation: Isolation,
+        body: Flow,
+        undo: Option<(Isolation, Box<Flow>)>,
+        next: Option<Box<Flow>>,
+    ) -> Check<Node> {
+        if self.scope != Scope::Request || self.active.is_some() {
+            return Err("atomic block requires a non-nested serial request".into());
+        }
+        let slot = self.scopes.len();
+        self.scopes.push(isolation);
+        self.active = Some(Vec::new());
+        let body = Box::new(self.flow(body)?);
+        let subjects = self.active.take().ok_or("missing atomic scope")?;
+        let correction = match undo {
+            Some((level, undo)) => Some(Box::new(self.atomic(level, *undo, None, None)?)),
+            None => None,
+        };
+        let next = Box::new(match next {
+            Some(next) => self.flow(*next)?,
+            None => Node::Advance,
+        });
+        Ok(Node::Atomic {
+            slot,
+            isolation,
+            subjects,
+            body,
+            correction,
+            next,
+        })
+    }
+
+    // Error arms keep the original argument layout and receipt slots.
+    // Like the row continuation they terminate locally, without access to
+    // captured bags or a second capture, suspension or nested transaction.
+    fn cardinality_arm(&mut self, flow: Flow) -> Check<Box<Node>> {
+        let outer = std::mem::replace(&mut self.scope, Scope::Singleton);
+        let bindings = std::mem::take(&mut self.bindings);
+        let arm = self.flow(flow);
+        self.bindings = bindings;
+        self.scope = outer;
+        arm.map(Box::new)
+    }
+
+    fn project(
+        &mut self,
+        source: Task,
+        field: Option<String>,
+        name: String,
+        schema: Option<Target>,
+    ) -> Check<usize> {
+        if !self.durable
+            || self.scope != Scope::Request
+            || self.active.is_some()
+            || !valid_id(&name)
+            || name == "input"
+        {
+            return Err("invalid serial result binding".into());
+        }
+        let producer = match &source {
+            Task::EvaluateRelation(target, ..) | Task::InvokeTransition(target, ..) => {
+                target.clone()
+            }
+            _ => return Err("invalid captured task".into()),
+        };
+        let slot = self.step(source)?;
+        let step = &mut self.steps[slot];
+        let action = &self.linker.ops[step.operation].action;
+        step.projection = Some(if let Some(field) = field {
+            let kind = match action {
+                Action::Query(q) => q.result.resolve(&field)?.1,
+                Action::Command(_) if field == "applied" => Kind::Flag,
+                Action::Command(_) if field == "outcome" => Kind::Text,
+                _ => return Err("invalid captured task field".into()),
+            };
+            Projection::new(name, field, kind, schema)?
+        } else {
+            let shape = match action {
+                Action::Query(q) => q.result.clone(),
+                Action::Command(_) => Shape(vec![
+                    ("applied".into(), Kind::Flag),
+                    ("outcome".into(), Kind::Text),
+                ]),
+                _ => return Err("invalid result producer".into()),
+            };
+            Projection::record(name, shape, &producer, schema)?
+        });
+        Ok(slot)
+    }
+
+    fn exchange(
+        &mut self,
+        port: crate::plan::codec::process::ExchangePort,
+        args: BTreeMap<String, Arg>,
+        next: crate::plan::codec::process::Continuation,
+        reply: Option<Box<suspension::Turn>>,
+    ) -> Check<Node> {
+        if !self.durable
+            || self.scope != Scope::Request
+            || self.active.is_some()
+            || next.output.is_some() != reply.is_some()
+        {
+            return Err("participant.invalidSendScope".into());
+        }
+        if !args
+            .values()
+            .all(|v| matches!(v, Arg::Computed(_) | Arg::Bound(_)))
+        {
+            return Err("participant.invalidArguments".into());
+        }
+        let mut fields = Vec::new();
+        self.payload(
+            &port.target.id,
+            &port.fields,
+            &Catalog::new(),
+            args,
+            &mut vec![],
+            Some(&mut fields),
+        )?;
+        self.external = true;
+        Ok(Node::External(Box::new(External::Protocol {
+            port,
+            fields,
+            next: next.target,
+            reply,
+        })))
+    }
+
     fn flow(&mut self, flow: Flow) -> Check<Node> {
         let failed = matches!(flow, Flow::Fail(_));
         let (test, yes, no) = match flow {
+            Flow::Atomic(isolation, body, next) => {
+                return self.atomic(isolation, *body, None, Some(next));
+            }
+            Flow::Saga(level, body, undo_level, undo, next) => {
+                let tail = match &*next {
+                    Flow::Saga(..) | Flow::Return(_) | Flow::Fail(_) => true,
+                    Flow::Atomic(_, last, exit) => {
+                        Self::participant(last) && matches!(**exit, Flow::Return(_))
+                    }
+                    _ => false,
+                };
+                if !tail || !Self::participant(&body) || !Self::participant(&undo) {
+                    return Err("saga requires commands with explicit abort edges".into());
+                }
+                self.saga = true;
+                return self.atomic(level, *body, Some((undo_level, undo)), Some(next));
+            }
+            Flow::Rollback(reason, handler) => {
+                let subjects = self.active.take().ok_or("rollback outside atomic block")?;
+                self.outcomes.insert(reason);
+                let handler = self.flow(*handler)?;
+                self.active = Some(subjects);
+                return Ok(Node::Rollback(Box::new(handler)));
+            }
+            Flow::SendExchange(port, args, next) => return self.exchange(port, args, next, None),
+            Flow::ProtocolTurn(port, args, next, response, missed) => {
+                let binding = next.output.as_ref().ok_or("participant.invalidReplyPort")?;
+                if port.sender != response.receiver || port.receiver != response.sender {
+                    return Err("participant.invalidReplyPort".into());
+                }
+                let projection = Projection::record(
+                    binding.name.clone(),
+                    response.fields.clone(),
+                    &response.target,
+                    Some(binding.schema.clone()),
+                )?;
+                self.outcomes.insert(missed.clone());
+                let reply = suspension::Turn {
+                    port: response,
+                    projection,
+                    missed,
+                };
+                return self.exchange(port, args, next, Some(Box::new(reply)));
+            }
+            effect @ (Flow::Timer { .. } | Flow::AwaitMatch { .. } | Flow::SendSignal { .. })
+                if self.scope == Scope::Request && self.active.is_none() =>
+            {
+                self.external = true;
+                return Ok(Node::External(Box::new(External::wait(
+                    self.input, effect,
+                )?)));
+            }
+            effect @ Flow::Exchange { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("typed request requires a serial durable workflow".into());
+                }
+                self.external = true;
+                return Ok(Node::External(Box::new(External::Exchange(Box::new(
+                    exchange::Plan::compile(self.input, effect)?,
+                )))));
+            }
+            effect @ (Flow::Reply { .. } | Flow::Request { .. } | Flow::EmitEvent { .. }) => {
+                if self.scope != Scope::Request || self.active.is_some() {
+                    return Err("external effect requires a serial durable workflow".into());
+                }
+                self.external = true;
+                return Ok(Node::External(Box::new(External::compile(effect)?)));
+            }
+            Flow::CompleteRecord {
+                response,
+                source,
+                arguments,
+            } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("expected durable child result".into());
+                }
+                self.external = true;
+                self.outcomes.insert(response.outcome.clone());
+                let plan = completion::Completion::compile(response, source, arguments)?;
+                return Ok(Node::External(Box::new(External::Complete(Box::new(plan)))));
+            }
+            effect @ Flow::CompensationScope { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("compensation scope requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = groups::ScopePlan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Compensation(Box::new(
+                    plan,
+                )))));
+            }
+            effect @ (Flow::ForkOwned { .. } | Flow::ForkProjected { .. }) => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("fork requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = groups::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Group(Box::new(plan)))));
+            }
+            effect @ Flow::InvokeOwned { .. } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("child invocation requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.owns_partitions = true;
+                let plan = invocation::Plan::compile(self.linker, effect)?;
+                return Ok(Node::External(Box::new(External::Invoke(Box::new(plan)))));
+            }
+            Flow::ForEachPartition {
+                work,
+                completed,
+                failed,
+            } => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("partition work requires a durable serial workflow".into());
+                }
+                self.external = true;
+                self.durable_forks = true;
+                let plan = partitions::Plan::compile(self.linker, *work, completed, failed)?;
+                self.owns_partitions |= plan.resumable;
+                return Ok(Node::External(Box::new(External::Partitions(Box::new(
+                    plan,
+                )))));
+            }
+            Flow::RepeatAcrossActivation(spec) => {
+                if self.scope != Scope::Request || self.active.is_some() || !self.durable {
+                    return Err("recurrence requires a durable serial workflow".into());
+                }
+                self.external = true;
+                let plan = recurrence::Plan::compile(self.input, *spec)?;
+                return Ok(Node::External(Box::new(External::Repeat(Box::new(plan)))));
+            }
             Flow::DurableCut { resume } => return self.wait(Wait::checkpoint(resume)),
+            Flow::SendSignal { .. } => {
+                return Err("signal requires a serial durable workflow".into());
+            }
             Flow::Timer { due_at, next } => {
                 return self.wait(Wait::timer(self.input, due_at, next));
             }
@@ -415,7 +897,9 @@ impl<'a> Compiler<'a> {
                 return self.wait(Wait::signal(self.input, clauses, policy));
             }
             Flow::Advance => {
-                if !matches!(self.scope, Scope::Iteration | Scope::ParallelRow) {
+                if self.active.is_none()
+                    && !matches!(self.scope, Scope::Iteration | Scope::ParallelRow)
+                {
                     return Err("advance outside iteration".into());
                 }
                 return Ok(Node::Advance);
@@ -440,13 +924,20 @@ impl<'a> Compiler<'a> {
                 Box::new(Flow::Return(empty)),
             ),
             Flow::One(name, empty, multiple, rest) => {
+                // The compact encoding of two returns has the same semantics.
+                return self.flow(Flow::MatchOne(
+                    name,
+                    Box::new(Flow::Return(empty)),
+                    Box::new(Flow::Return(multiple)),
+                    rest,
+                ));
+            }
+            Flow::MatchOne(name, empty, multiple, rest) => {
                 let slot = self.binding(&name)?;
-                self.outcomes.insert(empty.clone());
-                self.outcomes.insert(multiple.clone());
                 return Ok(Node::One {
                     slot,
-                    empty,
-                    multiple,
+                    empty: self.cardinality_arm(*empty)?,
+                    multiple: self.cardinality_arm(*multiple)?,
                     rest: self.row_program(slot, Scope::Singleton, *rest)?,
                 });
             }
@@ -496,10 +987,18 @@ impl<'a> Compiler<'a> {
                     return Err("expected a local child and declared return case".into());
                 }
                 let mut copies = Vec::new();
-                let payload =
-                    self.payload(&target.id, &child.input, &Catalog::new(), args, &mut copies)?;
+                let payload = self.payload(
+                    &target.id,
+                    &child.input,
+                    &Catalog::new(),
+                    args,
+                    &mut copies,
+                    None,
+                )?;
                 let step = self.steps.len();
                 self.steps.push(Step {
+                    projection: None,
+                    operands: Vec::new(),
                     operation,
                     key: None,
                     payload: Some(payload),
@@ -518,7 +1017,29 @@ impl<'a> Compiler<'a> {
                 self.outcomes.insert(outcome.clone());
                 return Ok(Node::Exit { outcome, failed });
             }
+            Flow::PerformInto(source, field, next, missing) => {
+                let binding = next.output.ok_or("missing continuation output")?;
+                let slot = self.project(source, field, binding.name, Some(binding.schema))?;
+                return Ok(Node::Decide(
+                    Test::Task(slot),
+                    Box::new(Node::External(Box::new(External::Transfer(next.target)))),
+                    Box::new(self.flow(Flow::Return(missing))?),
+                ));
+            }
+            // Pinned deployments used an inline success arm without a schema.
+            Flow::Perform(Task::Capture(name, field, source), yes, no) => (
+                Test::Task(self.project(*source, Some(field), name, None)?),
+                yes,
+                no,
+            ),
             Flow::Perform(task, yes, no) => (Test::Task(self.step(task)?), yes, no),
+            Flow::BoundChoice(expr, yes, no) => {
+                if !self.durable || self.scope != Scope::Request || self.active.is_some() {
+                    return Err("bound condition requires a serial durable workflow".into());
+                }
+                self.external = true;
+                (Test::Bound(Box::new(Formula::new(expr))), yes, no)
+            }
             Flow::Choice(predicate, yes, no) => {
                 let test = Bindings {
                     arithmetic: false,
@@ -579,9 +1100,11 @@ impl Process {
         };
         let coordinator = scope == Scope::Coordinator;
         let child = scope == Scope::DurableChild;
+        let durable = scope == Scope::Request && self.durability.is_some() && cfg!(unix);
         if self.recovery != expected
-            || self.finalizer.is_some()
-            || (!child && !self.continuations.is_empty())
+            || (!coordinator && !durable && self.finalizer.is_some())
+            || (self.finalizer_timeout_ms.is_some() && (!durable || self.finalizer.is_none()))
+            || (!child && !durable && !self.continuations.is_empty())
         {
             return Err(format!(
                 "{}: workflow requires a scheduler for recovery, finalizers or continuations (expected {name})",
@@ -609,6 +1132,7 @@ impl Process {
             return Err("invalid workflow field".into());
         }
         let mut compiler = Compiler::new(linker, &self.input, scope);
+        compiler.durable = self.durability.is_some();
         let entry = self.entry;
         if coordinator && !matches!(entry, Flow::Fetch(..)) {
             return Err("journal coordinator requires an initial fetch".into());
@@ -620,6 +1144,28 @@ impl Process {
                 return Err("invalid or duplicate child continuation".into());
             }
         }
+        if (child || blocks.is_empty())
+            && compiler
+                .steps
+                .iter()
+                .any(|s| s.projection.is_some() || !s.operands.is_empty())
+        {
+            return Err("bindings require a serial continuation".into());
+        }
+        if !child
+            && (compiler.external || !blocks.is_empty() || (durable && self.finalizer.is_some()))
+        {
+            suspension::validate(
+                &entry,
+                &blocks,
+                durable,
+                self.finalizer.is_some()
+                    || self.atomic_isolation.is_some()
+                    || !compiler.scopes.is_empty(),
+                &compiler.steps,
+                &self.input,
+            )?;
+        }
         if self.outcomes.len() != compiler.outcomes.len()
             || self
                 .outcomes
@@ -628,10 +1174,29 @@ impl Process {
         {
             return Err("workflow terminal cases do not match the result contract".into());
         }
+        if compiler.saga && self.durability.is_none() {
+            return Err("saga requires durable admission".into());
+        }
         let Compiler {
-            steps, can_fail, ..
+            owns_partitions,
+            durable_forks,
+            steps,
+            can_fail,
+            scopes,
+            ..
         } = compiler;
-        let program = Prepared {
+        if durable_forks && (!scopes.is_empty() || self.atomic_isolation.is_some()) {
+            return Err("durable forks cannot share transaction scopes".into());
+        }
+        let mut program = Prepared {
+            requires_admission: self.durability.is_some(),
+            owns_partitions,
+            durable_forks,
+            correction: None,
+            finalizer: None,
+            receipt_base: 0,
+            atomic_isolation: self.atomic_isolation,
+            scopes,
             input: self.input,
             refinements,
             validation,
@@ -641,6 +1206,20 @@ impl Process {
             entry,
             blocks,
         };
+        if program.atomic_isolation.is_some() && !program.scopes.is_empty() {
+            return Err("nested atomic workflows are unsupported".into());
+        }
+        if program.atomic_isolation.is_some() || !program.scopes.is_empty() {
+            if scope != Scope::Request
+                || (program.atomic_isolation.is_some() && self.durability.is_some())
+            {
+                return Err(
+                    "atomic workflows require serial admission, whole attempts must be ephemeral"
+                        .into(),
+                );
+            }
+            program.check_serial()?;
+        }
         if child {
             program.check_child()?;
         }
@@ -653,6 +1232,17 @@ impl Process {
             };
             if columns(&query.result).count() != query.result.0.len() {
                 return Err("journal requires scalar result columns".into());
+            }
+        }
+        if let Some(effect) = self.finalizer {
+            if coordinator {
+                program.correction = Some(Correction::link(&program, linker, effect)?);
+            } else {
+                program.finalizer = Some(Box::new(finalizer::Finalizer::link(
+                    &program,
+                    effect,
+                    self.finalizer_timeout_ms,
+                )?));
             }
         }
         Ok(program)
@@ -896,11 +1486,53 @@ pub(crate) struct Request<'a> {
     overrides: BTreeMap<usize, Row>,
 }
 
-// The interpreter owns control flow. Only the storage call changes when a
-// nonblocking repository replaces the in-memory index. The step slot is stable
-// within one compiled workflow and identifies a receipt for a non-looping task.
+// A storage fault drops the active transaction. Only a normal decision can
+// explicitly commit or roll back before following another control edge.
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionEnd {
+    Commit,
+    Rollback,
+}
+
+// The interpreter owns control flow. The step slot is stable within one
+// compiled workflow and identifies a receipt for a non-looping task.
 pub(crate) trait StepExecutor<E>: Sync {
+    fn begin(
+        &self,
+        _slot: usize,
+        _isolation: Isolation,
+        _subjects: Vec<(usize, &str)>,
+    ) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("atomic block requires a transaction interpreter".into()))
+    }
+    fn finish(&self, _end: TransactionEnd) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("missing transaction interpreter".into()))
+    }
+
+    // Singleton subjects are known only after the row has been bound.
+    fn enlist(&self, _subjects: Vec<(usize, &str)>) -> impl Future<Output = Check<()>> + Send {
+        std::future::ready(Err("transaction cannot enlist query subjects".into()))
+    }
+
     fn immediate(&self) -> bool;
+
+    // Arithmetic overflow or a failed refinement on recorded data cannot improve on retry.
+    fn invalid_binding(&self, reason: String, invalid: &(impl Fn(String) -> E + Sync)) -> E {
+        invalid(reason)
+    }
+
+    // Only a durable executor can persist the selected result before continuing.
+    fn capture(
+        &self,
+        _slot: usize,
+        _op: usize,
+        _key: &str,
+        _command: Option<&Row>,
+        _field: Option<&str>,
+        invalid: &(impl Fn(String) -> E + Sync),
+    ) -> impl Future<Output = Result<Option<Json>, E>> + Send {
+        async move { Err(invalid("result journal unavailable".into())) }
+    }
 
     // The interpreter, including local journal execution, owns branching.
     // A serial journal may return a captured decision without polling the
@@ -912,6 +1544,15 @@ pub(crate) trait StepExecutor<E>: Sync {
     ) -> impl Future<Output = Result<bool, E>> + Send {
         action
     }
+    // One wave must be durable before any of its dependents run.
+    fn round(
+        &self,
+        _slots: &[usize],
+        action: impl Future<Output = Result<Vec<bool>, E>> + Send,
+    ) -> impl Future<Output = Result<Vec<bool>, E>> + Send {
+        action
+    }
+
     fn invoke(
         &self,
         slot: usize,
@@ -942,20 +1583,153 @@ where
 }
 
 impl Prepared {
+    /// The serial journal profile has no nested singleton tails outside
+    /// whole-attempt atomic workflows, which journal admission excludes.
+    #[cfg(feature = "databases")]
+    pub(in crate::plan) fn calls(&self, op: usize) -> bool {
+        self.steps.iter().any(|s| s.operation == op)
+    }
+
     // Until occurrence paths include row/branch identity, a database-backed
     // receipt slot must execute at most once per activation.
-    #[cfg(feature = "databases")]
     pub(crate) fn check_serial(&self) -> Check<()> {
+        self.visit_scopes(|_, _, _| Ok(()))
+    }
+
+    /// Visit each block's operation slots, including scans, alternatives and
+    /// corrections. Only a sole command with commit/abort edges can publish
+    /// without retaining provisional state across tasks.
+    pub(crate) fn visit_scopes(
+        &self,
+        mut visit: impl FnMut(usize, usize, bool) -> Check<()>,
+    ) -> Check<()> {
         let mut pending = vec![&self.entry];
+        pending.extend(self.blocks.values());
         while let Some(node) = pending.pop() {
             match node {
-                Node::Exit { .. } => (),
-                Node::Decide(Test::Task(_) | Test::Predicate(_), yes, no) => {
+                Node::External(_) => (),
+                Node::Atomic {
+                    slot,
+                    subjects,
+                    body,
+                    next,
+                    correction,
+                    ..
+                } => {
+                    for &step in subjects {
+                        let single = matches!(&**body, Node::Decide(Test::Task(i), yes, no)
+                            if *i == step && matches!(**yes, Node::Advance)
+                            && matches!(**no, Node::Exit { failed: true, .. }));
+                        visit(*slot, self.steps[step].operation, single)?;
+                    }
+                    pending.extend([body.as_ref(), next.as_ref()]);
+                    pending.extend(correction.as_deref());
+                }
+                Node::Fetch(_, next) if self.atomic_isolation.is_some() => pending.push(next),
+                Node::Decide(Test::Nonempty(_), yes, no) if self.atomic_isolation.is_some() => {
+                    pending.extend([yes.as_ref(), no.as_ref()]);
+                }
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } if self.atomic_isolation.is_some() => {
+                    pending.extend([empty.as_ref(), multiple.as_ref()]);
+                    rest.check_serial()?;
+                }
+                Node::Rollback(handler) => pending.push(handler),
+                Node::Advance | Node::Exit { .. } => (),
+                Node::Decide(
+                    Test::Task(_)
+                    | Test::Predicate(_)
+                    | Test::Bound(_)
+                    | Test::Fork {
+                        recovery: Some(_), ..
+                    },
+                    yes,
+                    no,
+                ) => {
                     pending.extend([yes.as_ref(), no.as_ref()]);
                 }
                 _ => {
                     return Err("atomic receipt profile requires a finite serial workflow".into());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn transaction_input<'a>(
+        &'a self,
+        app: &Application,
+        key: &str,
+    ) -> Check<(Request<'a>, Row)> {
+        let args = vec![Value::Text(key.into())];
+        Ok((self.bind_row(app, args.clone())?, args))
+    }
+
+    #[cfg(feature = "databases")]
+    pub(crate) fn outcome_index(&self, token: &str) -> Check<usize> {
+        self.outcomes
+            .iter()
+            .position(|c| c == token)
+            .ok_or_else(|| "unknown workflow outcome".into())
+    }
+
+    #[cfg(feature = "databases")]
+    pub(super) fn check_transaction(
+        &self,
+        get: bool,
+        statuses: &[crate::plan::codec::Status],
+    ) -> Check<()> {
+        if self.atomic_isolation.is_none()
+            || !matches!(self.input.0.as_slice(), [(_, Kind::Text)])
+            || self.validation.is_some()
+        {
+            return Err(
+                "HTTP transaction requires a whole atomic workflow with one text key".into(),
+            );
+        }
+        // Check the same exit policy as the Lean linker, including the
+        // continuation's separate step table. A rejected command can also
+        // stage a receipt, so both edges require a compatible terminal.
+        let check = |token: &str, failed: bool, issued: bool| -> Check<()> {
+            let success = statuses[self.outcome_index(token)?].1 == 200;
+            if (failed && success) || (issued && !failed && !success) {
+                return Err(format!("transaction status conflicts with exit '{token}'"));
+            }
+            Ok(())
+        };
+        let mut pending = vec![(self, &self.entry, false)];
+        while let Some((program, node, issued)) = pending.pop() {
+            match node {
+                Node::Fetch(_, next) => pending.push((program, next, issued)),
+                Node::One {
+                    empty,
+                    multiple,
+                    rest,
+                    ..
+                } => {
+                    pending.extend([
+                        (program, empty.as_ref(), issued),
+                        (program, multiple.as_ref(), issued),
+                    ]);
+                    pending.push((rest, &rest.entry, issued));
+                }
+                Node::Decide(test, yes, no) => {
+                    let writes = matches!(test,Test::Task(i) if program.steps[*i].key.is_some() && program.steps[*i].payload.is_some());
+                    if get && writes {
+                        return Err("GET transaction cannot execute a command".into());
+                    }
+                    pending.extend([
+                        (program, yes.as_ref(), issued || writes),
+                        (program, no.as_ref(), issued || writes),
+                    ]);
+                }
+                Node::Exit { outcome, failed } => check(outcome, *failed, issued)?,
+                _ => return Err("unsupported transaction control flow".into()),
             }
         }
         Ok(())
@@ -1009,7 +1783,9 @@ impl Prepared {
                 for &(src, dest) in &step.copies {
                     payload[dest] = input[src].clone();
                 }
-                if let Action::Command(plan) = &app.ops[step.operation].action {
+                if step.operands.is_empty()
+                    && let Action::Command(plan) = &app.ops[step.operation].action
+                {
                     plan.check_workflow_command(&payload)?;
                 }
                 overrides.insert(i, payload);
@@ -1021,14 +1797,21 @@ impl Prepared {
             overrides,
         };
         request.check_groups(app, &self.entry)?;
+        if self.durable_forks {
+            for block in self.blocks.values() {
+                request.check_groups(app, block)?;
+            }
+        }
         Ok(request)
     }
 }
 
 // Row actions may advance. A wait can escape only from a journal-owned child.
+#[cfg_attr(not(all(feature = "databases", unix)), allow(dead_code))]
 enum Stop<'a> {
     Finished(Option<(&'a str, bool)>),
     Waiting(&'a Wait<usize>),
+    External(&'a External),
 }
 
 impl<'a> Request<'a> {
@@ -1036,6 +1819,18 @@ impl<'a> Request<'a> {
         self.overrides
             .get(&i)
             .or(self.program.steps[i].payload.as_ref())
+    }
+
+    /// Resolve all subjects in the current argument layout. A singleton tail
+    /// acquires its own set after binding the observed row.
+    pub(crate) fn subjects<'b>(
+        &'b self,
+        app: &'b Application,
+    ) -> impl Iterator<Item = (usize, &'b str)> {
+        self.program.steps.iter().filter_map(|step| {
+            step.key
+                .map(|key| (app.ops[step.operation].root, self.key(key)))
+        })
     }
 
     fn key(&self, slot: usize) -> &str {
@@ -1047,12 +1842,31 @@ impl<'a> Request<'a> {
 
     fn check_groups(&self, app: &Application, node: &Node) -> Check<()> {
         let (test, yes, no) = match node {
+            Node::Atomic {
+                body,
+                next,
+                correction,
+                ..
+            } => {
+                if let Some(undo) = correction {
+                    self.check_groups(app, undo)?;
+                }
+                self.check_groups(app, body)?;
+                return self.check_groups(app, next);
+            }
+            Node::Rollback(handler) => return self.check_groups(app, handler),
             Node::Decide(test, yes, no) => (test, yes, no),
             Node::Fetch(_, next) | Node::ForEach { next, .. } => {
                 return self.check_groups(app, next);
             }
-            Node::Wait(_)
-            | Node::One { .. }
+            Node::One {
+                empty, multiple, ..
+            } => {
+                self.check_groups(app, empty)?;
+                return self.check_groups(app, multiple);
+            }
+            Node::External(_)
+            | Node::Wait(_)
             | Node::Advance
             | Node::Exit { .. }
             | Node::Child { .. } => {
@@ -1122,8 +1936,8 @@ impl<'a> Request<'a> {
             .expect("top-level workflow exit"))
     }
 
-    // Only a row action can advance without returning an outcome. Nested
-    // acquisition or traversal inside an action is rejected at admission.
+    // A row action advances to the next row. A lexical transaction
+    // intercepts its own advance and resumes after the commit.
     pub(crate) async fn walk<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         app: &Application,
@@ -1132,10 +1946,18 @@ impl<'a> Request<'a> {
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Option<(&'a str, bool)>, E> {
         match self
-            .walk_from(&self.program.entry, app, apply, read, invalid)
+            .walk_from(
+                &self.program.entry,
+                &mut Frame::default(),
+                app,
+                apply,
+                read,
+                invalid,
+            )
             .await?
         {
             Stop::Finished(result) => Ok(result),
+            Stop::External(_) => Err(invalid("external effect requires durable dispatch".into())),
             Stop::Waiting(_) => Err(invalid("wait requires child activation".into())),
         }
     }
@@ -1143,16 +1965,18 @@ impl<'a> Request<'a> {
     async fn walk_from<E: Send, F: Future<Output = Result<Vec<Json>, E>> + Send>(
         &self,
         mut node: &'a Node,
+        frame: &mut Frame,
         app: &Application,
         apply: &impl StepExecutor<E>,
         read: &(impl Fn(usize, Row) -> F + Sync),
         invalid: &(impl Fn(String) -> E + Sync),
     ) -> Result<Stop<'a>, E> {
+        let occurrence_base = frame.base;
         let payload = |i| self.payload(i);
         let invoke = |i: usize| {
             let step = &self.program.steps[i];
             apply.invoke(
-                i,
+                self.program.receipt_base + occurrence_base + i,
                 step.operation,
                 self.key(step.key.expect("local step")),
                 payload(i),
@@ -1173,13 +1997,87 @@ impl<'a> Request<'a> {
             }
         };
         let mut bags = BTreeMap::new();
+        // Replaying committed fallthroughs reconstructs the stack from the
+        // pinned program. A rollback never registers the current correction.
+        let mut after_commit: Option<(&Node, Option<&Node>)> = None;
+        let mut pending = Vec::new();
+        let mut unwinding = None;
         loop {
             match node {
+                Node::Atomic {
+                    slot,
+                    correction,
+                    isolation,
+                    subjects,
+                    body,
+                    next,
+                } => {
+                    let keys = subjects
+                        .iter()
+                        .filter_map(|i| {
+                            let step = &self.program.steps[*i];
+                            step.key
+                                .map(|k| (app.ops[step.operation].root, self.key(k)))
+                        })
+                        .collect();
+                    apply
+                        .begin(*slot, *isolation, keys)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = Some((next, correction.as_deref()));
+                    node = body;
+                }
+                Node::Rollback(handler) => {
+                    apply
+                        .finish(TransactionEnd::Rollback)
+                        .await
+                        .map_err(invalid)?;
+                    after_commit = None;
+                    node = handler;
+                }
+                Node::Advance => {
+                    if let Some((next, correction)) = after_commit.take() {
+                        apply
+                            .finish(TransactionEnd::Commit)
+                            .await
+                            .map_err(invalid)?;
+                        pending.extend(correction);
+                        node = next;
+                    } else if let Some(original) = unwinding {
+                        let Some(undo) = pending.pop() else {
+                            return Ok(Stop::Finished(Some((original, true))));
+                        };
+                        node = undo;
+                    } else {
+                        return Ok(Stop::Finished(None));
+                    }
+                }
                 Node::Exit { outcome, failed } => {
+                    if after_commit.take().is_some() {
+                        let end = if *failed {
+                            TransactionEnd::Rollback
+                        } else {
+                            TransactionEnd::Commit
+                        };
+                        apply.finish(end).await.map_err(invalid)?;
+                    }
+                    if unwinding.is_some() {
+                        // A correction declined. Return its intervention case
+                        // without releasing any earlier dependency.
+                        return Ok(Stop::Finished(Some((outcome, false))));
+                    }
+                    if *failed && let Some(undo) = pending.pop() {
+                        unwinding = Some(outcome.as_str());
+                        node = undo;
+                        continue;
+                    }
                     return Ok(Stop::Finished(Some((outcome, *failed))));
                 }
+                Node::External(effect) => match effect.as_ref() {
+                    External::Transfer(label) => node = &self.program.blocks[label],
+                    _ => return Ok(Stop::External(effect)),
+                },
                 Node::Wait(wait) => return Ok(Stop::Waiting(wait)),
-                Node::Advance => return Ok(Stop::Finished(None)),
                 Node::Child { .. } => {
                     return Err(invalid("child requires journal dispatch".into()));
                 }
@@ -1199,14 +2097,20 @@ impl<'a> Request<'a> {
                     multiple,
                     rest,
                 } => {
-                    let row = match bags[slot].as_slice() {
-                        [] => return Ok(Stop::Finished(Some((empty, false)))),
-                        [row] => row,
-                        _ => return Ok(Stop::Finished(Some((multiple, false)))),
+                    let rows = &bags[slot];
+                    let [row] = rows.as_slice() else {
+                        node = if rows.is_empty() { empty } else { multiple };
+                        continue;
                     };
                     let mut input = self.input.clone();
                     input.extend_from_slice(row);
                     let bound = rest.bind_row(app, input).map_err(invalid)?;
+                    if self.program.atomic_isolation.is_some() {
+                        apply
+                            .enlist(bound.subjects(app).collect())
+                            .await
+                            .map_err(invalid)?;
+                    }
                     return Box::pin(bound.walk(app, apply, read, invalid))
                         .await
                         .map(Stop::Finished);
@@ -1277,12 +2181,76 @@ impl<'a> Request<'a> {
                 }
                 Node::Decide(test, yes, no) => {
                     let ok = match test {
-                        Test::Task(i) => apply.observe(*i, task(*i)).await?,
+                        Test::Task(i) => {
+                            let step = &self.program.steps[*i];
+                            let slot = occurrence_base + *i;
+                            let dynamic = step
+                                .arguments(payload(*i), frame, &self.input)
+                                .map_err(|reason| apply.invalid_binding(reason, invalid))?;
+                            if let Some(row) = &dynamic {
+                                let Action::Command(plan) = &app.ops[step.operation].action else {
+                                    return Err(invalid("expected a bound command".into()));
+                                };
+                                plan.check_workflow_command(row)
+                                    .map_err(|reason| apply.invalid_binding(reason, invalid))?;
+                            }
+                            if let Some(capture) = &step.projection {
+                                let value = apply
+                                    .capture(
+                                        slot,
+                                        step.operation,
+                                        self.key(step.key.expect("captured point task")),
+                                        dynamic.as_ref().or_else(|| payload(*i)),
+                                        capture.field.as_deref(),
+                                        invalid,
+                                    )
+                                    .await?;
+                                if let Some(raw) = value {
+                                    capture
+                                        .check_outcome(&app.ops[step.operation].action, &raw)
+                                        .map_err(invalid)?;
+                                    frame.results.project(capture, raw).map_err(invalid)?;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if let Some(row) = &dynamic {
+                                apply
+                                    .observe(
+                                        slot,
+                                        apply.invoke(
+                                            self.program.receipt_base + slot,
+                                            step.operation,
+                                            self.key(step.key.expect("bound command")),
+                                            Some(row),
+                                        ),
+                                    )
+                                    .await?
+                            } else {
+                                apply.observe(slot, task(*i)).await?
+                            }
+                        }
                         Test::Nonempty(slot) => !bags[slot].is_empty(),
+                        Test::Bound(expr) => {
+                            expr.eval(frame.results.row(), &self.input)
+                                .map_err(|reason| apply.invalid_binding(reason, invalid))?
+                                == Value::Flag(true)
+                        }
                         Test::Predicate(p) => {
                             p.test(&self.input, &[]).expect("total workflow predicate")
                         }
                         Test::Fork {
+                            recovery: Some(policy),
+                            branches,
+                            width,
+                            threshold,
+                        } => {
+                            policy
+                                .run(branches, *width, *threshold, apply, task)
+                                .await?
+                        }
+                        Test::Fork {
+                            recovery: None,
                             branches,
                             width,
                             threshold,
@@ -1389,6 +2357,8 @@ pub(crate) struct Work<'a> {
     request: Request<'a>,
     pass: Partition<'a>,
     children: Vec<Request<'a>>,
+    #[cfg(feature = "databases")]
+    corrections: Vec<Request<'a>>,
     rows: Vec<Row>,
     batches: Vec<Vec<usize>>,
     pub(crate) completed: usize,
@@ -1445,9 +2415,19 @@ impl<'a> Request<'a> {
         } else {
             self.preflight_rows(app, pass.action, &rows, pass.policy)?;
         }
+        #[cfg(feature = "databases")]
+        let corrections = self
+            .program
+            .correction
+            .as_ref()
+            .map(|c| c.bind(app, &children))
+            .transpose()?
+            .unwrap_or_default();
         let batches = pass.policy.batches(&rows)?;
         let terminal = rows.is_empty().then_some(pass.empty.unwrap_or(pass.done));
         Ok(Work {
+            #[cfg(feature = "databases")]
+            corrections,
             request: self,
             children,
             pass,
@@ -1461,7 +2441,6 @@ impl<'a> Request<'a> {
 
 // An activation stops at an authored wait or exit. Continuations are
 // checked separately at link time, so this search only descends decisions.
-#[cfg(unix)]
 impl Node {
     fn stop(&self, matches: &impl Fn(&Self) -> bool) -> Option<&Self> {
         match self {
@@ -1584,6 +2563,7 @@ impl<'a> Work<'a> {
             let stop = local_result(
                 child.walk_from(
                     start,
+                    &mut Frame::default(),
                     app,
                     &Local(&apply),
                     &|_, _| std::future::ready(Err("unexpected child read".to_owned())),
@@ -1595,6 +2575,7 @@ impl<'a> Work<'a> {
                 Stop::Finished(Some((outcome, failed))) => {
                     Ok(ChildStep::Returned(outcome.to_owned(), failed))
                 }
+                Stop::External(_) => Err("unexpected child effect".into()),
                 Stop::Waiting(wait) => Ok(ChildStep::Waiting(wait.bind(&child.input))),
                 Stop::Finished(None) => Err("child cannot advance a row".to_owned()),
             }
@@ -1806,6 +2787,36 @@ mod tests {
             _ => unreachable!(),
         });
         assert_eq!(result, Ok(1));
+    }
+
+    #[test]
+    fn saga_registration_requires_a_command_and_an_explicit_abort() {
+        use super::{Compiler, Flow, Target, Task};
+        let target = || Target {
+            id: "test/step".into(),
+            revision: 1,
+        };
+        let command = || Task::InvokeTransition(target(), "id".into(), Default::default());
+        let read = || Task::EvaluateRelation(target(), "id".into(), None);
+        let decline = || Flow::Fail("declined".into());
+        let perform = |task, yes, no| Flow::Perform(task, Box::new(yes), Box::new(no));
+        let valid = perform(command(), Flow::Advance, decline());
+        assert!(Compiler::participant(&perform(read(), decline(), valid)));
+        assert!(!Compiler::participant(&perform(
+            read(),
+            Flow::Advance,
+            decline()
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Advance,
+            Flow::Return("declined".into())
+        )));
+        assert!(!Compiler::participant(&perform(
+            command(),
+            Flow::Return("done".into()),
+            decline()
+        )));
     }
 
     #[test]

@@ -8,6 +8,27 @@ fn vectors() -> Value {
     serde_json::from_str(include_str!("../runtime_vectors.json")).unwrap()
 }
 
+#[cfg(feature = "host")]
+#[test]
+fn pending_requests_use_optional_reply_layouts() {
+    use crate::plan::journal::Pending;
+    let data = vectors();
+    let requests: Vec<Pending> = round_trip(&data["pending"]);
+    assert!(matches!(requests[0], Pending::Request { reply: None, .. }));
+    assert!(matches!(
+        requests[1],
+        Pending::Request { reply: Some(_), .. }
+    ));
+    let invalid = data["invalidPending"].as_array().unwrap();
+    assert_eq!(invalid.len(), 6);
+    for effect in invalid {
+        assert!(
+            serde_json::from_value::<Pending>(effect.clone()).is_err(),
+            "{effect}"
+        );
+    }
+}
+
 #[test]
 fn preview_decision_and_validation_use_the_lean_shapes() {
     let data = vectors();
@@ -17,6 +38,18 @@ fn preview_decision_and_validation_use_the_lean_shapes() {
     assert_eq!(validated.value["item"], before["sku"]);
     let decision: Decision<Object, Vec<Value>, BTreeMap<String, Address<String>>, String> =
         round_trip(&data["decision"]);
+    let layout: PreviewLayout = round_trip(&data["layout"]);
+    assert_eq!(layout.version, PREVIEW_VERSION);
+    assert!(matches!(&layout.state[0].1, SlotKind::Cases(tokens) if tokens[1] == "μ"));
+    let delta: Delta<Object, Vec<Value>, BTreeMap<String, Address<String>>, String> =
+        round_trip(&data["delta"]);
+    let mut rebuilt = before;
+    rebuilt.extend(delta.changes);
+    assert_eq!(rebuilt, decision.after);
+    assert_eq!(delta.references, decision.references);
+    assert_eq!(delta.applied, decision.applied);
+    assert_eq!(delta.outcome, decision.outcome);
+    assert_eq!(delta.emissions, decision.emissions);
     assert_eq!(decision.references.unwrap()["sku"].id, "λ");
     assert_eq!(decision.emissions, [command]);
     let issues: Issues = round_trip(&data["lines"][2]["body"]);

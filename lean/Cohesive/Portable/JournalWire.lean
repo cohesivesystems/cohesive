@@ -25,14 +25,22 @@ abbrev Index := Nat
 decisions remain in the atomic receipt store. The deployment pin and input
 identify the meaning of every task slot. -/
 structure SerialObservation where
+  /-- Optional selected scalar or projected record, validated against the pinned slot. -/
+  value? : Option Runtime.Payload := none
   /-- Compiled once per occurrence in the admitted serial workflow. -/
   slot : Index
-  /-- Whether to take the positive branch. -/
+  /-- Task decision, or whether the enclosing block committed. -/
   passed : Bool
+  /-- An atomic block owns one indivisible sequence of observed task branches.
+  When present, slot indexes the block in the pinned workflow. -/
+  scope? : Option (List (Index × Bool)) := none
   deriving ToJson, FromJson, BEq
 
 /-- Changing the persisted slot convention requires a new deployment pin. -/
 def serialFormat := "serial-observations/1"
+
+/-- Scoped deployments require atomic publication of decisions with entity writes. -/
+def scopedFormat := "serial-scopes/1"
 
 /-- Observed inputs, classified into schedule edges only during replay. -/
 inductive Action where
@@ -40,6 +48,8 @@ inductive Action where
   | start : Object → Action
   /-- A successful settlement requires a receipt. A refusal carries none. -/
   | settle («case» : String) (receipt : Option String)
+  /-- The opaque receipt remains separate from the contract-checked reply. -/
+  | replied («case» receipt : String) (value : Runtime.Payload)
   /-- Notification acknowledged. -/
   | published
   /-- A signal under the declared contract, with absolute millisecond time. -/

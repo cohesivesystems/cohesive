@@ -49,6 +49,8 @@ public sealed class EntityMachineBinding : IEquatable<EntityMachineBinding>
     /// <summary>Deterministically ordered state classification.</summary>
     public ImmutableSortedDictionary<string, EntityMachineState> States { get; }
 
+    internal string Initial => definition.Initial;
+
     internal TransitionMachineLinkCatalog Link() => MachineTransitionLinker.Link(definition,
         state => States[state].Predicate, edge => States[edge.To].Assignments);
 

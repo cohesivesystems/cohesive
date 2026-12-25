@@ -1,6 +1,8 @@
 using Cohesive.Api.Services;
 using Cohesive.Execution;
 using Cohesive.Model;
+using Cohesive.Processes.IR;
+using Cohesive.Identity;
 
 namespace Cohesive.Api.Execution.Services;
 
@@ -188,6 +190,7 @@ public static class ServiceApiProjection
 
     /// <summary>Declare empty HTTP alternatives from every terminal enum value of a subject command.</summary>
     /// <remarks>The semantic result kinds supply both the route metadata and the runtime status table.
+    /// Mixed maps require statically identifiable returns. A typed 200 can share an operation with an empty 202.
     /// This does not start a durable worker. Accepted means the application recorded the request.</remarks>
     public static SubjectProcessResponses<TOutcome> ProjectSubjectResponses<TOutcome>(
         ExecutionDefinitionDocument declaration, string operationId,
@@ -199,14 +202,16 @@ public static class ServiceApiProjection
         ExecutionDefinitionDocument declaration, string operationId,
         Cohesive.Processes.Authoring.Process<TInput, TOutcome> process, HttpBinding http,
         IReadOnlyDictionary<TOutcome, ApiResultKind> outcomes, Func<string, TBody, TInput>? input,
-        Func<TBody, bool>? validate = null)
+        Func<TBody, bool>? validate = null,
+        Func<SubjectRouteValues, PrincipalRef, TBody, TInput>? asActor = null,
+        SubjectProjection? projection = null, SubjectConflict? conflict = null)
         where TOutcome : struct, Enum where TBody : notnull where TInput : notnull
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(outcomes);
-        if ((http.Body is null) != (input is null) || http.Query is not null || http.Method != "POST"
-            || http.Parameters is not [{ Source: HttpParameterSource.Route, IsOptional: false } subject]
-            || subject.Type != typeof(string))
+        if ((http.Body is null) != (input is null && asActor is null) || http.Query is not null || http.Method != "POST"
+            || (asActor is null && http.Parameters.Count != 1)
+            || http.Parameters.Any(p => p.Source != HttpParameterSource.Route || p.IsOptional || p.Type != typeof(string)))
             throw new ArgumentException("Expected a subject POST with a matching body projection.", nameof(http));
         var original = ProjectEphemeralProcess<TBody, TOutcome, TInput, TOutcome>(
             declaration, operationId, process, http).Operation;
@@ -214,25 +219,98 @@ public static class ServiceApiProjection
             throw new ArgumentException("The enum mapping must be the only classifier for this operation.", nameof(operationId));
         var frozen = new Dictionary<TOutcome, ApiResultKind>(outcomes);
         if (!Enum.GetValues<TOutcome>().ToHashSet().SetEquals(frozen.Keys))
-            throw new ArgumentException("Map every declared outcome and no undefined values.", nameof(outcomes));
+            throw new Prelude.PreparationArgumentException("services.outcomeCoverage",
+                $"Operation '{operationId}' must map every {typeof(TOutcome).Name} value and no others. " +
+                $"Missing [{string.Join(", ", Enum.GetValues<TOutcome>().Except(frozen.Keys))}], " +
+                $"undefined [{string.Join(", ", frozen.Keys.Except(Enum.GetValues<TOutcome>()))}].", nameof(outcomes));
         var kinds = frozen.Values.Distinct().Order().ToArray();
-        if (kinds.Any(k => k is not (ApiResultKind.Accepted or ApiResultKind.NoContent or
-            ApiResultKind.NotFound or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed))
-            || kinds.Count(k => k is ApiResultKind.Accepted or ApiResultKind.NoContent) != 1)
-            throw new ArgumentException("Declare one empty success kind and only supported business rejections.", nameof(outcomes));
+        if (kinds.Any(k => k is not (ApiResultKind.Success or ApiResultKind.Accepted or ApiResultKind.NoContent or
+            ApiResultKind.NotFound or ApiResultKind.Forbidden or ApiResultKind.Conflict or ApiResultKind.PreconditionFailed)))
+            throw new Prelude.PreparationArgumentException("services.unsupportedSubjectOutcome",
+                $"Operation '{operationId}' maps [{string.Join(", ", kinds)}]. Use Ok, Accepted or NoContent with " +
+                "NotFound, Forbidden, Conflict or PreconditionFailed.", nameof(outcomes));
+        var successes = SelectSubjectSuccesses(operationId, process.Definition, frozen);
+        kinds = kinds.Where(k => !IsSubjectSuccess(k) || successes.Contains(k)).ToArray();
+        // A typed view owns the response type even when a different branch just acknowledges work.
+        var primary = successes.Contains(ApiResultKind.Success) ? ApiResultKind.Success : successes.Single();
 
-        var empty = kinds.Select(k => new ApiResultDefinition(k, typeof(void),
-            isPrimary: k is ApiResultKind.Accepted or ApiResultKind.NoContent,
-            http: new(ApiHttpResultConventions.DefaultStatusCode(k, typeof(void)), null))).ToArray();
-        var problems = original.Results.Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
+        if ((primary == ApiResultKind.Success) != (projection is not null))
+            throw new Prelude.PreparationArgumentException("services.subjectProjection",
+                $"Operation '{operationId}' requires both an Ok outcome and a typed post-commit view, or neither.", nameof(projection));
+        if (projection is not null && Enum.GetNames<TOutcome>().Length != frozen.Count)
+            throw new Prelude.PreparationArgumentException("services.outcomeCoverage",
+                $"Operation '{operationId}' needs distinct enum values for projected outcomes.", nameof(outcomes));
+        if (projection is not null)
+            kinds = [.. kinds.Union([ApiResultKind.NotFound, ApiResultKind.Conflict]).Order()];
+
+        var responses = kinds.Select(kind =>
+        {
+            var type = kind switch
+            {
+                ApiResultKind.Success => projection!.View,
+                ApiResultKind.Conflict when conflict is not null => typeof(SubjectConflict),
+                _ => typeof(void)
+            };
+            return new ApiResultDefinition(kind, type, isPrimary: kind == primary,
+                http: new(ApiHttpResultConventions.DefaultStatusCode(kind, type), type == typeof(void) ? null : "application/json"));
+        }).ToArray();
+        var problems = original.Results.Where(r => !kinds.Contains(r.Kind)).Where(r => r.Kind is ApiResultKind.Forbidden or ApiResultKind.ValidationFailed
             or ApiResultKind.DomainError or ApiResultKind.InfrastructureError);
-        var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, typeof(void),
+        var operation = new ApiOperation(original.Name, original.Kind, original.RequestType, projection?.View ?? typeof(void),
             http, original.Id, authorizationRequirements: original.AuthorizationRequirements,
-            results: [.. empty, .. problems]);
-        var statuses = empty.ToDictionary(r => r.Kind, r => r.Http!.StatusCode);
-        return new(new ApiEndpoint(operation), frozen.ToDictionary(pair => pair.Key, pair => statuses[pair.Value]),
+            results: [.. responses, .. problems]);
+        var alternatives = responses.ToDictionary(r => r.Kind);
+        return new(new ApiEndpoint(operation), frozen.Where(pair => alternatives.ContainsKey(pair.Value))
+            .ToDictionary(pair => pair.Key, pair => alternatives[pair.Value]),
             input is null ? static (id, _) => id : (id, body) => input(id, (TBody)body!),
-            validate is null ? null : body => body is TBody typed && validate(typed));
+            validate is null ? null : body => body is TBody typed && validate(typed),
+            asActor is null ? null : (route, actor, body) => asActor(route, actor, (TBody)body!), projection, conflict);
+    }
+
+    static bool IsSubjectSuccess(ApiResultKind kind) => kind is ApiResultKind.Success or ApiResultKind.Accepted or ApiResultKind.NoContent;
+
+    // The group maps the whole enum. Each route still needs one primary result. Only specialize
+    // mixed success tables and retain refusals, which may also be issued by service authorization.
+    static HashSet<ApiResultKind> SelectSubjectSuccesses<T>(string operationId, ProcessDefinition process,
+        IReadOnlyDictionary<T, ApiResultKind> outcomes) where T : struct, Enum
+    {
+        var mapped = outcomes.Values.Where(IsSubjectSuccess).ToHashSet();
+        if (mapped.Count == 1) return mapped;
+        if (mapped.Count == 0) throw Conflict("No success mapping was declared.");
+
+        var declared = outcomes.ToDictionary(pair => ObservationValue.FromObject(pair.Key), pair => pair.Value);
+        var successes = new HashSet<ApiResultKind>();
+        foreach (var terminal in process.Nodes.OfType<ReturnProcessNode>())
+            Inspect(terminal.Result);
+        if (successes.Count == 0) throw Conflict("No return selects a success mapping.");
+        if (successes.Count > 1 && successes.Contains(ApiResultKind.NoContent))
+            throw Conflict("NoContent (204) must be the only success kind for its operation.");
+        return successes;
+
+        void Inspect(Expr result)
+        {
+            // Never evaluate a condition with sample data. Collect explicit returns from both branches.
+            if (result is ConditionalExpr choice)
+            {
+                Inspect(choice.IfTrue);
+                Inspect(choice.IfFalse);
+                return;
+            }
+            var value = result switch
+            {
+                ConstantExpr constant => constant.Value,
+                LiteralExpr literal => literal.Value,
+                _ => default
+            };
+            if (!declared.TryGetValue(value, out var kind))
+                throw Conflict("A return value cannot be determined statically.");
+            if (IsSubjectSuccess(kind)) successes.Add(kind);
+        }
+
+        Prelude.PreparationArgumentException Conflict(string reason) => new("services.subjectSuccessConflict",
+            $"Operation '{operationId}' maps {typeof(T).Name}. {reason} " +
+            "Return explicit enum members for mixed maps. Only Ok (200) and Accepted (202) can share one operation.",
+            nameof(outcomes));
     }
 
     static ServiceOperation GetOperation(ExecutionDefinitionDocument declaration, string operationId)
@@ -293,22 +371,60 @@ public static class ServiceApiProjection
 /// <summary>Immutable registration-time projection of a subject command.</summary>
 public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, Enum
 {
-    readonly Dictionary<TOutcome, int> statuses;
+    readonly Dictionary<TOutcome, ApiResultDefinition> alternatives;
 
     readonly Func<string, object?, object> bind;
+    readonly Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor;
+    /// <summary>Whether the binding requires an authenticated principal as an input source.</summary>
+    public bool RequiresActor => asActor is not null;
+
+    /// <summary>Bind trusted identity independently of any client-supplied fields.</summary>
+    public bool TryBindActor(SubjectRouteValues route, PrincipalRef actor, object? body, out object? input)
+    {
+        if (asActor is null) throw new InvalidOperationException("This command does not bind an actor.");
+        input = null;
+        if (validate is not null && !validate(body)) return false;
+        input = asActor(route, actor, body) ?? throw new InvalidOperationException("A Process input projection returned null.");
+        return true;
+    }
 
     readonly Func<object?, bool>? validate;
 
-    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, int> statuses,
-        Func<string, object?, object> bind, Func<object?, bool>? validate)
+    internal SubjectProcessResponses(ApiEndpoint endpoint, Dictionary<TOutcome, ApiResultDefinition> alternatives,
+        Func<string, object?, object> bind, Func<object?, bool>? validate,
+        Func<SubjectRouteValues, PrincipalRef, object?, object>? asActor, SubjectProjection? projection, SubjectConflict? conflict)
     {
+        this.projection = projection;
+        RollbackConflict = conflict;
         Endpoint = endpoint;
-        this.statuses = statuses;
+        this.alternatives = alternatives;
         this.bind = bind;
+        this.asActor = asActor;
         this.validate = validate;
     }
 
-    /// <summary>Endpoint with the exact declared empty results and standard infrastructure failures.</summary>
+    readonly SubjectProjection? projection;
+
+    /// <summary>Declared response for a strict transition or singleton cardinality rollback, when selected.</summary>
+    public SubjectConflict? RollbackConflict { get; }
+
+    /// <summary>Project a completed decision. Refusals and empty successes never issue a read.</summary>
+    /// <param name="outcome">Decoded terminal decision.</param>
+    /// <param name="context">Admitted request context.</param>
+    /// <param name="subject">Bound subject key for projected responses.</param>
+    /// <returns>Declared HTTP status and optional public body.</returns>
+    /// <exception cref="InvalidOperationException">Unknown outcome or null projection result.</exception>
+    public async ValueTask<(int Status, object? Body)> ProjectAsync(TOutcome outcome, OperationContext context, string subject)
+    {
+        var response = Alternative(outcome);
+        if (response.Kind != ApiResultKind.Success)
+            return (response.Http!.StatusCode, response.Kind == ApiResultKind.Conflict ? RollbackConflict : null);
+        var (kind, value) = await projection!.Read(context, subject).ConfigureAwait(false);
+        return (ApiHttpResultConventions.DefaultStatusCode(kind, projection.View),
+            kind == ApiResultKind.Conflict ? RollbackConflict : value);
+    }
+
+    /// <summary>Endpoint with the exact declared results and standard infrastructure failures.</summary>
     public ApiEndpoint Endpoint { get; }
 
     /// <summary>Prepare the Process input from the route and the declared, already decoded request body.</summary>
@@ -320,6 +436,7 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     public bool TryBindInput(string subject, object? body,
         [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? input)
     {
+        if (RequiresActor) throw new InvalidOperationException("Use TryBindActor for this command.");
         if (validate is not null && !validate(body))
         {
             input = null;
@@ -330,6 +447,8 @@ public sealed class SubjectProcessResponses<TOutcome> where TOutcome : struct, E
     }
 
     /// <summary>Get the declared HTTP status or fail closed on an invalid enum value.</summary>
-    public int Status(TOutcome value) => statuses.TryGetValue(value, out var status)
-        ? status : throw new InvalidOperationException("The Process returned an undeclared outcome.");
+    public int Status(TOutcome value) => Alternative(value).Http!.StatusCode;
+
+    ApiResultDefinition Alternative(TOutcome value) => alternatives.TryGetValue(value, out var response)
+        ? response : throw new InvalidOperationException("The Process returned an undeclared outcome.");
 }

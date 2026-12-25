@@ -87,7 +87,7 @@ public sealed class PostgresEntityOutboxStorage
     internal PostgresEntityOutboxOptions Options { get; }
 }
 
-/// <summary>One retained direct-transition commit. Process receipts use their own publication authority.</summary>
+/// <summary>One retained entity commit, including changes published by a local atomic Process.</summary>
 /// <param name="Sequence">Native cursor with possible gaps.</param>
 /// <param name="Commit">Original state and delivery envelopes.</param>
 public sealed record PostgresEntityOutboxEntry(long Sequence, EntityCommitResult Commit);
@@ -100,6 +100,7 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     readonly PostgresEntityRepository entities;
     readonly PostgresEntityOutboxStorage storage;
     readonly bool publishDirect;
+    const int DefaultPageSize = 100;
 
     /// <summary>Opt into durable publication of new direct receipt emissions in the same PostgreSQL transaction.
     /// Use a dedicated outbox per authority. Process-owned receipts continue to use their Process outbox.
@@ -152,6 +153,24 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     public Task<EntityTransitionOperationResult> TryGetCreationTransitionOperation(OperationContext context, EntityTransitionOperationRequest request) => entities.TryGetCreationTransitionOperation(context, request);
     /// <inheritdoc />
     public Task<EntityTransitionOperationResult> ResolveTransitionOperation(OperationContext context, EntityTransitionOperationReference reference) => entities.ResolveTransitionOperation(context, reference);
+    // Use the unique emission index, then verify the same retained bytes as a sequential read.
+    internal async Task<PostgresEntityOutboxEntry> ReadEmissionCommitAsync(EmissionId id, CancellationToken ct)
+    {
+        var options = storage.Options;
+        await using var command = storage.DataSource.CreateCommand($"""
+            SELECT c.content,c.content_hash,c.format_version,c.sequence
+            FROM {options.Emissions} e JOIN {options.Commits} c ON c.sequence=e.sequence
+            WHERE e.emission_id=$1 AND c.entity_type=$2
+            """);
+        command.Parameters.AddWithValue(id.Value);
+        command.Parameters.AddWithValue(EntityType);
+        await using var reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false))
+            throw new InvalidOperationException("Subscription starting emission is not retained for this entity.");
+        var commit = entities.DecodeOutbox(reader, options, out _);
+        return new(reader.GetInt64(3), commit);
+    }
+
     /// <summary>Reads retained commits without acknowledging delivery. Writes through this adapter serialize cursor allocation
     /// through commit; external writers bypassing that gate are unsupported.</summary>
     /// <param name="context">Cancellation and invocation context.</param>
@@ -160,8 +179,11 @@ public sealed class PostgresEntityOutboxRepository : IEntityOutboxRepository, IE
     /// <returns>Retained direct-transition commits for this entity type.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Cursor/count is invalid.</exception>
     /// <exception cref="InvalidOperationException">Retained payload exceeds bounds or fails integrity checks.</exception>
-    public Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, long afterSequence = 0, int maximumCommits = 100)
-        => entities.ReadOutbox(context, storage, afterSequence, maximumCommits);
+    public Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, long afterSequence = 0, int maximumCommits = DefaultPageSize)
+        => entities.ReadOutbox(context, storage, afterSequence, maximumCommits, long.MaxValue);
+
+    internal Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadPageAsync(OperationContext context, long after, long through)
+        => entities.ReadOutbox(context, storage, after, DefaultPageSize, through);
 }
 
 public sealed partial class PostgresEntityRepository
@@ -177,7 +199,7 @@ public sealed partial class PostgresEntityRepository
         var options = storage.Options;
         await using var connection = await runtime.DataSource.OpenConnectionAsync(context.CancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
-        await LockOutbox(context, options, connection, transaction).ConfigureAwait(false);
+        await LockOutbox(context.CancellationToken, options, connection, transaction).ConfigureAwait(false);
         var ids = commit.Envelopes.Select(e => e.Context.EmissionId.Value).ToArray();
         long? retained = null;
         var matches = 0;
@@ -207,11 +229,11 @@ public sealed partial class PostgresEntityRepository
         }
         var snapshot = await UpsertCore(context, connection, transaction, commit.Write).ConfigureAwait(false);
         var result = new EntityCommitResult(snapshot, commit.Envelopes);
-        await AppendOutbox(context, options, connection, transaction, result).ConfigureAwait(false);
+        await AppendOutbox(context.CancellationToken, options, connection, transaction, result).ConfigureAwait(false);
         await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return result;
     }
-    static async Task LockOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+    internal static async Task LockOutbox(CancellationToken ct, PostgresEntityOutboxOptions options,
         NpgsqlConnection connection, NpgsqlTransaction transaction)
     {
         // A table-scoped commit gate makes the monotonically allocated cursor safe for tailing: no
@@ -219,11 +241,11 @@ public sealed partial class PostgresEntityRepository
         await using (var cursorGate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", connection, transaction))
         {
             Add(cursorGate, options.Commits);
-            await cursorGate.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+            await cursorGate.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 
-    async Task AppendOutbox(OperationContext context, PostgresEntityOutboxOptions options,
+    internal async Task AppendOutbox(CancellationToken ct, PostgresEntityOutboxOptions options,
         NpgsqlConnection connection, NpgsqlTransaction transaction, EntityCommitResult result)
     {
         if (result.Envelopes.Length > 0)
@@ -232,12 +254,12 @@ public sealed partial class PostgresEntityRepository
             if (bytes.Length > options.MaximumCommitBytes) throw new InvalidOperationException("Outbox commit exceeds its byte bound.");
             await using var insert = new NpgsqlCommand(options.InsertCommitSql, connection, transaction);
             Add(insert, EntityType, bytes, Hash(bytes), EntityStorageJson.FormatVersion);
-            var sequence = (long)(await insert.ExecuteScalarAsync(context.CancellationToken).ConfigureAwait(false))!;
+            var sequence = (long)(await insert.ExecuteScalarAsync(ct).ConfigureAwait(false))!;
             foreach (var envelope in result.Envelopes)
             {
                 await using var emission = new NpgsqlCommand(options.InsertEmissionSql, connection, transaction);
                 Add(emission, envelope.Context.EmissionId.Value, sequence);
-                await emission.ExecuteNonQueryAsync(context.CancellationToken).ConfigureAwait(false);
+                await emission.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
     }
@@ -250,7 +272,7 @@ public sealed partial class PostgresEntityRepository
                 != InteractionEnvelopeJsonSerializer.ComputeContentFingerprint(right[index])) return false;
         return true;
     }
-    EntityCommitResult DecodeOutbox(NpgsqlDataReader reader, PostgresEntityOutboxOptions options, out int size)
+    internal EntityCommitResult DecodeOutbox(NpgsqlDataReader reader, PostgresEntityOutboxOptions options, out int size)
     {
         var length = reader.GetBytes(0, 0, null, 0, 0);
         if (length <= 0 || length > options.MaximumCommitBytes) throw new InvalidOperationException("Outbox payload exceeds bounds.");
@@ -265,13 +287,16 @@ public sealed partial class PostgresEntityRepository
         _ = new EntityOutboxCommit(new(result.Entity.Entity), result.Envelopes);
         return result;
     }
-    internal async Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, PostgresEntityOutboxStorage storage, long after, int maximum)
+    internal async Task<ImmutableArray<PostgresEntityOutboxEntry>> ReadOutbox(OperationContext context, PostgresEntityOutboxStorage storage, long after, int maximum, long through)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentOutOfRangeException.ThrowIfNegative(after);
         if (maximum is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(maximum));
-        await using var command = runtime.DataSource.CreateCommand($"SELECT content,content_hash,format_version,sequence FROM {storage.Options.Commits} WHERE entity_type=$1 AND sequence>$2 ORDER BY sequence LIMIT $3");
-        Add(command, EntityType, after, maximum);
+        await using var command = runtime.DataSource.CreateCommand($"""
+            SELECT content,content_hash,format_version,sequence FROM {storage.Options.Commits}
+            WHERE entity_type=$1 AND sequence>$2 AND sequence<=$3 ORDER BY sequence LIMIT $4
+            """);
+        Add(command, EntityType, after, through, maximum);
         await using var reader = await command.ExecuteReaderAsync(System.Data.CommandBehavior.SequentialAccess, context.CancellationToken).ConfigureAwait(false);
         var result = ImmutableArray.CreateBuilder<PostgresEntityOutboxEntry>();
         long total = 0;

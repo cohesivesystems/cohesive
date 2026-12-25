@@ -17,6 +17,10 @@ inductive Capability where
   | «atomic-entity»
   /-- State and the step's replay evidence publish together. -/
   | «atomic-receipts»
+  /-- Transactional execution of a whole attempt or an explicit block. -/
+  | «atomic-workflows»
+  /-- Singleton cardinality mismatches have executable failure branches. -/
+  | «cardinality-handlers»
   /-- Queries can resolve named source catalogs. -/
   | «catalog-query»
   /-- Integer operations check the signed 64-bit range. -/
@@ -39,6 +43,8 @@ inductive Capability where
   | «http-action»
   /-- Paired workflow admission and observation with retained request identities. -/
   | «http-admission»
+  /-- Keyed HTTP workflow with a transactional result query. -/
+  | «http-transaction»
   /-- Bounded GET projections of collected catalog results. -/
   | «http-view»
   /-- Entity creation from a declared template. -/
@@ -51,12 +57,22 @@ inductive Capability where
   | navigation
   /-- Query results preserve encounter order and multiplicity. -/
   | «ordered-bags»
+  /-- Ordered offset or exclusive keyset windows. -/
+  | pagination
   /-- Point projections over an entity row. -/
   | «point-reads»
+  /-- Pair projections with an explicit missing-row policy. -/
+  | «projected-joins»
   /-- Reusable validation contracts. -/
   | refinements
+  /-- Ordered and partition-wide exact sums. -/
+  | «relational-windows»
+  /-- Recover committed participants in reverse order on a declared abort. -/
+  | «saga-compensation»
   /-- Cooperating commands hold authority from the subject read through receipt publication. -/
   | «serialized-commands»
+  /-- Explicit service operation membership and checked result dependencies. -/
+  | «service-operations»
   /-- Entity state, command validation and transition execution. -/
   | transitions
   /-- Linked processes including private calls. -/
@@ -64,7 +80,10 @@ inductive Capability where
   deriving BEq, Ord, Lean.ToJson, Lean.FromJson
 
 /-- The ordered logical query profile shared by standalone and embedded queries. -/
-def Query.requirements : List Capability := [.«catalog-query», .«ordered-bags», .«checked-i64»]
+def Query.requirements (plan : Query.Node a r) : List Capability :=
+  [.«catalog-query», .«ordered-bags», .«checked-i64»] ++ (if plan.anyOperator (· matches .page ..) then [.pagination] else []) ++
+    (if plan.anyOperator (· matches .join ..) then [.«projected-joins»] else []) ++
+    (if plan.anyOperator (· matches .sumOver ..) then [.«relational-windows»] else [])
 
 /-- Storage requirement shared by the application manifest and resource witnesses. -/
 def repositoryCapability : Repository → Capability
@@ -77,6 +96,7 @@ def repositoryCapability : Repository → Capability
 Each feature denotes the complete corresponding language fragment at revision 1. -/
 def Application.Definition.requirements (d : Application.Definition) : List Capability := Id.run do
   let mut tags : Std.TreeSet Capability := {}
+  if d.service?.isSome then tags := tags.insert .«service-operations»
   if !d.entities.isEmpty then
     tags := tags.insert .transitions
     tags := tags.insert (repositoryCapability d.repository)
@@ -93,16 +113,24 @@ def Application.Definition.requirements (d : Application.Definition) : List Capa
       if !t.observation.fields.isEmpty || !t.input.fields.isEmpty then
         tags := tags.insert .refinements
   for q in d.queries do
-    for tag in Query.requirements do tags := tags.insert tag
+    for tag in Query.requirements q.definition.plan do tags := tags.insert tag
     if !q.definition.enums.isEmpty then tags := tags.insert .enums
   for w in d.workflows do
     tags := (tags.insert .workflows).insert .enums
+    if w.definition.atomicIsolation.isSome || w.definition.entry.hasScopes then tags := tags.insert .«atomic-workflows»
+    if w.definition.entry.hasCardinalityHandlers ||
+        w.definition.continuations.any (·.2.hasCardinalityHandlers) then
+      tags := tags.insert .«cardinality-handlers»
+    if w.definition.entry.hasSaga then tags := tags.insert .«saga-compensation»
     if w.definition.durability == .required then tags := tags.insert .«durable-workflows»
     if !w.definition.input.fields.isEmpty then tags := tags.insert .refinements
   for endpoint in d.endpoints do
     match endpoint with
     | .jsonLines .. => tags := tags.insert .«json-lines»
+    | .grouped .. | .correction .. | .streamGet .. => tags := tags.insert .http
+    | .materialized .. => tags := (tags.insert .http).insert .«point-reads»
     | .view .. => tags := ((tags.insert .http).insert .«http-view»).insert .navigation
+    | .transaction .. => tags := (tags.insert .http).insert .«http-transaction»
     | .admission .. => tags := (tags.insert .http).insert .«http-admission»
     | .http route =>
       tags := tags.insert .http
