@@ -135,7 +135,7 @@ public sealed partial class PostgresRootedView<TRoot, TDocument>
             if (documentId(dto) != id)
                 throw new InvalidOperationException("A document identity must be its root key.");
             await using var patch = Command($"""
-                update {store}.cohesive_root_documents set body=$3::jsonb
+                update {store}.{Documents} set body=$3::jsonb
                 where scope=$1 and root=$2 and xmin::text::bigint=($4::bigint % 4294967296)
                     and pg_current_xact_id()::text::bigint - $4 between 1 and 2147483647
                 returning pg_current_xact_id()::text::bigint

@@ -45,8 +45,18 @@ public sealed partial class RootedRelation<TResult>
                 var element = list.GenericTypeArguments[0];
                 var create = Factory(compiler, children[i], element, item, null);
                 if (create is null) return null;
-                var order = mapping.OrderBy?.Segments[0].Segment;
-                var rank = order is null ? -1 : children[i].Outputs.Single(o => o.Name == order).Index;
+                var rank = -1;
+                if (mapping.OrderBy is { } order)
+                {
+                    // Factory admits only string and required, non-null Int32 outputs.
+                    if (!order.TryGetDirectFieldName(out var member)
+                        || !item.TryGetField(member, out var sort)
+                        || sort.Type is not ScalarTypeRef { Kind: ScalarTypeKind.Int32 })
+                        return null;
+                    var output = children[i].Outputs.Find(o => o.Name == member);
+                    if (output.Name is null) return null;
+                    rank = output.Index;
+                }
                 childPlans[i] = new(children[i], element, create, rank);
                 lists.Add(name, i);
             }
@@ -85,13 +95,17 @@ public sealed partial class RootedRelation<TResult>
                 if (item is null)
                 {
                     if (!shape.TryGetField(name, out var field) || field.Cardinality != FieldCardinality.Single ||
-                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind) return null;
+                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind
+                        || kind == ScalarTypeKind.Int32 && (field.Presence != FieldPresence.Required
+                            || field.Nullability != FieldNullability.NonNullable)) return null;
                     guards.Add(row => ObservationValidator.ValidateProjectedField(row[ordinal], field, graph));
                 }
                 else
                 {
                     if (!item.TryGetField(name, out var field) || field.Cardinality != FieldCardinality.Single ||
-                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind) return null;
+                        field.Type is not ScalarTypeRef scalar || scalar.Kind != kind
+                        || kind == ScalarTypeKind.Int32 && (field.Presence != FieldPresence.Required
+                            || field.Nullability != FieldNullability.NonNullable)) return null;
                     guards.Add(row => ObservationValidator.ValidateProjectedField(row[ordinal], field, graph));
                 }
                 args.Add(Expression.Call(value, kind == ScalarTypeKind.String
@@ -146,7 +160,8 @@ public sealed partial class RootedRelation<TResult>
                         if (!child.Factory.Read(input.Value, indexes, slots) ||
                             slots[child.Branch.Identity].String != input.Id || !child.Factory.Valid(slots))
                             return null;
-                        var rank = child.Rank < 0 ? 0 : slots[child.Rank].GetInt64();
+                        var rank = 0;
+                        if (child.Rank >= 0 && !slots[child.Rank].TryGetInt32(out rank)) return null;
                         items.Add((input.Id, rank, child.Factory.Create(slots, arrays)));
                     }
                     items.Sort(static (x, y) => x.Rank != y.Rank

@@ -47,6 +47,45 @@ public sealed partial class PostgresRepositoryConformanceTests
     }
 
     [PostgresFact]
+    public async Task OrderedSourceLookupPatchesTheIsolatedDocumentAfterWarmingTheOwner()
+    {
+        var schema = "ordered_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task Execute(string text) => new NpgsqlCommand(text, sql).ExecuteNonQueryAsync();
+        await Execute($"create schema {schema}");
+        try
+        {
+            await Execute($"""
+                create table {schema}.parents(id text collate "C" primary key, label text);
+                create table {schema}.children(id text primary key, parent_id text, rank integer);
+                insert into {schema}.parents values ('p', 'parent');
+                insert into {schema}.children values ('c', 'p', 1);
+                """);
+            var view = PostgresRootedView.For<ParentRow>(sql, "parents", p => p.Id, new(2, 4, 8), schema)
+                .Table<ChildRow>("children", c => c.ParentId)
+                .UseSourceLookups(separateDocuments: true)
+                .ChangesFrom(RootedChangeSource.Ordered(2))
+                .Open("ordered", ParentPlan(ordered: true), d => d.Id);
+            await view.InitializeAsync();
+            await view.BackfillAsync();
+            var child = new ChildRow("c", "p", 1);
+            await Execute($"update {schema}.children set rank=2");
+            Assert.Equal(1, await view.ApplyAsync(child, child with { Rank = 2 }));
+            Assert.Equal(1, view.CacheStatistics.Roots);
+            await Execute($"update {schema}.children set rank=3");
+            Assert.Equal(1, await view.ApplyOrderedAsync(child with { Rank = 2 }, child with { Rank = 3 }));
+            Assert.Equal(1, view.CacheStatistics.Patched);
+            Assert.Equal(3, Assert.Single((await view.GetAsync("p"))!.Children).Rank);
+            Assert.Equal(0, await view.ApplyAsync(child with { ParentId = "missing" }, null));
+        }
+        finally
+        {
+            await Execute($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task SourceOnlyScanResumesWithRowsBeyondItsCheckpoint()
     {
         var schema = "resume_" + Guid.NewGuid().ToString("N");

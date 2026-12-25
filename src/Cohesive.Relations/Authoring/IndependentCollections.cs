@@ -189,19 +189,26 @@ public sealed partial class RootedRelation<TResult>
             if (occurrences > limit) return null;
             var retained = next?.Rows.ToBuilder();
 
-            // Group positions, keeping each admitted value in its original snapshot.
+            token.ThrowIfCancellationRequested();
+            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            if (typed is not null)
+            {
+                var groups = new (AdmittedRows, ChildPositions)[children.Length];
+                for (var i = 0; i < children.Length; i++)
+                {
+                    var input = inputs[children[i].Start];
+                    groups[i] = (input.Rows, new ChildPositions(input, roots.Length));
+                }
+                return typed.Project(roots, groups, slots, inputs, token);
+            }
+
+            // Only the observation assembler needs per-collection field storage.
             var byOwner = children.Select(c =>
             {
                 var input = inputs[c.Start];
                 var positions = new ChildPositions(input, roots.Length);
                 return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
             }).ToArray();
-            token.ThrowIfCancellationRequested();
-            // All slots of the current branch are overwritten before use. Only the final
-            // completed output ranges escape the page.
-            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
-            if (typed is not null)
-                return typed.Project(roots, byOwner.Select(g => (g.Input.Rows, g.Positions)).ToArray(), slots, inputs, token);
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
             var targets = new Dictionary<ValueBindingId, ForwardIndex>();
             foreach (var branch in children.Prepend(parent))
