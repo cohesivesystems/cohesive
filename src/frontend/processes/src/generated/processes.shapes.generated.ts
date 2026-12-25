@@ -805,6 +805,7 @@ export interface ProcessMatchCase {
 }
 
 export interface ProcessForkBranch {
+  handler?: ProcessHandlerMode;
   id: ExecutionNodeId;
   start: ProcessEdge;
   capacityDomain?: string | null;
@@ -1111,13 +1112,28 @@ export type RequestTerminalOutcomeId = string;
 
 export type ProcessEdgeId = string;
 
-export type ProcessJoinMode = 'Unspecified' | 'All' | 'Any' | 'RequiredCount';
+export type ProcessHandlerMode = 'None' | 'Interrupting' | 'NonInterrupting';
+
+export const processHandlerModes = {
+  none: 'None',
+  interrupting: 'Interrupting',
+  nonInterrupting: 'NonInterrupting',
+} as const satisfies Record<string, ProcessHandlerMode>;
+
+export const processHandlerModeLabels: Record<ProcessHandlerMode, string> = {
+  None: 'None',
+  Interrupting: 'Interrupting',
+  NonInterrupting: 'NonInterrupting',
+};
+
+export type ProcessJoinMode = 'Unspecified' | 'All' | 'Any' | 'RequiredCount' | 'EventScope';
 
 export const processJoinModes = {
   unspecified: 'Unspecified',
   all: 'All',
   any: 'Any',
   requiredCount: 'RequiredCount',
+  eventScope: 'EventScope',
 } as const satisfies Record<string, ProcessJoinMode>;
 
 export const processJoinModeLabels: Record<ProcessJoinMode, string> = {
@@ -1125,6 +1141,7 @@ export const processJoinModeLabels: Record<ProcessJoinMode, string> = {
   All: 'All',
   Any: 'Any',
   RequiredCount: 'RequiredCount',
+  EventScope: 'EventScope',
 };
 
 export type ProcessJoinFailurePolicy = 'Unspecified' | 'FailFast' | 'WaitForRequired' | 'ExcludeFailed';
