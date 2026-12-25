@@ -1090,6 +1090,16 @@ private def Deployment.prepare (d : Deployment)
       unless used do throw s!"unbound read table for {t.subject.id}. Include the schema in the catalog of a query registered in Application.queries."
       seen := t.subject.id :: seen
   let routes ← d.resolveStorage.mapError (fun e => s!"storage blocked {(Lean.toJson e).compress}")
+  -- Check the reverse direction too, even without external tables. Use the
+  -- same catalog entries as Query.lower and the actual root placements.
+  -- Storage proofs need no workflow lowering. Linking separately unifies
+  -- the full schema and key selectors for each versioned entity.
+  for .pack (db := db) q in d.application.queries do
+    for ⟨_, source⟩ in db.entries do
+      let subject : IR.Ref := ⟨source.id, source.revision⟩
+      unless tables.any (·.subject == subject) || routes.any (·.1.subject == subject) do
+        let reason := s!"unbound query source '{source.id}' at revision {source.revision}"
+        throw s!"{q.source} {q.id}@{q.revision}: {reason}. Check the revision and bind the source with readTable in Infrastructure.readTables? or its owning root in Application.entities."
   let mut lookups := []
   if !d.lookups.isEmpty then
     unless routes.all (fun (_,r) => r matches .postgres _) do
