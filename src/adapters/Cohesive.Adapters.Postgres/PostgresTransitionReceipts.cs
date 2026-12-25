@@ -152,17 +152,29 @@ public sealed partial class PostgresEntityRepository
     /// <exception cref="NpgsqlException">Native transaction fails; no automatic retry occurs.</exception>
     /// <exception cref="OperationCanceledException">Cancellation is observed.</exception>
     /// <exception cref="ProcessWorkerFenceException">An attached worker fence is stale, expired, or its retained checkpoint has advanced.</exception>
-    public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit)
+    public Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit) =>
+        CommitTransitionOperation(context, commit, null);
+
+    internal Task<EntityTransitionOperationResult> CommitTransitionOperation(OperationContext context,
+        EntityTransitionOperationCommit commit, PostgresEntityOutboxStorage? storage)
     {
         ArgumentNullException.ThrowIfNull(commit);
         ValidateReceiptRequest(context, commit.Request);
         ValidateWrite(commit.Write);
         if (GetPartitionKey(commit.Write.Entity) != receipts!.PartitionKey)
             throw new ArgumentException("Transition candidate differs from the trusted receipt partition.", nameof(commit));
-        return EntityTransitionCommitProtocol.CommitAsync(this, context, commit, TryCommitTransitionOperation);
+        if (storage is null || commit.PublicationAuthority != EntityTransitionEmissionPublicationAuthority.ReceiptHandoff
+            || commit.Result.Emissions.IsEmpty)
+            return EntityTransitionCommitProtocol.CommitAsync(this, context, commit,
+                (operation, candidate) => TryCommitTransitionOperation(operation, candidate, null));
+
+        RequireOutboxSource(storage);
+        _ = new EntityOutboxCommit(commit.Write, commit.Result.Emissions);
+        return EntityTransitionCommitProtocol.CommitAsync(this, context, commit,
+            (operation, candidate) => TryCommitTransitionOperation(operation, candidate, storage.Options));
     }
 
-    async Task<EntityTransitionOperationResult> TryCommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit)
+    async Task<EntityTransitionOperationResult> TryCommitTransitionOperation(OperationContext context, EntityTransitionOperationCommit commit, PostgresEntityOutboxOptions? outbox)
     {
         await using var connection = await runtime.DataSource.OpenConnectionAsync(context.CancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(context.CancellationToken).ConfigureAwait(false);
@@ -170,6 +182,8 @@ public sealed partial class PostgresEntityRepository
         // until this authorized mutation and its receipt have committed or rolled back.
         if (workerFence is not null)
             await workerFence.ValidateAsync(context, connection, transaction, commit.Request).ConfigureAwait(false);
+        if (outbox is not null)
+            await LockOutbox(context.CancellationToken, outbox, connection, transaction).ConfigureAwait(false);
         var operation = OperationKey(commit.Request.Operation);
         // Serialize identical occurrences and subject creation; collisions only reduce concurrency.
         await Lock("operation/" + operation).ConfigureAwait(false);
@@ -199,6 +213,9 @@ public sealed partial class PostgresEntityRepository
             // Disposal rolls back both state and receipt before the shared resolver reads retained evidence.
             return EntityTransitionCommitProtocol.Conflict(commit);
         }
+        if (outbox is not null)
+            await AppendOutbox(context.CancellationToken, outbox, connection, transaction,
+                new(snapshot, commit.Result.Emissions)).ConfigureAwait(false);
         await transaction.CommitAsync(context.CancellationToken).ConfigureAwait(false);
         return EntityTransitionOperationResult.Committed(receipt);
 
@@ -229,7 +246,7 @@ public sealed partial class PostgresEntityRepository
         {
             var template = sql.LockByIdentityAndPartition;
             await using var command = new NpgsqlCommand(template.Text, connection, transaction);
-            AddReadParameters(command, template, id, partition);
+            BindReadParameters(command, template, id, partition);
             await using var reader = await command.ExecuteReaderAsync(context.CancellationToken).ConfigureAwait(false);
             snapshot = await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false) ? ReadSnapshot(reader, selectedFields: null) : null;
             if (snapshot is not null && await reader.ReadAsync(context.CancellationToken).ConfigureAwait(false))

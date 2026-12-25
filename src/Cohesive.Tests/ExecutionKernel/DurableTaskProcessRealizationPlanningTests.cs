@@ -57,6 +57,7 @@ public sealed class DurableTaskProcessRealizationPlanningTests
             ProcessInterpreterGuarantees.BoundedWorkAndRecurrence,
             ProcessInterpreterGuarantees.SensitiveAndOversizedPayloads);
         AssertGuaranteeDisposition(actual, CapabilityRealizationKind.Unavailable,
+            ProcessInterpreterGuarantees.TypedTransitionRejection,
             ProcessInterpreterGuarantees.WholeDefinitionAtomicity);
     }
 
@@ -108,6 +109,7 @@ public sealed class DurableTaskProcessRealizationPlanningTests
             ProcessInterpreterGuarantees.BoundedWorkAndRecurrence,
             ProcessInterpreterGuarantees.SensitiveAndOversizedPayloads);
         AssertGuaranteeDisposition(actual, CapabilityRealizationKind.Unavailable,
+            ProcessInterpreterGuarantees.TypedTransitionRejection,
             ProcessInterpreterGuarantees.WholeDefinitionAtomicity);
     }
 

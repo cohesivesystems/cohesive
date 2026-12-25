@@ -68,6 +68,154 @@ public sealed class IndependentCollectionPageTests
     }
 
     [Fact]
+    public async Task MissingOptionalTargetDoesNotMultiplyIndependentCollections()
+    {
+        Root[] roots = [new("a")];
+        var visits = Enumerable.Range(0, 10)
+            .Select(i => new Visit($"v{i}", "a", i, i == 1 ? "missing" : "p")).ToArray();
+        var notes = Enumerable.Range(0, 10).Select(i => new Note($"n{i}", "a", "text")).ToArray();
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult(visits))
+            .Bind<Place>((_, _) => Task.FromResult<Place[]>([new("p", "Shared")]))
+            .Bind<Note>((_, _) => Task.FromResult(notes));
+        var plan = Plan();
+        // 1 root + 10 visits + 10 lookup occurrences + 10 notes. A product would exceed the bound.
+        var page = await plan.ReadPageAsync(roots, sources, new(1, 10, 10, ExecutionRows: 31));
+        var doc = Assert.Single(page.Rows);
+        Assert.Equal(10, doc.Notes.Count);
+        Assert.Equal(10, doc.Visits.Count);
+        Assert.Equal("Shared", doc.Visits[0].Name);
+        Assert.Null(doc.Visits[1].Name);
+        Assert.Equal("Shared", doc.Visits[2].Name);
+        Assert.Contains(new("a", plan.TraversalInput<Place>(), "missing"), page.Dependencies);
+    }
+
+    public sealed record Catalog(string Id, string? Publisher);
+    public sealed record Publisher(string Id, string Country);
+    public sealed record Country(string Id, string Name);
+    public sealed record Card(string Id, string? Country, IReadOnlyList<Label> Notes, IReadOnlyList<Label> Places);
+
+    [Fact]
+    public async Task AbsentIntermediateClearsDescendantsWithoutLosingOtherBranches()
+    {
+        var catalogs = RelationQuery.Expression().Rooted<Catalog>(c => c.Id);
+        var publishers = catalogs.Optional<Publisher>(c => c.Publisher);
+        var countries = catalogs.Optional<Publisher, Country>(publishers, p => p.Country);
+        var notes = catalogs.Children<Note>(n => n.Owner);
+        var places = catalogs.Children<Visit>(v => v.Owner);
+        var plan = catalogs.Project<Card>().Identity(c => c.Id)
+            .Field(c => c.Country, countries, c => c.Name)
+            .Collection(c => c.Notes, notes, n => n.Id, l => l.Id, b => b.Field(l => l.Name, notes, n => n.Name))
+            .Collection(c => c.Places, places, v => v.Id, l => l.Id, b => b.Field(l => l.Name, places, v => v.Place))
+            .BuildRelation(new("Catalog"));
+        Catalog[] roots = [new("a", "p"), new("b", "missing"), new("c", null)];
+        Publisher[] companies = [new("p", "us")];
+        Country[] regions = [new("us", "USA")];
+        Note[] rows = [new("n", "b", "text")];
+        Visit[] visits = [new("v", "b", 1, "here")];
+        var sources = new RootedPageSources()
+            .Bind<Publisher>((_, _) => Task.FromResult(companies))
+            .Bind<Country>((_, _) => Task.FromResult(regions))
+            .Bind<Note>((_, _) => Task.FromResult(rows))
+            .Bind<Visit>((_, _) => Task.FromResult(visits));
+        var page = await plan.ReadPageAsync(roots, sources, new(3, 10, 30));
+        var canonical = await plan.EvaluateInMemoryAsync(roots, s => s
+            .WithRequirementGapPolicy(RelationRequirementGapPolicy.OptionalNull)
+            .Bind(companies).Bind(regions).Bind(rows).Bind(visits));
+        Assert.Equal(JsonSerializer.Serialize(plan.Materialize(canonical)), JsonSerializer.Serialize(page.Rows));
+        Assert.Contains(new("b", plan.TraversalInput<Publisher>(), "missing"), page.Dependencies);
+        Assert.DoesNotContain(new RootDependency("b", plan.TraversalInput<Country>(), "us"), page.Dependencies);
+    }
+
+    [Fact]
+    public async Task ReusedBuffersPreserveOrderingAndSeparateOwners()
+    {
+        var plan = Plan();
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([
+                new("z", "a", int.MinValue, "first"), new("a", "a", int.MaxValue, "last"),
+                new("2", "a", 0, "shared"), new("10", "a", 0, "shared"),
+                new("c1", "c", 1, "first")]))
+            .Bind<Place>((_, _) => Task.FromResult<Place[]>([
+                new("first", "Dock"), new("last", "Port"), new("shared", "Depot")]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([
+                new("n", "a", "Alpha"), new("m", "b", "Beta")]));
+        var page = await plan.ReadPageAsync<Root>([new("c"), new("a"), new("b")], sources, new(3, 5, 10));
+        Assert.Collection(page.Rows,
+            a =>
+            {
+                Assert.Equal(["z", "10", "2", "a"], a.Visits.Select(v => v.Id));
+                Assert.Equal(["Dock", "Depot", "Depot", "Port"], a.Visits.Select(v => v.Name));
+                Assert.Equal("Alpha", Assert.Single(a.Notes).Name);
+            },
+            b =>
+            {
+                Assert.Empty(b.Visits);
+                Assert.Equal("Beta", Assert.Single(b.Notes).Name);
+            },
+            c =>
+            {
+                Assert.Equal(new Entry("c1", 1, "Dock"), Assert.Single(c.Visits));
+                Assert.Empty(c.Notes);
+            });
+    }
+
+    public sealed record Caption(string Text);
+    public sealed record Summary(string Id, IReadOnlyList<Caption> Visits, IReadOnlyList<Caption> Notes);
+
+    [Fact]
+    public async Task OmittedGroupingKeysStayDistinctFromOutputFieldsAcrossBranches()
+    {
+        var roots = RelationQuery.Expression().Rooted<Root>(r => r.Id);
+        var visits = roots.Children<Visit>(v => v.Owner);
+        var notes = roots.Children<Note>(n => n.Owner);
+        var plan = roots.Project<Summary>().Identity(s => s.Id)
+            .Collection(s => s.Visits, visits, v => v.Id,
+                child => child.Field(c => c.Text, visits, v => v.Place))
+            .Collection(s => s.Notes, notes, n => n.Name,
+                child => child.Field(c => c.Text, notes, n => n.Owner))
+            .BuildRelation(new("Summary"));
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Task.FromResult<Visit[]>([new("z", "a", 1, "First"), new("a", "a", 2, "Last")]))
+            .Bind<Note>((_, _) => Task.FromResult<Note[]>([new("1", "a", "same"), new("2", "a", "same"),
+                new("3", "b", "same")]));
+        var page = await plan.ReadPageAsync([new Root("b"), new Root("a")], sources, new(2, 3, 4));
+        Assert.Collection(page.Rows,
+            a =>
+            {
+                Assert.Equal(["Last", "First"], a.Visits.Select(v => v.Text));
+                Assert.Equal("a", Assert.Single(a.Notes).Text);
+            },
+            b =>
+            {
+                Assert.Empty(b.Visits);
+                Assert.Equal("b", Assert.Single(b.Notes).Text);
+            });
+    }
+
+    [Fact]
+    public async Task SiblingReferenceFallsBackWithoutReacquiringThePage()
+    {
+        var reads = 0;
+        Task<T[]> Read<T>(T row)
+        {
+            reads++;
+            return Task.FromResult<T[]>([row]);
+        }
+
+        var sources = new RootedPageSources()
+            .Bind<Visit>((_, _) => Read(new Visit("v", "a", 1, "p")))
+            .Bind<Place>((_, _) => Read(new Place("p", "Dock")))
+            .Bind<Note>((_, _) => Read(new Note("n", "a", "Note")));
+        var page = await Plan(crossBranch: true).ReadPageAsync<Root>([new("a")], sources, new(1, 1, 3));
+        var document = Assert.Single(page.Rows);
+        Assert.Equal("v", Assert.Single(document.Notes).Name);
+        Assert.Equal("Dock", Assert.Single(document.Visits).Name);
+        Assert.Equal(3, reads);
+        Assert.Equal(3, page.Dependencies.Count);
+    }
+
+    [Fact]
     public async Task ConflictingChildKeysFailAndSharedLookupsCountPerOccurrence()
     {
         Root[] roots = [new("a")];

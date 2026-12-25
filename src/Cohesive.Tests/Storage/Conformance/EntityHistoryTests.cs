@@ -1,0 +1,172 @@
+using System.Text.Json;
+using Cohesive.Adapters.Postgres;
+using Cohesive.Storage;
+using Cohesive.Tests.Postgres;
+using Cohesive.Transitions.Authoring;
+using Npgsql;
+
+namespace Cohesive.Tests.Storage.Conformance;
+
+public sealed class EntityHistoryTests
+{
+    public sealed record Stock(string Id, string Tenant, int Units, string Label, string PrivateNote);
+    public sealed record UnitsAdded(int Amount);
+    public sealed record Add(int Amount);
+    static readonly DomainEntity<Stock> Item = new DomainModelBuilder().Entity<Stock>("history/stock");
+    static readonly Transition<Stock, Add, bool> Adjust = Item.Transition<Add, bool>(
+        new("stock/adjust"), new("1"), t => t.Set(s => s.Units, (s, d) => s.Units + d.Amount).Return(true));
+    static readonly Transition<Stock, UnitsAdded, bool> Added = Item.Transition<UnitsAdded, bool>(
+        new("stock/added"), new("1"), t => t.Set(s => s.Units, (s, e) => s.Units + e.Amount).Return(true));
+    static readonly Transition<Stock, string, bool> Rename = Item.Transition<string, bool>(
+        new("stock/rename"), new("1"), t => t.Set(s => s.Label, (_, value) => value).Return(true));
+    static readonly EntityRuntime<Stock> Source = EntityRuntime.For(Item).EventSourced()
+        .Record(Adjust, (_, d) => new UnitsAdded(d.Amount), Added);
+
+    static EntityRuntime<Stock> Model(bool attributed) => Source.Audit(a =>
+        (attributed ? a.WithAttribution() : a).Field(x => x.Units, name: "quantity").Field(x => x.Label));
+
+    static OperationContext Actor(Guid id) => OperationContext.Create()
+        .WithAuditAttribution(new("operator", "console", "stock", id));
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task EnrollWithoutRelabelingEarlierEvents() => WithDatabase(async (db, table, mapping) =>
+    {
+        var old = Model(false);
+        var storage = await Bind(db, mapping, old);
+        Assert.Throws<InvalidOperationException>(() => storage.History(old));
+        var id = Guid.NewGuid();
+        await Change(storage, Actor(id), "a", "x", 1);
+        var model = Model(true);
+        storage = await Bind(db, mapping, model);
+        var history = storage.History(model);
+        Assert.Null(await history.AtRevisionAsync("a", "missing", 0));
+        Assert.Null(await history.AtRevisionAsync("a", "x", -1));
+        Assert.Null(await history.AtRevisionAsync("a", "x", 2));
+        var opening = (await history.AtRevisionAsync("a", "x", 0))!.LastChange(s => s.Units);
+        Assert.Equal(0, opening.Revision);
+        Assert.Equal(5, opening.After);
+        Assert.Null(await opening.EventAsync(Added));
+        await Assert.ThrowsAsync<ArgumentException>(() => opening.EventAsync(Adjust));
+        var first = (await history.AtRevisionAsync("a", "x", 1))!;
+        Assert.Throws<ArgumentException>(() => first.LastChange(s => s.PrivateNote));
+        Assert.Throws<ArgumentException>(() => first.LastChange(s => s.Units + 1));
+        var oldChange = first.LastChange(s => s.Units);
+        Assert.Equal(6, oldChange.After);
+        Assert.Null(await oldChange.EventAsync(Added));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => history.AtRevisionAsync("a", "x", 1, maximumSnapshots: 1));
+        await using var unchanged = db.CreateCommand($"SELECT count(*) FROM {table}__events WHERE change_id IS NOT NULL");
+        Assert.Equal(0L, await unchanged.ExecuteScalarAsync());
+        await Change(storage, Actor(id), "a", "x", 3);
+        var bound = await Bind(db, mapping, model);
+        var latest = (await bound.History(model).AtRevisionAsync("a", "x", 2))!.LastChange(s => s.Units);
+        Assert.Equal(3, (await latest.EventAsync(Added))!.Payload.Amount);
+        var cancelled = new CancellationToken(canceled: true);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => latest.EventAsync(Added, cancelled));
+        Assert.Null(await oldChange.EventAsync(Added));
+    });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task MatchTheFieldChangeWithinOneSubjectAndPartition() => WithDatabase(async (db, table, mapping) =>
+    {
+        var model = Model(true);
+        var storage = await Bind(db, mapping, model);
+        var id = Guid.NewGuid();
+        var shared = Actor(id);
+        await Change(storage, shared, "a", "y", 9);
+        await Change(storage, shared, "b", "x", 8);
+        await Change(storage, shared, "a", "x", 3);
+        var rename = storage.PrepareTransition(Item, Rename);
+        await storage.InTransactionAsync(async tx =>
+        {
+            await rename.ApplyAsync(tx, Actor(Guid.NewGuid()), "a", "x", "new", new("rename"));
+            return true;
+        });
+        await Change(storage, Actor(Guid.NewGuid()), "a", "x", 7);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => storage.ReadEventsAsync(model.EventsOf(Added), "a", 1));
+        var history = storage.History(model);
+        var revision = (await history.AtRevisionAsync("a", "x", 2))!;
+        var change = revision.LastChange(s => s.Units);
+        Assert.Equal(1, change.Revision);
+        Assert.Equal(8, change.After);
+        var fact = await change.EventAsync(Added);
+        Assert.Equal(3, fact!.Payload.Amount);
+        Assert.Equal(2, fact.Position);
+        var label = revision.LastChange(s => s.Label);
+        Assert.Equal("new", label.After);
+        Assert.Null(await label.EventAsync(Added));
+        var latest = (await history.AtRevisionAsync("a", "x", 3))!.LastChange(s => s.Units);
+        Assert.Equal(7, (await latest.EventAsync(Added))!.Payload.Amount);
+        var timeline = await storage.Audit(Item).ReadAsync("a", "x");
+        Assert.DoesNotContain(id.ToString(), JsonSerializer.Serialize(timeline));
+        Assert.DoesNotContain(id.ToString(), JsonSerializer.Serialize(fact));
+        await using var metadata = db.CreateCommand($"SELECT convert_from(body, 'UTF8') FROM {table}__events WHERE scope='a' AND subject='x' AND position=2");
+        var encoded = Assert.IsType<string>(await metadata.ExecuteScalarAsync());
+        Assert.Contains(id.ToString(), encoded);
+        Assert.DoesNotContain("operator", encoded);
+    });
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public Task RejectRollbackAmbiguityAndIndexDrift() => WithDatabase(async (db, table, mapping) =>
+    {
+        var model = Model(true);
+        var storage = await Bind(db, mapping, model);
+        var actor = Actor(Guid.NewGuid());
+        var history = storage.History(model);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Change(storage, actor, "a", "x", 10, abort: true));
+        Assert.Null(await history.AtRevisionAsync("a", "x", 1));
+        await Change(storage, actor, "a", "x", 1);
+        var change = (await history.AtRevisionAsync("a", "x", 1))!.LastChange(s => s.Units);
+        Assert.Equal(1, (await change.EventAsync(Added))!.Payload.Amount);
+        await Change(storage, actor, "a", "x", 2);
+        await Assert.ThrowsAsync<EntityStreamIntegrityException>(() => change.EventAsync(Added));
+
+        // Simulate a corrupt lookup pointing at another intact event without changing its digest.
+        await Change(storage, Actor(Guid.NewGuid()), "a", "x", 4);
+        await using var corrupt = db.CreateCommand($"""
+            BEGIN; SET LOCAL session_replication_role=replica;
+            UPDATE {table}__events SET change_id=CASE WHEN position=4 THEN
+                (SELECT change_id FROM {table}__events WHERE scope='a' AND subject='x' AND position=2) END
+              WHERE scope='a' AND subject='x';
+            COMMIT;
+            """);
+        await corrupt.ExecuteNonQueryAsync();
+        var mismatch = await Assert.ThrowsAsync<EntityStreamIntegrityException>(() => change.EventAsync(Added));
+        Assert.Contains("indexed change ID", mismatch.Message);
+    });
+
+    static Task<PostgresPersistenceRegistration> Bind(NpgsqlDataSource db, PostgresEntityRepositoryMapping mapping,
+        EntityRuntime<Stock> model) =>
+        PostgresPersistenceBindings.Define(new("local"), b => b.Entity(model, mapping)).BindAsync(db, "test");
+
+    static Task Change(PostgresPersistenceRegistration storage, OperationContext context, string partition,
+        string id, int amount, bool abort = false) => storage.InTransactionAsync(async tx =>
+    {
+        var command = storage.PrepareTransition(Item, Adjust);
+        await command.ApplyAsync(tx, context, partition, id, new(amount), new("add"));
+        if (abort) throw new OperationCanceledException("injected");
+        return true;
+    });
+
+    static async Task WithDatabase(Func<NpgsqlDataSource, string, PostgresEntityRepositoryMapping, Task> test)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var schema = "hist_" + Guid.NewGuid().ToString("N");
+        var table = schema + ".stock";
+        var mapping = PostgresEntityRepositoryMapping.For(Item).Table(schema, "stock")
+            .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant")
+            .Column(s => s.Units, "units").Column(s => s.Label, "label").Column(s => s.PrivateNote, "note").Build();
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {table}(id text, tenant text, units integer NOT NULL, label text NOT NULL,
+                note text NOT NULL, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+            INSERT INTO {table} VALUES ('x','a',5,'old','private',1),('y','a',5,'old','private',1),('x','b',5,'old','private',1)
+            """);
+        await setup.ExecuteNonQueryAsync();
+        try { await test(db, table, mapping); }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+}

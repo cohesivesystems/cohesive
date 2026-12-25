@@ -12,6 +12,7 @@ public static class TransitionExpressionLanguage
         ImmutableHashSet.Create(
             StringComparer.Ordinal,
             ExprFunctionNames.RequireValue,
+            ExprFunctionNames.Coalesce,
             ExprFunctionNames.Contains,
             ExprFunctionNames.Count,
             ExprFunctionNames.EndsWith,
@@ -19,6 +20,7 @@ public static class TransitionExpressionLanguage
             ExprFunctionNames.TextContains,
             ExprFunctionNames.Object,
             ExprFunctionNames.Select,
+            ExprFunctionNames.SelectMember,
             ExprFunctionNames.ElementAt,
             ExprFunctionNames.Append,
             ExprFunctionNames.AppendRange,

@@ -274,6 +274,7 @@ export const canonicalProcessNodeKinds = [
 ] as const satisfies readonly ProcessNode["$node"][];
 
 export interface InvokeTransitionProcessNode {
+  returnRejection?: boolean;
   transition: ExecutionDefinitionReference;
   subject: Expr;
   input: Expr;

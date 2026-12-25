@@ -48,6 +48,9 @@ public static class ExprFunctionNames
     /// <remarks>Does not reject false, zero, empty text or empty collections, or validate nested members.</remarks>
     public const string RequireValue = "requireValue";
 
+    /// <summary>Evaluate a selector on one required object. Only the receiver must be present and non-null.</summary>
+    public const string SelectMember = "selectMember";
+
     /// <summary>Parses invariant signed decimal text exactly; rejects whitespace, exponents, grouping, overflow and rounding.</summary>
     public const string ParseDecimal = "parseDecimal";
 

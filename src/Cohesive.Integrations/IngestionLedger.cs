@@ -60,7 +60,16 @@ public sealed record IngestionPublicationReceipt(string PublicationId, string Co
 /// <param name="Position">Next committed source progress.</param>
 /// <param name="Publication">Confirmed exact sink receipt; never an unknown-outcome placeholder.</param>
 public sealed record IngestionLedgerAdvance(IngestionLedgerAddress Address, ExecutionDefinitionReference Definition,
-    long ExpectedRevision, IngestionPosition Position, IngestionPublicationReceipt Publication);
+    long ExpectedRevision, IngestionPosition Position, IngestionPublicationReceipt Publication)
+{
+    /// <summary>Explicit control entry. Publication identifies the migration, not a delivered page.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestionCommandChange? Migration { get; init; }
+
+    /// <summary>Ordered record isolation policy, absent on consumers without isolation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestionIsolationPolicy? Isolation { get; init; }
+}
 
 /// <summary>Committed source progress. The monotonically increasing revision is the ledger CAS token.</summary>
 /// <param name="Address">Ledger scope.</param>
@@ -68,7 +77,12 @@ public sealed record IngestionLedgerAdvance(IngestionLedgerAddress Address, Exec
 /// <param name="Revision">Positive committed ledger revision.</param>
 /// <param name="Position">Committed source progress, not sink coverage.</param>
 public sealed record IngestionLedgerEntry(IngestionLedgerAddress Address, ExecutionDefinitionReference Definition,
-    long Revision, IngestionPosition Position);
+    long Revision, IngestionPosition Position)
+{
+    /// <summary>Ordered record isolation policy, absent on consumers without isolation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IngestionIsolationPolicy? Isolation { get; init; }
+}
 
 /// <summary>Original advancement evidence retained atomically with progress, independently of subsequent entries.</summary>
 /// <param name="Advance">Exact immutable advancement document reference.</param>

@@ -79,8 +79,16 @@ public sealed class AmbientOperationContextAccessor(
         CancellationToken cancellationToken = default
         ) => OperationContext.Create(timeProvider: timeProvider, principal: principal, traceContext: traceContext, items: items, cancellationToken: cancellationToken);
 
+    internal OperationContext CreateAnonymous(OperationContext.AnonymousPrincipal principal,
+        ActivityContext? traceContext, ImmutableDictionary<string, object?> items, CancellationToken cancellationToken) =>
+        new(timeProvider, principal, traceContext, items, cancellationToken);
+
     /// <inheritdoc />
-    public IDisposable Push(OperationContext context)
+    public IDisposable Push(OperationContext context) => Enter(context);
+
+    // A lexical using in the HTTP adapter can keep this token in its async
+    // state machine. Interface callers retain a single boxed, idempotent token.
+    internal OperationContextScope Enter(OperationContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
 
@@ -89,30 +97,24 @@ public sealed class AmbientOperationContextAccessor(
             asyncState.Initialize();
 
         asyncContext.Set(context);
-        return new OperationContextScope(asyncContext, asyncState, hadPrior ? prior : null);
+        return new OperationContextScope(this, hadPrior ? prior : null);
     }
 
-    sealed class OperationContextScope(
-        IAsyncContext<OperationContext> asyncContext,
-        IAsyncState asyncState,
-        OperationContext? prior
-        ) : IDisposable
+    internal struct OperationContextScope(AmbientOperationContextAccessor accessor, OperationContext? prior) : IDisposable
     {
-        readonly IAsyncContext<OperationContext> asyncContext = Guard.RequireNotNull(asyncContext);
-        readonly IAsyncState asyncState = Guard.RequireNotNull(asyncState);
-        bool disposed;
+        AmbientOperationContextAccessor? owner = accessor;
 
         public void Dispose()
         {
-            if (disposed)
+            var current = owner;
+            if (current is null)
                 return;
 
-            disposed = true;
-
+            owner = null;
             if (prior is null)
-                asyncState.Reset();
+                current.asyncState.Reset();
             else
-                asyncContext.Set(prior);
+                current.asyncContext.Set(prior);
         }
     }
 }

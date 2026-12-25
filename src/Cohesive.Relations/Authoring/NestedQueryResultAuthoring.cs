@@ -29,8 +29,8 @@ public sealed partial class RelationQueryExpressionAuthoring
         return shape;
     }
 
-    internal Expr ResultValue<T, TValue>(RelationQueryNodeHandle<LogicalQueryNode> node,
-        RelationQueryExpressionValueBinding<T> binding, Expression<Func<T, TValue>> value) where T : notnull
+    internal Expr ResultValue<T>(RelationQueryNodeHandle<LogicalQueryNode> node,
+        RelationQueryExpressionValueBinding<T> binding, LambdaExpression value) where T : notnull
     {
         RequireBindingVisible(node, binding, nameof(binding));
         return lowerer.LowerValue(value, [binding], "nested-result/field").RequireValue().Value;
@@ -162,6 +162,10 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         return this;
     }
 
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(AddSlot(source, value), shape.ResolveMemberPath([target])));
+
     /// <summary>Declares distinct child objects ordered by ordinal identity; absent identities produce an empty collection.</summary>
     /// <typeparam name="TChild">Child result POCO.</typeparam>
     /// <typeparam name="TSource">Source owning the child identity.</typeparam>
@@ -230,7 +234,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
             if (!ObservationValidator.TryValidateAgainstShape(result, shape.Document.Graph.GetShape(shape.Id.ShapeId), out _, shape.Document.Graph))
                 throw new InvalidOperationException("Nested result violates its declared output shape.");
             return materialize(result);
-        }, sourceTypes: author.SnapshotQueryTypes());
+        }, sourceTypes: author.SnapshotQueryTypes(), nestedResultGraph: shape.Document.Graph);
     }
 
     /// <summary>Declares one parameter-free rooted relation, retaining the same portable nested-result mappings.</summary>
@@ -315,8 +319,8 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         return (graph, projected, rows, assembly);
     }
 
-    internal FieldPath AddSlot<TSource, TValue>(IRelationQueryBinding<TSource> source,
-        Expression<Func<TSource, TValue>> value) where TSource : notnull
+    internal FieldPath AddSlot<TSource>(IRelationQueryBinding<TSource> source,
+        LambdaExpression value) where TSource : notnull
     {
         RequireMutable();
         ArgumentNullException.ThrowIfNull(source);
@@ -324,7 +328,7 @@ public sealed class NestedQueryResultBuilder<TResult> where TResult : class
         var expression = author.ResultValue(input!.Value, source.Binding, value);
         var name = "slot_" + slots.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var path = FieldPath.FromField(name);
-        slots.Add(new(new(name), author.Clr.GetTypeRef(typeof(TValue)), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
+        slots.Add(new(new(name), author.Clr.GetTypeRef(value.ReturnType), presence: FieldPresence.Optional, nullability: FieldNullability.Nullable));
         assignments.Add(new(path, expression));
         return path;
     }
@@ -389,6 +393,10 @@ public sealed class NestedQueryChildBuilder<TResult, TChild> where TResult : cla
         fields.Add(new(identity, NestedQueryResultBuilder<TResult>.Target(shape, target)));
         return this;
     }
+
+    internal void MapField<TSource>(PropertyInfo target, IRelationQueryBinding<TSource> source, LambdaExpression value)
+        where TSource : notnull =>
+        fields.Add(new(owner.AddSlot(source, value), shape.ResolveMemberPath([target])));
 
     /// <summary>Maps a child field from a visible source expression.</summary>
     /// <typeparam name="TSource">Visible source type.</typeparam>

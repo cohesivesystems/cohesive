@@ -110,6 +110,7 @@ public static class ProcessContinuationValidator
         readonly Dictionary<EmissionId, (ProcessBufferedInput Input, int Index)> bufferedInputs = [];
         readonly Dictionary<EmissionId, (ProcessInputReceipt Receipt, int Index)> inputReceipts = [];
         readonly Dictionary<EmissionId, (ProcessOutstandingRequest Request, int Index)> requests = [];
+        ProcessExpressionReferenceEvaluation? expressions;
         static readonly PortableExpressionReferenceEvaluator ExpressionEvaluator = new(
             ProcessExpressionLanguage.Capabilities,
             "Process continuation validator");
@@ -1006,7 +1007,12 @@ public static class ProcessContinuationValidator
             var ownerIsParked = ownerFound
                 && owner.Token.Node == fork.Join
                 && owner.Token.Disposition == ExecutionTokenDisposition.Waiting;
-            var attemptAllowsAbortedFork = state.Terminal is
+            // Authored cancellation closes normal tokens before the Process becomes terminal:
+            // propagated children and the finalizer still own work. ValidateCancellationFinalization
+            // independently checks the exact intent, phase, and closure of every normal token.
+            // Receipt cancellation keeps the coordinator parked while parallel effects settle.
+            var attemptAllowsAbortedFork = (!plan.HasReceiptCancellation && state.CancellationFinalization is not null)
+                || state.Terminal is
             {
                 Kind: ExecutionTerminalOutcomeKind.Failed
                     or ExecutionTerminalOutcomeKind.Cancelled
@@ -1354,7 +1360,7 @@ public static class ProcessContinuationValidator
 
                 Error(
                     ProcessContinuationDiagnosticCodes.ForkStateMismatch,
-                    $"Terminal unresolved Fork registration '{fork.RegistrationId}' retains an incomplete Join selection.",
+                    $"Aborted unresolved Fork registration '{fork.RegistrationId}' retains an incomplete Join selection.",
                     Child(location, "selectedBranches"),
                     subject: fork.RegistrationId);
                 return;
@@ -2174,7 +2180,7 @@ public static class ProcessContinuationValidator
                 "ForEachPartition retained capacity identity");
         }
 
-        static bool PartitionIdentityMatches(
+        bool PartitionIdentityMatches(
             Expr expression,
             ImmutableArray<ProcessBindingValue> ownerBindings,
             ValueBindingId partitionBinding,
@@ -2184,7 +2190,7 @@ public static class ProcessContinuationValidator
         {
             try
             {
-                var evaluated = ProcessExpressionReferenceEvaluation.Evaluate(
+                var evaluated = (expressions ??= new()).Evaluate(
                         ExpressionEvaluator,
                         expression,
                         ownerBindings,

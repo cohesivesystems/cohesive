@@ -35,6 +35,72 @@ public sealed partial class PostgresRepositoryConformanceTests
         """, sql).ExecuteNonQueryAsync();
 
     [PostgresFact]
+    public async Task RootedViewGroupedPublicationCanSkipContendedAnalysis()
+    {
+        var schema = "busy_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        await CreatePairs(sql, schema);
+        try
+        {
+            var view = Pairs(sql, schema, true);
+            await view.InitializeAsync();
+            // This lock allows page writes but conflicts with ANALYZE.
+            await using var blocker = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+            await blocker.OpenAsync();
+            await using var tx = await blocker.BeginTransactionAsync();
+            await new NpgsqlCommand($"lock table {schema}.cohesive_root_dependencies in share update exclusive mode",
+                blocker, tx).ExecuteNonQueryAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.Equal(5, await view.BackfillAsync(timeout.Token));
+            Assert.False(timeout.IsCancellationRequested);
+            Assert.Null(await view.PendingBackfillAsync());
+            Assert.Equal("Left", (await view.GetAsync("a"))!.Left);
+        }
+        finally
+        {
+            await new NpgsqlCommand($"drop schema {schema} cascade", sql).ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresFact]
+    public async Task RootedViewGroupedPublicationRefreshesScopeAndUnchangedKeysAvoidTupleLocks()
+    {
+        var schema = "stats_" + Guid.NewGuid().ToString("N");
+        await using var sql = new NpgsqlConnection(Environment.GetEnvironmentVariable(ConnectionVariable));
+        await sql.OpenAsync();
+        Task<object?> Scalar(string text) => new NpgsqlCommand(text, sql).ExecuteScalarAsync();
+        await CreatePairs(sql, schema);
+        try
+        {
+            var view = Pairs(sql, schema, true);
+            await view.InitializeAsync();
+            for (var build = 0; build < 2; build++)
+            {
+                Assert.Equal(5, await view.BackfillAsync());
+                // The sole published UUID replaces the prior most common scope.
+                Assert.Equal(true, await Scalar($"""
+                    select id::text = (most_common_vals::text::uuid[])[1]::text
+                    from {schema}.cohesive_root_generations, pg_stats
+                    where schemaname='{schema}' and tablename='cohesive_root_dependencies' and attname='scope'
+                    """));
+            }
+            // A missing array must still be inserted. An identical one must not
+            // even acquire a row lock (PostgreSQL would set xmax on conflict).
+            await Scalar($"delete from {schema}.cohesive_root_dependencies where root='a'");
+            await Scalar($"update {schema}.lefts set name='Renamed'");
+            Assert.Equal(1, await view.ApplyAsync<PairRow>(null, new("a", "é:x", "é:x")));
+            Assert.Equal(5, await view.ApplyAsync<LeftRow>(new("é:x", "Left"), new("é:x", "Renamed")));
+            Assert.Equal(5L, await Scalar($"select count(*) from {schema}.cohesive_root_dependencies where xmax='0'"));
+            Assert.Equal("Renamed", (await view.GetAsync("e"))!.Left);
+        }
+        finally
+        {
+            await Scalar($"drop schema {schema} cascade");
+        }
+    }
+
+    [PostgresFact]
     public async Task RootedViewGroupedKeysRespectInputScopeAndLastKeyRemoval()
     {
         var schema = "grouped_" + Guid.NewGuid().ToString("N");
@@ -91,6 +157,14 @@ public sealed partial class PostgresRepositoryConformanceTests
                 select count(*) from {schema}.cohesive_root_documents where body->>'Left'='Changed'
                 """, sql);
             Assert.Equal(512L, await count.ExecuteScalarAsync());
+
+            // A key change must still refresh both sets, including the previously missing target.
+            await Execute($"insert into {schema}.pairs values ('z','new',null)");
+            Assert.Equal(1, await view.ApplyAsync<PairRow>(null, new("z", "new", null)));
+            await Execute($"update {schema}.lefts set id='new'");
+            Assert.Equal(513, await view.ApplyAsync<LeftRow>(new("é:x", "Changed"), new("new", "Changed")));
+            Assert.Null((await view.GetAsync("a"))!.Left);
+            Assert.Equal("Changed", (await view.GetAsync("z"))!.Left);
         }
         finally
         {

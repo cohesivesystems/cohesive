@@ -54,6 +54,9 @@ public sealed class ServiceQueryRuntimeTests
         Assert.Equal(0, fixture.Resolutions);
         Assert.Equal(0, fixture.Reader.Reads);
         var sibling = common.Operation("plain").EvaluateQuery(fixture.Binding.Compilation, new("v1"), new("tenant")).Build();
+        var inherited = common.WithQueryDefaults(revision: new("v1")).Operation("plain")
+            .EvaluateQuery(fixture.Binding.Compilation, new("tenant")).Build();
+        Assert.Equal(sibling.Reference, inherited.Reference);
         Assert.True(ServiceDefinitionDocuments.ValidateAndProject(sibling, out var definition).IsValid);
         Assert.Equal("tenant.access", Assert.Single(Assert.Single(definition!.Operations).AuthorizationRequirements).Id);
     }

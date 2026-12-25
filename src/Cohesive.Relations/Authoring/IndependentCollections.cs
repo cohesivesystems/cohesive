@@ -1,4 +1,6 @@
+using System.Collections.Immutable;
 using Cohesive.Relations.Compilation;
+using Property = System.Collections.Generic.KeyValuePair<string, Cohesive.Model.ObservationValue>;
 using Cohesive.Relations.Execution;
 using Cohesive.Relations.IR;
 using Cohesive.Relations.Model;
@@ -9,14 +11,46 @@ public sealed partial class RootedRelation<TResult>
 {
     readonly Lazy<IndependentCollections?> independent;
 
+    internal readonly record struct CachedChild(int Position, ObservationValue Input, string Key, ObservationValue Row);
+
+    // Each differential page has exactly one root. Keep only the last successful page,
+    // and never mutate the previous snapshot during an attempted refresh.
+    internal sealed class ProjectionCache
+    {
+        internal ImmutableDictionary<(int Collection, string Source), CachedChild> Rows;
+        internal List<ChildSequence<(string Key, long Rank)>> Orders;
+        internal readonly Dictionary<RelationQueryInputId, AcquiredInput> Inputs;
+
+        internal ProjectionCache()
+        {
+            Rows = ImmutableDictionary<(int, string), CachedChild>.Empty;
+            Orders = [];
+            Inputs = [];
+        }
+
+        // Only published caches may be shared. A normal page projection always
+        // builds fresh containers, including when it follows a parent patch.
+        internal ProjectionCache(ProjectionCache prior, RelationQueryInputId input, AcquiredInput replacement)
+        {
+            Rows = prior.Rows;
+            Orders = prior.Orders;
+            Inputs = new(prior.Inputs) { [input] = replacement };
+            Occurrences = prior.Occurrences;
+            Reused = Rows.Count;
+        }
+
+        internal long Occurrences;
+        internal int Reused;
+    }
+
     // A left traversal can multiply the flat relation without changing any sibling's values.
     // Prove that each projected field belongs to exactly one branch before removing that product.
-    sealed class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
-        ShapeGraph graph, Shape shape)
+    sealed partial class IndependentCollections(NestedQueryResultAssembly assembly, Branch parent, Branch[] children,
+        ShapeGraph graph, Shape shape, CompiledRelationQueryPlan plan)
     {
         internal static IndependentCollections? Compile(CompiledRelationQueryPlan plan)
         {
-            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 2 } result }
+            if (plan.Definition is not RelationDefinition { Assembly: { Collections.Length: >= 1 } result }
                 || plan.ExecutionSlice.RelationOutput is not { KeySite: null, Invariants.IsEmpty: true } output
                 || output.Definition.Mode != RelationOutputMode.ManyPerRoot
                 || plan.InputContract.Sources.Length != 1 || !plan.InputContract.Parameters.IsEmpty
@@ -52,110 +86,226 @@ public sealed partial class RootedRelation<TResult>
             }
 
             var resolver = new RelationQueryShapeResolver([.. plan.Provenance.ShapeDocuments.Select(d => d.Graph)]);
-            var fields = new Dictionary<FieldPath, ValueBindingId>();
+            var fields = new Dictionary<FieldPath, (ValueBindingId Binding, int Index)>();
             foreach (var assignment in project.Assignments)
             {
                 if (assignment.Value is not FieldExpr { Binding: { } binding } field
                     || !branches.TryGetValue(binding, out var branch) || !field.Path.TryGetDirectFieldName(out _)
-                    || !assignment.Target.TryGetDirectFieldName(out var name)
+                    || !assignment.Target.TryGetDirectFieldName(out _)
                     || !resolver.TryGetFieldContract(project.ResultShape, assignment.Target, out var contract))
                     return null;
-                branch.Slots.Add(new(name, binding, field.Path, contract));
-                fields.Add(assignment.Target, binding);
+                fields.Add(assignment.Target, (binding, branch.Slots.Count));
+                branch.Slots.Add(new(binding, field.Path, contract));
             }
 
-            bool Local(Branch branch, QueryResultFieldMapping field) =>
-                fields.TryGetValue(field.Source, out var binding) && branches[binding] == branch;
+            // Resolve output fields once. The grouping key can be omitted from the DTO.
+            bool Map(Branch branch, FieldPath identity, IEnumerable<QueryResultFieldMapping> mappings)
+            {
+                if (!fields.TryGetValue(identity, out var key) || key.Binding != branch.Start) return false;
+                branch.Identity = key.Index;
+                foreach (var mapping in mappings)
+                {
+                    if (!fields.TryGetValue(mapping.Source, out var slot) || branches[slot.Binding] != branch
+                        || !mapping.Target.TryGetDirectFieldName(out var name)) return false;
+                    branch.Outputs.Add((name, slot.Index));
+                }
+                return true;
+            }
 
-            if (fields[result.Identity] != root.Binding || !result.Fields.All(f => Local(parent, f)))
-                return null;
+            if (!Map(parent, result.Identity, result.Fields)) return null;
             var children = new List<Branch>();
             foreach (var collection in result.Collections)
             {
-                var binding = fields[collection.Identity];
-                var branch = branches[binding];
-                if (branch == parent || branch.Start != binding || children.Contains(branch)
-                    || !collection.Fields.All(f => Local(branch, f)))
+                if (!fields.TryGetValue(collection.Identity, out var key)) return null;
+                var branch = branches[key.Binding];
+                if (branch == parent || children.Contains(branch)
+                    || !Map(branch, collection.Identity, collection.Fields))
                     return null;
                 children.Add(branch);
             }
             if (branches.Values.Distinct().Count() != children.Count + 1) return null;
             var graph = plan.Provenance.ShapeDocuments.Single(d => d.Graph.Id == result.Shape.GraphId).Graph;
-            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId));
+            return new(result, parent, [.. children], graph, graph.GetShape(result.Shape.ShapeId), plan);
+        }
+
+        // In an optional lookup chain, only edges leaving the changed binding
+        // can redirect a descendant. Equal keys preserve hits and misses alike.
+        static bool StableReferences(Branch branch, ValueBindingId binding,
+            ObservationValue before, ObservationValue after)
+        {
+            foreach (var edge in branch.Lookups)
+                if (edge.From == binding && Reference(before, edge) != Reference(after, edge))
+                    return false;
+            return true;
         }
 
         // Count traversal occurrences, including repeated uses of shared targets. Tight bounds
-        // and missing forward targets go through canonical acquisition and gap analysis.
-        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, List<PageRow>> inputs,
-            int limit, CancellationToken token)
+        // go through canonical acquisition and gap analysis.
+        internal ObservationValue[]? TryProject(Dictionary<ValueBindingId, PageInput> inputs,
+            int limit, CancellationToken token, ProjectionCache? prior, ProjectionCache? next)
         {
-            var roots = inputs[parent.Start];
-            long occurrences = (long)roots.Count * (1 + parent.Lookups.Count);
+            if (next is null && children.Length == 1) return null;
+            var roots = inputs[parent.Start].Rows;
+            long occurrences = (long)roots.Length * (1 + parent.Lookups.Count);
             foreach (var child in children)
-                occurrences += (long)inputs[child.Start].Count * (1 + child.Lookups.Count);
+                occurrences += (long)inputs[child.Start].Rows.Length * (1 + child.Lookups.Count);
             if (occurrences > limit) return null;
+            var retained = next?.Rows.ToBuilder();
 
-            var targets = new Dictionary<ValueBindingId, Dictionary<string, PageRow>>();
+            var targets = new Dictionary<ValueBindingId, (PageInput Input, Dictionary<string, int> Index)>();
             foreach (var branch in children.Prepend(parent))
                 foreach (var edge in branch.Lookups)
-                    targets.Add(edge.Result, inputs[edge.Result].ToDictionary(r => r.Id, StringComparer.Ordinal));
-            // Attach records exactly one owner for each direct inverse row. Forward rows may be shared.
-            var byOwner = children.Select(c => inputs[c.Start].ToLookup(r => r.Roots.Single(), StringComparer.Ordinal)).ToArray();
+                {
+                    var input = inputs[edge.Result];
+                    var rows = input.Rows;
+                    var index = new Dictionary<string, int>(rows.Length, StringComparer.Ordinal);
+                    for (var i = 0; i < rows.Length; i++) index.Add(rows[i].Id, i);
+                    targets.Add(edge.Result, (input, index));
+                }
+            // Group positions, keeping each admitted value in its original snapshot.
+            var byOwner = children.Select(c =>
+            {
+                var input = inputs[c.Start];
+                var positions = Enumerable.Range(0, input.Rows.Length)
+                    .ToLookup(i => input.Owners(i).Single(), StringComparer.Ordinal);
+                return (Input: input, Positions: positions, Fields: new PageFieldRows<Property>(c.Outputs.Count, input.Rows.Length));
+            }).ToArray();
             token.ThrowIfCancellationRequested();
             var bound = new Dictionary<ValueBindingId, ObservationValue>();
-            var documents = new ObservationValue[roots.Count];
+            // All slots of the current branch are overwritten before use. Only the final
+            // completed output ranges escape the page.
+            var slots = new ObservationValue[Math.Max(parent.Slots.Count, children.Max(c => c.Slots.Count))];
+            var parents = new PageFieldRows<Property>(parent.Outputs.Count + children.Length, roots.Length);
+            var documents = new ObservationValue[roots.Length];
+            var items = children.Select(_ => new NestedQueryResultAssembler.ChildCollection()).ToArray();
             var position = 0;
             foreach (var root in roots.OrderBy(r => r.Id, StringComparer.Ordinal))
             {
-                if (!Project(parent, root, out var row) || !row.TryGetField(assembly.Identity, out var id)
-                    || id.String != root.Id) return null;
-                var fields = NestedQueryResultAssembler.Project(row, assembly.Fields, assembly.Collections.Length);
-                var items = new SortedDictionary<string, ObservationValue>[children.Length];
+                if (!Read(parent, root.Value) || slots[parent.Identity].String != root.Id) return null;
+                var fields = Project(parent, ref parents, children.Length);
                 for (var i = 0; i < children.Length; i++)
                 {
-                    items[i] = new(StringComparer.Ordinal);
-                    foreach (var child in byOwner[i][root.Id])
+                    var branch = children[i];
+                    ref var group = ref byOwner[i];
+                    foreach (var child in group.Positions[root.Id])
                     {
-                        if (!Project(children[i], child, out var slots)) return null;
-                        NestedQueryResultAssembler.AddChild(assembly.Collections[i], slots, items[i]);
+                        var source = group.Input.Rows[child];
+                        // During general refresh a target may have changed independently.
+                        // Only direct branches can reuse an item from its source alone.
+                        if (next is not null && branch.Lookups.Count == 0 && prior is not null
+                            && prior.Rows.TryGetValue((i, source.Id), out var old)
+                            && ObservationChangeStructure.Same(old.Input, source.Value))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            items[i].Add(old.Key, old.Row);
+                            retained!.Add((i, source.Id), new(child, source.Value, old.Key, old.Row));
+                            next.Reused++;
+                            continue;
+                        }
+                        if (!Read(branch, source.Value)) return null;
+                        var key = NestedQueryResultAssembler.IdentityKey(slots[branch.Identity]);
+                        if (key is null) continue;
+                        var row = Project(branch, ref group.Fields, 0).Finish();
+                        if (next is not null)
+                        {
+                            // A retained child must not pin the projection buffer of its former siblings.
+                            row = ObservationValue.FromOwnedObject(new(row.Fields!, StringComparer.Ordinal));
+                            retained!.Add((i, source.Id), new(child, source.Value, key, row));
+                        }
+                        items[i].Add(key, row);
                     }
+                    var collection = assembly.Collections[i];
+                    var order = prior is not null && i < prior.Orders.Count ? prior.Orders[i] : default;
+                    fields.Add(collection.Target.Segments[0].Segment!, items[i].Finish(collection, order, next?.Orders));
                 }
-                var document = NestedQueryResultAssembler.Finish(assembly, fields, items);
+                var document = fields.Finish();
                 if (!ObservationValidator.TryValidateAgainstShape(document, shape, out _, graph)) return null;
                 documents[position++] = document;
             }
+            if (next is not null)
+            {
+                next.Rows = retained!.ToImmutable();
+                next.Occurrences = occurrences;
+            }
             return documents;
 
-            bool Project(Branch branch, PageRow source, out ObservationValue row)
+            bool Read(Branch branch, ObservationValue source)
             {
                 token.ThrowIfCancellationRequested();
-                row = default;
-                bound[branch.Start] = source.Value;
+                bound[branch.Start] = source;
                 foreach (var edge in branch.Lookups)
                 {
-                    var key = Reference(bound[edge.From], edge);
-                    if (key is null || !targets[edge.Result].TryGetValue(key, out var target)) return false;
-                    bound[edge.Result] = target.Value;
+                    // Only optional left edges reach this reader. Reset every slot on a gap
+                    // so a missing intermediate cannot carry a previous sibling's fields.
+                    var from = bound[edge.From];
+                    var key = from.Kind == ObservationValueKind.Null ? null : Reference(from, edge);
+                    var (input, index) = targets[edge.Result];
+                    bound[edge.Result] = key is not null && index.TryGetValue(key, out var target)
+                        ? input.Rows[target].Value
+                        : ObservationValue.Null;
                 }
-                var values = new Dictionary<string, ObservationValue>(branch.Slots.Count, StringComparer.Ordinal);
-                foreach (var slot in branch.Slots)
+                for (var i = 0; i < branch.Slots.Count; i++)
                 {
-                    if (!bound[slot.Binding].TryGetField(slot.Path, out var value)
-                        || !slot.Contract.IsSatisfiedByConstant(value)) return false;
-                    values.Add(slot.Name, value);
+                    var slot = branch.Slots[i];
+                    var input = bound[slot.Binding];
+                    var value = ObservationValue.Null;
+                    if (input.Kind != ObservationValueKind.Null && !input.TryGetField(slot.Path, out value))
+                        return false;
+                    if (!slot.Contract.IsSatisfiedByConstant(value)) return false;
+                    slots[i] = value;
                 }
-                row = ObservationValue.FromOwnedObject(values);
                 return true;
             }
+
+            ProjectedRow Project(Branch branch, ref PageFieldRows<Property> rows, int collections)
+            {
+                var row = new ProjectedRow(ref rows, branch.Outputs.Count + collections);
+                foreach (var (name, index) in branch.Outputs)
+                    row.Add(name, NestedQueryResultAssembler.RequireField(slots[index]));
+                return row;
+            }
+        }
+
+        // Reserve the final row before reading children, which overwrite the projection slots.
+        // Wide objects keep dictionary lookup instead of an unbounded linear search.
+        struct ProjectedRow
+        {
+            readonly Dictionary<string, ObservationValue>? wide;
+            readonly Property[] buffer;
+            readonly int offset;
+            int count;
+
+            internal ProjectedRow(ref PageFieldRows<Property> rows, int width)
+            {
+                if (width <= SmallObservationFields.ProjectionLimit)
+                    (buffer, offset) = rows.Take();
+                else
+                {
+                    buffer = [];
+                    wide = new(width, StringComparer.Ordinal);
+                }
+            }
+
+            internal void Add(string name, ObservationValue value)
+            {
+                if (wide is not null) wide.Add(name, value);
+                else buffer[offset + count++] = new(name, value);
+            }
+
+            internal readonly ObservationValue Finish() => wide is not null
+                ? ObservationValue.FromOwnedObject(wide)
+                : ObservationValue.FromObject(SmallObservationFields.FromOwnedProperties(buffer, count, offset));
         }
     }
 
     sealed class Branch(ValueBindingId start)
     {
+        internal int Identity { get; set; }
+        internal List<(string Name, int Index)> Outputs { get; } = [];
         internal ValueBindingId Start => start;
         internal List<RelationQueryTraversalInputContract> Lookups { get; } = [];
         internal List<Slot> Slots { get; } = [];
     }
 
-    sealed record Slot(string Name, ValueBindingId Binding, FieldPath Path, ValueContract Contract);
+    sealed record Slot(ValueBindingId Binding, FieldPath Path, ValueContract Contract);
 }
