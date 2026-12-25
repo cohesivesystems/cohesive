@@ -61,7 +61,10 @@ public class OfflineChangePreview<TEntity, TInput, TOutcome, TFact>
         var owner = fact.Declaration.Owner;
         var body = fact.Contract.Definition.Payload.Contract;
         if (Payload is CallExpr { Function: ExprFunctionNames.Object } creation)
-            Payload = creation with { ReturnType = body.Type };
+            Payload = creation with
+            {
+                ReturnType = body.Type ?? throw new ArgumentException("The event requires a typed payload.", nameof(fact))
+            };
         var scope = new ExprScope(bindings: [new(TransitionBindingIds.Before, owner), new(TransitionBindingIds.After, owner)]);
         Validate(member, ExprExpectation.Any, nameof(field));
         Validate(Payload, new(body.GetResultCategory(), body), nameof(payload));

@@ -169,8 +169,14 @@ public sealed partial class AtomicPublicationTests
                 {
                     var secondary = storage.Publications(history);
                     Assert.NotSame(store, secondary);
-                    Assert.Single(await secondary.Repository.ReadOutbox(context));
-                    Assert.Single(await store.Repository.ReadOutbox(context));
+                    var logged = Assert.Single(await secondary.Repository.ReadOutbox(context));
+                    var published = Assert.Single(await store.Repository.ReadOutbox(context));
+                    var auditEvent = Assert.Single(logged.Commit.Envelopes);
+                    var moveEvent = Assert.Single(published.Commit.Envelopes);
+                    Assert.NotEqual(moveEvent.Context.EmissionId, auditEvent.Context.EmissionId);
+                    Assert.True(source.TryRead(moveEvent, out var move));
+                    Assert.False(source.TryRead(auditEvent, out _));
+                    Assert.Equal(new StockChanged(4, 3), move);
                     Assert.Throws<ArgumentException>(() => storage.PrepareAtomic(update, input => input.Id,
                         new("shop", "local"), (_, _) => ValueTask.FromResult(true), TimeSpan.FromSeconds(5)));
                 }
