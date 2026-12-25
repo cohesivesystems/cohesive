@@ -57,6 +57,10 @@ Each transaction records its final visible state per subject, including writes t
 
 Use stable identities and logical deletion. The trigger rejects row deletion and key moves. Prohibit truncation and trigger bypass operationally. The timeline is a display projection. Use the separate repository history attachment for state reconstruction.
 
+## Build a paged document view
+
+Start with the [PostgresRootedView quickstart](https://github.com/cohesivesystems/cohesive/blob/main/eng/examples/rooted-view/PostgresRootedView.cs), also included at `docs/PostgresRootedView.cs` in the NuGet package. It maps playlists to ordered tracks and batches an optional creator lookup. Use `Rooted<T>` to define the projection and `PostgresRootedView.For<T>` to bind its sources. After initialization and backfill, read the published documents with `GetAsync` and deliver committed changes with `ApplyAsync`.
+
 ## Instance composition
 
 `PostgresPersistenceBindings.Define(databaseId, configure)` accepts inline or extracted configuration through the existing native builder and freezes the result. `bindings.Entity(entity, mapping => mapping.Table(...).Identity(...).Partition(...))` removes the need for a parallel mapping-property catalog. `Mapping(entity)` exposes a declared immutable mapping and rejects a foreign entity authority. Runtime `Bind` still attaches a caller-owned Npgsql data source and shares the frozen mappings.
@@ -1443,6 +1447,33 @@ collations, foreign keys, checks and schema initialization in the storage declar
 Declare `TransitionReceipts` there, then share `registration.ForServices(await bindings.PrepareReceiptsAsync(database))`
 across typed repository lookups. The registration retains the host's explicit authority.
 
+### Check create mappings on an existing database
+
+An inherited `orders` table can have a global primary key on `order_id` while the atomic insert
+requires `ON CONFLICT (tenant, order_id)`. Use the existing conventions with canonical field names
+and override just the exception.
+
+```csharp
+var rows = new PostgresEntityMappingConvention(JsonNamingPolicy.SnakeCaseLower, "Id", "Tenant");
+bindings.Entity(orders, rows.For(orders, "public", "orders").Identity(x => x.Id, "order_id").Build());
+bindings.Entity(lines, rows.For(lines, "public", "lines").Build());
+
+// After migrations, on a command from registration.PrepareAtomic(...)
+await command.ValidateCreateMappingsAsync(cancellationToken);
+```
+
+Preparation remains offline. Staged imports run this check at startup before creating the job table.
+Other hosts opt in after their migrations. Only creation transitions contribute tables. The catalog
+check covers mapped column types, required inputs and the exact conflict columns. Key order and
+included columns may differ. A partial, expression or deferred key cannot supply the required
+immediate uniqueness. A matching deferred key also conflicts with a valid immediate one.
+
+On `postgres.schema.keyMismatch`, inspect the table and conflict columns in the diagnostic.
+Review a scoped unique index with the schema owner. The SDK never substitutes an ID-only conflict
+target or installs an index. A global primary key can still reject another tenant's duplicate ID.
+The check describes one catalog snapshot. Permissions, other constraints, triggers and later schema
+changes can still reject writes.
+
 ### Publish a per-input index on request
 
 By default the hosted worker finishes the first generation before startup returns. For a service
@@ -1471,8 +1502,63 @@ its physical version. This is at-least-once delivery.
 
 Serve from the source until StatusAsync reports a nonzero Active. Applications that support reads
 during source outages should retain the active routing decision or read the published alias directly.
-A fixed parent is still required for WatchThrough. A changing assignment table needs its own
-invalidation strategy.
+
+Use `WatchThrough` for a proven equality with a fixed parent. For a changing owner behind a
+view, first watch the physical owner directly. Explicitly name each table whose changes can
+affect the page through the same owner key, including dependencies of other views.
+
+```csharp
+index.Watch<Ticket>(new("public", "picking_assignment"))
+    .Watch<Stock>(new("public", "picking_stock"))
+    .WatchThroughMutable<Line, Ticket>(new("public", "picking_line"), "order_id", "order_id",
+        new SqlQualifiedTable("public", "cohesive_orders"));
+```
+
+Here the ticket query reads a join of orders and assignments. Both line and order writes
+can change a location page. The writer appends old and new order IDs to the publication's
+PostgreSQL queue in the same transaction. Each worker step resolves up to 256 entries per
+route against committed assignments, promotes distinct locations to the ordinary dirty queue
+and acknowledges the input records in the same transaction. A missing assignment has no
+current page. Its later insert queues the new location directly. Moves queue both locations.
+Promotion locks every declared writer and checks both queues. Queue size can grow while
+publication is idle or the target is unavailable. Monitor the pending tables as well as dirty keys.
+
+This is an explicit physical dependency contract. The application must cover every use and
+prove the same one-hop equality suffices for all declared tables. The SDK checks non-null
+deterministic text columns, a unique parent key, distinct tables and a directly watched owner.
+Composite keys, nullable routes and additional lookup hops are outside this contract. Keep
+capture triggers enabled and the publisher's read scope complete. Reattach checks the retained
+configuration and triggers. Changing the binding or losing capture requires a fresh publication
+and baseline. A trigger check cannot detect historical gaps after a trigger is re-enabled.
+
+### Infer capture from the prepared PostgreSQL reader
+
+When the index and its PostgreSQL query reader use the same data source, reuse the reader's
+frozen `ReadTable` declarations. `WatchMappedThrough` registers both the owner and its child.
+
+```csharp
+index.WatchMapped<Stock>()
+    .WatchMappedThrough<Line, Ticket>(line => line.OrderId, parentKeyColumn: "order_id");
+```
+
+Here the ticket view exposes `Id` from `order_id`. The physical override names the assignment key.
+A repeated line source needs the explicit selector. For a single proven inner join on the mapped
+identity, `WatchMappedThrough<Line, Ticket>()` can infer the selector too. The existing direct page
+route supplies the location field.
+
+Startup locks the mapped relations, reads PostgreSQL rewrite dependencies and validates the writers
+before installing triggers. The direct view must have one writer. One parent writer must reference
+both the page and identity columns. Other writers behind the parent view and every child writer
+must reference the mapped foreign key. The SDK checks physical names and types. The caller remains
+responsible for value-preserving projections and the assertion that every use routes through this
+equality. Catalog dependencies alone cannot prove query semantics.
+
+Use ordinary tables or one layer of views. Nested views, inheritance, partitioned writers, row
+security on writers, catalog-visible function dependencies and ambiguous paths require review.
+For incompatible mappings, supply explicit physical watches and establish coverage independently.
+Configuration includes the resolved feeds, mappings and view definition fingerprints. Changing
+a retained definition or switching from explicit watches requires a fresh baseline. Keep view
+definitions stable while publication runs.
 
 ### Retiring source-backed generations
 

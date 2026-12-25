@@ -10,6 +10,7 @@ using Npgsql;
 namespace Cohesive.Adapters.Postgres;
 
 /// <summary>Bind a PostgreSQL rooted view over flat records with snake_case columns.</summary>
+/// <remarks>See docs/PostgresRootedView.cs in the package for a complete typed binding.</remarks>
 public static class PostgresRootedView
 {
     /// <summary>Infer the root identity at Open. Uses the same grouped storage and indexed

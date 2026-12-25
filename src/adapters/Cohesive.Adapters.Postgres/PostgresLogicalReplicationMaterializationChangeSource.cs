@@ -20,6 +20,7 @@ namespace Cohesive.Adapters.Postgres;
 /// physical plan, placement, and operator-owned slot generation are authenticated into every durable position.
 /// </remarks>
 public sealed partial class PostgresLogicalReplicationMaterializationChangeSource :
+    IRootedChangeFeed,
     IMaterializationRetainedChangeSource,
     IMaterializationSettlingSource
 {
@@ -383,6 +384,10 @@ public sealed partial class PostgresLogicalReplicationMaterializationChangeSourc
             "postgres-settlement/v1/",
             Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))));
     }
+
+    MaterializationSettlementId IMaterializationSettlingSource.GetSettlementId(
+        MaterializationCheckpointId checkpoint, MaterializationSourcePosition position) =>
+        CreateSettlementId(checkpoint, position);
 
     /// <summary>Polls attributable slot lag, retention, inactivity, and loss state for this exact source scope.</summary>
     /// <param name="context">Operation context carrying time, attribution, and cancellation.</param>
