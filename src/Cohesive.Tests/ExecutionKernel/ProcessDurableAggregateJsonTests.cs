@@ -134,7 +134,7 @@ public sealed class ProcessDurableAggregateJsonTests
     }
 
     [Fact]
-    public void StoreDocument_AcceptsAnEquivalentSpellingAndRejectsTheEarlierSchema()
+    public void StoreDocument_AcceptsEquivalentSpellingAndRejectsMislabeledDocuments()
     {
         var json = ProcessDurableStoreJsonSerializer.Serialize(new(
             ProcessDurableStoreDocument.CurrentSchemaVersion, [Aggregate(receipts: 2)]));
@@ -144,8 +144,34 @@ public sealed class ProcessDurableAggregateJsonTests
 
         Assert.NotEqual(json, indented);
         Assert.Equal(json, ProcessDurableStoreJsonSerializer.Serialize(ProcessDurableStoreJsonSerializer.Deserialize(indented)));
-        Assert.Throws<ArgumentException>(() => ProcessDurableStoreJsonSerializer.Deserialize(
+        Assert.Throws<JsonException>(() => ProcessDurableStoreJsonSerializer.Deserialize(
             json.Replace("durable-store/v3", "durable-store/v2")));
+        Assert.Throws<ArgumentException>(() => ProcessDurableStoreJsonSerializer.Deserialize(
+            json.Replace("durable-store/v3", "durable-store/v99")));
+        Assert.Throws<JsonException>(() => ProcessDurableStoreJsonSerializer.Deserialize(
+            json.Replace("\"schemaVersion\":\"cohesive-process-durable-store/v3\"",
+                "\"schemaVersion\":\"cohesive-process-durable-store/v2\",\"schemaVersion\":\"cohesive-process-durable-store/v3\"")));
+    }
+
+    [Fact]
+    public async Task V2Document_MatchesPreviousWriterAndRoundTripsRetainedSnapshots()
+    {
+        var store = new InMemoryProcessDurableStore();
+        await store.InitializeAsync(OperationContext.Create(), new("first"), Checkpoint);
+        // Captured from the inline serializer at 1f3ecc1a for this deterministic test checkpoint.
+        var prior = ProcessDurableStoreJsonSerializer.SerializeV2(store.CaptureDocument());
+        Assert.Equal("b8efd3213533b1c7c7d8be94452b47a9ecbf46825d4d83a8c197de29df7299be",
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(prior))));
+
+        var document = new ProcessDurableStoreDocument(
+            ProcessDurableStoreDocument.CurrentSchemaVersion, [Aggregate(receipts: 8)]);
+        var shared = ProcessDurableStoreJsonSerializer.Serialize(document);
+        var inline = ProcessDurableStoreJsonSerializer.SerializeV2(document);
+        Assert.True(shared.Length < inline.Length);
+        Assert.Equal(shared, ProcessDurableStoreJsonSerializer.Serialize(ProcessDurableStoreJsonSerializer.Deserialize(inline)));
+        Assert.Equal(inline, ProcessDurableStoreJsonSerializer.SerializeV2(ProcessDurableStoreJsonSerializer.Deserialize(shared)));
+        Assert.Throws<JsonException>(() => ProcessDurableStoreJsonSerializer.Deserialize(
+            inline.Replace("durable-store/v2", "durable-store/v3")));
     }
 
     static ProcessDurableAggregateDocument Aggregate(int receipts) => Aggregate(

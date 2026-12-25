@@ -174,6 +174,25 @@ public sealed class SqliteProcessDurableStore : IProcessDurableStore
                 commit: commit), deferWriteLock: true, rejectAtCommit: RejectExpiredCommit);
     }
 
+    /// <summary>Atomically rewrites an instance as an inline v2 document for a previous-version reader.</summary>
+    /// <remarks>
+    /// Stop all writers and include terminal instances. A subsequent mutation writes v3 again.
+    /// Repeating this operation preserves the process revision and original receipt snapshots.
+    /// </remarks>
+    /// <param name="context">Cancellation and tracing for this rewrite.</param>
+    /// <param name="instanceId">Instance within this store's authority.</param>
+    /// <returns>The unchanged current snapshot, or null when the instance does not exist.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="context"/> is null.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was requested.</exception>
+    /// <exception cref="System.Text.Json.JsonException">The durable document cannot be decoded or encoded.</exception>
+    /// <exception cref="InvalidDataException">Stored evidence is invalid or the v2 document exceeds the configured bound.</exception>
+    /// <exception cref="SqliteException">SQLite could not complete the transaction.</exception>
+    public Task<ProcessDurableStoreSnapshot?> RewriteInPreviousFormatAsync(
+        OperationContext context,
+        ProcessInstanceId instanceId) =>
+        AccessOnceAsync(context, instanceId, (store, clock) => store.LoadAsync(clock, instanceId),
+            mutate: true, deferWriteLock: false, rejectAtCommit: null, downgrade: true);
+
     internal async Task<TResult> AccessAsync<TResult>(OperationContext context, ProcessInstanceId instanceId,
         Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation, bool mutate = true,
         bool deferWriteLock = false,
@@ -197,7 +216,7 @@ public sealed class SqliteProcessDurableStore : IProcessDurableStore
 
     async Task<TResult> AccessOnceAsync<TResult>(OperationContext context, ProcessInstanceId instanceId,
         Func<InMemoryProcessDurableStore, OperationContext, Task<TResult>> operation, bool mutate, bool deferWriteLock,
-        Func<ProcessDurableStoreDocument, TResult?>? rejectAtCommit)
+        Func<ProcessDurableStoreDocument, TResult?>? rejectAtCommit, bool downgrade = false)
     {
         ArgumentNullException.ThrowIfNull(context);
         var address = new StorageCommitAddress(Target, authorityId, instanceId.Value);
@@ -227,7 +246,12 @@ public sealed class SqliteProcessDurableStore : IProcessDurableStore
         if (replacement.Aggregates.IsEmpty) return result;
         if (replacement.Aggregates.Length != 1 || replacement.Aggregates[0].InstanceId != instanceId)
             throw new InvalidOperationException("A Process mutation must retain exactly its addressed instance.");
-        var json = ProcessDurableStoreJsonSerializer.Serialize(replacement);
+        // A retry, refusal or stale fence may return an older snapshot. Only a real revision change
+        // upgrades the stored document. This also avoids reusing an old digest receipt on rollback.
+        if (!downgrade && item is not null && document.Aggregates[0].Revision == replacement.Aggregates[0].Revision)
+            return result;
+        var json = downgrade ? ProcessDurableStoreJsonSerializer.SerializeV2(replacement)
+            : ProcessDurableStoreJsonSerializer.Serialize(replacement);
         if (json == original) return result;
         RequireBound(json);
         var hash = Digest(json);

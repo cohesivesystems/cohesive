@@ -181,8 +181,12 @@ is in memory.
 A first read with no receipts is slower, because there is nothing to share. Reading the next revision also
 allocates about twice as much with 8 or 20 receipts.
 
-This replaces durable-store schema v2 with v3 and the PostgreSQL page format v1 with v2. Older saved processes are
-rejected. There is no migration. Checkpoint schema v8 and its fingerprints are unchanged.
+New writes use durable-store schema v3 and PostgreSQL page format v2. The reader accepts the preceding inline
+v2 document and v1 page formats. Checkpoint schema v8 and its fingerprints are unchanged. These measurements
+cover the shared-evidence format. They exclude conversion. See the
+[PostgreSQL](../../src/adapters/Cohesive.Adapters.Postgres/INTERNALS.md) and
+[SQLite](../../src/adapters/Cohesive.Adapters.SQLite/PROCESSES.md) instructions for quiesced rollback,
+including the larger byte bound that inline documents can require.
 
 Still open: a continuation is stored whole each time it changes. PostgreSQL pages do not line up with parts, so a
 commit can rewrite unchanged neighbours, and superseded pages are not collected.

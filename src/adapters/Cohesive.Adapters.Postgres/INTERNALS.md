@@ -46,7 +46,18 @@ so a changed entry fails even when its fingerprint is already known. Only comple
 become reuse candidates. Collection or concurrent replacement may cost a full decode. Reading, hashing and
 comparing still scale with total bytes.
 
-Roots written in the earlier `content-defined-sha256-v1` format are rejected. There is no migration.
+The reader accepts both inline `content-defined-sha256-v1` and shared-evidence
+`content-defined-sha256-v2` roots. It checks the declared format and canonical bytes even with a warm cache.
+Stop older writers before using this release. Reads and exact retries retain the existing format. Initialization
+and the first logical mutation write v2 pages. The configured aggregate limit applies to canonical bytes.
+The provider also budgets the fingerprint and length returned for each distinct page.
+
+For rollback, stop all writers and back up the authority. Use `ListInstancesAsync` to enumerate **all** instances,
+including terminal ones. For each ID, call `await store.RewriteInPreviousFormatAsync(context, id)` with this
+release. Each call independently commits the inline root, preserving its logical revision, lease and receipts.
+A missing instance returns null. Expansion beyond the configured bound aborts that instance's transaction.
+Keep the new reader until every ID has succeeded. It can read either format and repeat a partial conversion.
+Restarting a new writer after conversion can produce v2 pages again.
 
 Repeated JSON suffixes can suppress cuts based on the low bits of the rolling Gear hash. Page generation now
 uses a high-bit threshold after the configured minimum. On a miss it selects the lowest hash in the bounded
@@ -72,9 +83,16 @@ canonical aggregate, so restart and ambiguous-commit replay preserve the portabl
 
 Call `EnsureCreatedAsync` explicitly during bootstrap. It creates the normalized root and page tables and, when the
 first-generation single-document row exists, transactionally imports every aggregate after verifying the legacy
-fingerprint. The legacy row is retained as migration evidence and is no longer updated. Run this migration with
-exclusive ownership of the configured authority; an older writer must not remain active after normalized roots become
-authoritative. Ordinary operations perform no DDL or migration.
+fingerprint in its original document format. The legacy row retains the source document. Its
+`imported_fingerprint` is set in the same transaction as the initial imports. Later bootstraps verify the
+source and require all imported roots to remain present, allowing them to advance independently. Missing roots
+or a changed source fail closed. An existing unmarked import must still match the source exactly. If it has
+already advanced, reconcile it against a trusted backup before switching versions.
+
+Run the import with exclusive ownership of the authority. Older binaries cannot recognize the import receipt.
+If rolling back an authority that was once a single document, verify all converted roots, archive the original
+import row separately and remove it from the legacy table before bootstrapping the previous **paged** release.
+Never resume an unpaged writer from the old snapshot. Ordinary operations perform no DDL or import.
 
 Content-addressed pages are append-only in this storage format. Pages no longer referenced by a current root remain
 retained, which makes ambiguous retries and reconstruction fail-safe without a global authority lock but can preserve

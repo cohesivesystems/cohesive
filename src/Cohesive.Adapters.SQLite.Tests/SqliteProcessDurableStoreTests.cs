@@ -75,6 +75,49 @@ public sealed class SqliteProcessDurableStoreTests
     }
 
     [Fact]
+    public async Task InlineStoreUpgradesOnlyOnProgressAndCanRollBackAgain()
+    {
+        using var file = new DatabaseFixture();
+        var store = Create(file);
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var id = checkpoint.ContinuationIdentity.ProcessInstanceId;
+        Assert.Null(await store.RewriteInPreviousFormatAsync(Context, id));
+        ProcessCommitId init = new("start");
+        var original = (await store.InitializeAsync(Context, init, checkpoint)).Snapshot!;
+        var reference = new InMemoryProcessDurableStore();
+        await reference.InitializeAsync(Context, init, checkpoint);
+        var shared = ProcessDurableStoreJsonSerializer.Serialize(reference.CaptureDocument());
+        var limited = Open(file.Path, maximumBytes: System.Text.Encoding.UTF8.GetByteCount(shared));
+        await Assert.ThrowsAsync<InvalidDataException>(() => limited.RewriteInPreviousFormatAsync(Context, id));
+        EqualSnapshot(original, (await store.LoadAsync(Context, id))!);
+        EqualSnapshot(original, (await store.RewriteInPreviousFormatAsync(Context, id))!);
+        var inline = Stored();
+        Assert.Contains("cohesive-process-durable-store/v2", inline);
+        store = Open(file.Path);
+        await store.RewriteInPreviousFormatAsync(Context, id);
+        Assert.Equal(ProcessStoreMutationDisposition.Replayed, (await store.InitializeAsync(Context, init, checkpoint)).Disposition);
+        var changed = WithTime(checkpoint, checkpoint.UpdatedAtUtc.AddSeconds(1));
+        Assert.Equal(ProcessStoreMutationDisposition.IdentityConflict, (await store.InitializeAsync(Context, init, changed)).Disposition);
+        Assert.Equal(inline, Stored());
+        var lease = await store.AcquireWorkerAsync(Context, id, original.Revision, "worker", TimeSpan.FromMinutes(5), DateTimeOffset.UtcNow);
+        Assert.Equal(ProcessStoreMutationDisposition.Applied, lease.Disposition);
+        Assert.Contains("cohesive-process-durable-store/v3", Stored());
+        EqualSnapshot(lease.Snapshot!, (await store.RewriteInPreviousFormatAsync(Context, id))!);
+        Assert.Contains("cohesive-process-durable-store/v2", Stored());
+        var reopened = Open(file.Path);
+        EqualSnapshot(original, (await reopened.InitializeAsync(Context, init, checkpoint)).Snapshot!);
+        EqualSnapshot(lease.Snapshot!, (await reopened.LoadAsync(Context, id))!);
+
+        string Stored()
+        {
+            using var connection = Database(file.Path).OpenConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT payload FROM __cohesive_storage_commits_v1 WHERE kind = 'item'";
+            return (string)command.ExecuteScalar()!;
+        }
+    }
+
+    [Fact]
     public async Task CompetingWorkersCannotShareAFenceAndStaleRevisionCannotClaim()
     {
         using var file = new DatabaseFixture();

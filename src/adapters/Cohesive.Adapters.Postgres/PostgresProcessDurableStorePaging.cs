@@ -37,16 +37,19 @@ internal sealed class PostgresProcessReaders
 internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instanceId)
 {
     internal const string Format = "cohesive-postgres-process-pages/content-defined-sha256-v2";
+    internal const string PreviousFormat = "cohesive-postgres-process-pages/content-defined-sha256-v1";
     const string FingerprintPrefix = "sha256-v1:";
+    internal static int FingerprintLength => FingerprintPrefix.Length + 64;
     static readonly ulong[] Gear = CreateGear();
 
     internal static PostgresProcessDurablePagedAggregate Page(
         ProcessDurableAggregateDocument aggregate,
-        PostgresProcessDurableStoreOptions options)
+        PostgresProcessDurableStoreOptions options,
+        bool inline = false)
     {
         ArgumentNullException.ThrowIfNull(aggregate);
         ArgumentNullException.ThrowIfNull(options);
-        var content = ProcessDurableAggregateJson.Encode(aggregate);
+        var content = inline ? ProcessDurableStoreV2.Encode(aggregate) : ProcessDurableAggregateJson.Encode(aggregate);
         RequireAggregateBound(content.Length, options);
         var pages = ImmutableArray.CreateBuilder<PostgresProcessDurablePage>();
         var offset = 0;
@@ -62,6 +65,7 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
 
         var retained = pages.ToImmutable();
         return new(
+            StorageFormat: inline ? PreviousFormat : Format,
             AggregateFingerprint: Fingerprint(content),
             AggregateBytes: content.Length,
             Manifest: string.Join('\n', retained.Select(static page => page.Fingerprint)),
@@ -74,7 +78,7 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
 
     // One weak entry per reader. Neither caller-owned buffers nor uncommitted graphs
     // enter the cache. Collection or concurrent replacement only costs a fresh decode.
-    sealed record Entry(byte[] Content, ProcessDurableAggregateDocument Aggregate);
+    sealed record Entry(string Format, byte[] Content, ProcessDurableAggregateDocument Aggregate);
     WeakReference<Entry>? previous;
 
     internal ProcessDurableAggregateDocument Reconstruct(
@@ -82,8 +86,11 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
         long aggregateBytes,
         string manifest,
         IReadOnlyDictionary<string, ImmutableArray<byte>> pages,
-        PostgresProcessDurableStoreOptions options)
+        PostgresProcessDurableStoreOptions options,
+        string storageFormat = Format)
     {
+        if (storageFormat is not (Format or PreviousFormat))
+            throw new InvalidDataException($"Unsupported PostgreSQL Process storage format '{storageFormat}'.");
         ArgumentException.ThrowIfNullOrWhiteSpace(aggregateFingerprint);
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(pages);
@@ -138,7 +145,7 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
         var prior = Volatile.Read(ref previous);
         Entry? entry = null;
         if (prior is not null && prior.TryGetTarget(out entry)
-            && content.AsSpan().SequenceEqual(entry.Content))
+            && entry.Format == storageFormat && content.AsSpan().SequenceEqual(entry.Content))
         {
             return entry.Aggregate;
         }
@@ -148,7 +155,9 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
         {
             // Evidence with the same fingerprint is shared with the prior revision. Only new evidence is
             // decoded, and the complete result must still encode to exactly these bytes.
-            aggregate = ProcessDurableAggregateJson.DecodeCanonical(content, entry?.Aggregate);
+            aggregate = storageFormat == PreviousFormat
+                ? ProcessDurableStoreV2.DecodeCanonical(content)
+                : ProcessDurableAggregateJson.DecodeCanonical(content, entry?.Aggregate);
         }
         catch (JsonException exception)
         {
@@ -161,7 +170,7 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
             throw new InvalidDataException(
                 $"Process aggregate root '{instanceId.Value}' reconstructed content for '{aggregate.InstanceId.Value}'.");
         }
-        Volatile.Write(ref previous, new WeakReference<Entry>(new(content, aggregate)));
+        Volatile.Write(ref previous, new WeakReference<Entry>(new(storageFormat, content, aggregate)));
         return aggregate;
     }
 
@@ -232,7 +241,7 @@ internal sealed class PostgresProcessDurableStorePaging(ProcessInstanceId instan
     static bool IsFingerprint(string value)
     {
         if (!value.StartsWith(FingerprintPrefix, StringComparison.Ordinal)
-            || value.Length != FingerprintPrefix.Length + 64)
+            || value.Length != FingerprintLength)
         {
             return false;
         }
@@ -272,6 +281,7 @@ internal sealed record PostgresProcessDurablePage(
     ImmutableArray<byte> Content);
 
 internal sealed record PostgresProcessDurablePagedAggregate(
+    string StorageFormat,
     string AggregateFingerprint,
     int AggregateBytes,
     string Manifest,

@@ -53,6 +53,19 @@ before interpreting the document. Initialization and logical commit receipts rem
 aggregate, so an old exact retry returns its original snapshot even after subsequent progress. Physical
 receipts verify storage integrity; Process receipts own logical replay semantics. These are distinct layers.
 
+## Changing storage versions
+
+This reader accepts both inline v2 and shared-evidence v3 documents. Stop older writers before enabling it.
+Reads, rejected operations and exact retries leave the original format in place. A new instance or the next
+logical mutation writes v3. The application still receives the snapshot from the original successful commit.
+
+To roll back, quiesce writers and back up the database. Using this release, call
+`await store.RewriteInPreviousFormatAsync(context, id)` for every instance in the authority, including
+terminal instances. Each transaction preserves the process revision, worker lease and historical receipts.
+A missing instance returns null. If an expanded v2 document exceeds the byte limit, that transaction fails
+without changing its root. The new reader can resume an interrupted conversion. Do not start an older
+reader until the entire inventory has been converted and fits its configured bound.
+
 ## Bounded profile and costs
 
 The default maximum canonical UTF-8 document size is **4 MiB per instance**, including local state and

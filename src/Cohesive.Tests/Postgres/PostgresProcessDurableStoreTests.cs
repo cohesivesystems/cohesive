@@ -66,6 +66,28 @@ public sealed class PostgresProcessDurableStoreTests
     }
 
     [Fact]
+    public void Paging_RejectsUnknownAndMislabeledFormatsEvenWithAWarmReader()
+    {
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var document = new ProcessDurableAggregateDocument(checkpoint, ProcessStorageRevision.Initial, null, 0, [], [], []);
+        var options = new PostgresProcessDurableStoreOptions("authority/formats");
+        var reader = new PostgresProcessDurableStorePaging(document.InstanceId);
+        foreach (var inline in new[] { true, false })
+        {
+            var root = PostgresProcessDurableStorePaging.Page(document, options, inline);
+            var pages = root.Pages.DistinctBy(page => page.Fingerprint)
+                .ToDictionary(page => page.Fingerprint, page => page.Content, StringComparer.Ordinal);
+            Assert.Equal(document.Revision, Read(root.StorageFormat).Revision);
+            Assert.Throws<InvalidDataException>(() => Read("unknown"));
+            Assert.Throws<InvalidDataException>(() => Read(inline
+                ? PostgresProcessDurableStorePaging.Format : PostgresProcessDurableStorePaging.PreviousFormat));
+
+            ProcessDurableAggregateDocument Read(string format) =>
+                reader.Reconstruct(root.AggregateFingerprint, root.AggregateBytes, root.Manifest, pages, options, format);
+        }
+    }
+
+    [Fact]
     public async Task Paging_ReconstructsCanonicalAggregateAndReusesUnchangedEvidencePages()
     {
         var fixture = ProcessDurabilityTestFixture.Create(
@@ -457,7 +479,72 @@ public sealed class PostgresProcessDurableStoreTests
     }
 
     [PostgresFact]
-    public async Task LocalPostgres_MigratesLegacyDocumentIntoExactInstancePages()
+    public async Task LocalPostgres_RollbackPreservesReceiptsAndOnlyARealMutationUpgradesPages()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var options = new PostgresProcessDurableStoreOptions("rollback", schema: $"rollback_{Guid.NewGuid():N}");
+        var checkpoint = ProcessDurabilityTestFixture.Create().Checkpoint;
+        var id = checkpoint.ContinuationIdentity.ProcessInstanceId;
+        var context = OperationContext.Create();
+        var store = new PostgresProcessDurableStore(source, options);
+        try
+        {
+            await store.EnsureCreatedAsync(context);
+            Assert.Null(await store.RewriteInPreviousFormatAsync(context, id));
+            var start = await store.InitializeAsync(context, new("start"), checkpoint);
+            var original = await ReadStorageAsync(source, options);
+            var limited = new PostgresProcessDurableStore(source, new(options.AuthorityId,
+                schema: options.Schema, maximumAggregateBytes: original.AggregateBytes));
+            Assert.Equal(start.Snapshot!.Revision, (await limited.LoadAsync(context, id))!.Revision);
+            var oversize = await Assert.ThrowsAsync<InvalidOperationException>(() => limited.RewriteInPreviousFormatAsync(context, id));
+            Assert.Contains("configured reconstruction maximum", oversize.Message);
+            Assert.Equal(original, await ReadStorageAsync(source, options));
+            var first = await store.RewriteInPreviousFormatAsync(context, id);
+            Assert.Equal(start.Snapshot!.Revision, first!.Revision);
+            var inline = await Root();
+            Assert.Equal(PostgresProcessDurableStorePaging.PreviousFormat, inline.Format);
+            store = new(source, options);
+            await store.EnsureCreatedAsync(context);
+            await store.RewriteInPreviousFormatAsync(context, id);
+            Assert.Equal(ProcessStoreMutationDisposition.Replayed,
+                (await store.InitializeAsync(context, new("start"), checkpoint)).Disposition);
+            Assert.Equal(inline, await Root());
+            var leased = await store.AcquireWorkerAsync(context, id, first.Revision, "owner",
+                TimeSpan.FromMinutes(10), DateTimeOffset.UtcNow);
+            Assert.Equal(ProcessStoreMutationDisposition.Applied, leased.Disposition);
+            Assert.Equal(PostgresProcessDurableStorePaging.Format, (await Root()).Format);
+            await store.RewriteInPreviousFormatAsync(context, id);
+            var restarted = new PostgresProcessDurableStore(source, options);
+            Assert.Equal(first.Revision, (await restarted.InitializeAsync(context, new("start"), checkpoint)).Snapshot!.Revision);
+            var latest = await restarted.LoadAsync(context, id);
+            Assert.Equal(leased.Snapshot!.Revision, latest!.Revision);
+            Assert.Equal(leased.Snapshot.WorkerLease, latest.WorkerLease);
+            Assert.Equal(PostgresProcessDurableStorePaging.PreviousFormat, (await Root()).Format);
+        }
+        finally
+        {
+            await using var drop = source.CreateCommand($"DROP SCHEMA IF EXISTS {options.QualifiedSchema} CASCADE");
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        async Task<(string Format, long Revision)> Root()
+        {
+            await using var command = source.CreateCommand($"SELECT storage_format, physical_revision FROM {options.QualifiedInstanceTable}");
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetString(0), reader.GetInt64(1));
+        }
+    }
+
+    [PostgresFact]
+    public Task LocalPostgres_MigratesLegacyDocumentIntoExactInstancePages() =>
+        VerifyDocumentMigrationAsync(inline: false);
+
+    [PostgresFact]
+    public Task LocalPostgres_MigratesInlineDocumentAndResumesAfterProgress() =>
+        VerifyDocumentMigrationAsync(inline: true);
+
+    static async Task VerifyDocumentMigrationAsync(bool inline)
     {
         var connectionString = Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")
             ?? throw new InvalidOperationException(
@@ -484,8 +571,9 @@ public sealed class PostgresProcessDurableStoreTests
             expectedRevision: initialized.Snapshot!.Revision,
             owner: "worker/legacy",
             leaseDuration: TimeSpan.FromMinutes(5),
-            observedAtUtc: fixture.Checkpoint.UpdatedAtUtc.AddMinutes(1));
-        var legacyJson = ProcessDurableStoreJsonSerializer.Serialize(legacy.CaptureDocument());
+            observedAtUtc: DateTimeOffset.UtcNow);
+        var legacyJson = inline ? ProcessDurableStoreJsonSerializer.SerializeV2(legacy.CaptureDocument())
+            : ProcessDurableStoreJsonSerializer.Serialize(legacy.CaptureDocument());
         var legacyFingerprint = Fingerprint(legacyJson);
 
         try
@@ -534,6 +622,27 @@ public sealed class PostgresProcessDurableStoreTests
             Assert.Equal(1, physical.InstanceCount);
             Assert.True(physical.PageCount > 1);
             Assert.Equal(legacyJson, await ReadLegacyDocumentAsync(dataSource, options));
+
+            var id = fixture.Checkpoint.ContinuationIdentity.ProcessInstanceId;
+            var progressed = await normalized.RenewWorkerAsync(context, id, "worker/legacy", loaded.WorkerLease!.Fence,
+                TimeSpan.FromMinutes(10), DateTimeOffset.UtcNow);
+            Assert.Equal(ProcessStoreMutationDisposition.Applied, progressed.Disposition);
+            var restarted = new PostgresProcessDurableStore(dataSource, options);
+            await restarted.EnsureCreatedAsync(context);
+            Assert.Equal(progressed.Snapshot!.Revision, (await restarted.LoadAsync(context, id))!.Revision);
+            Assert.Equal(legacyJson, await ReadLegacyDocumentAsync(dataSource, options));
+            await using var corrupt = dataSource.CreateCommand(
+                $"UPDATE {options.QualifiedTable} SET imported_fingerprint = 'different'");
+            await corrupt.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<InvalidDataException>(() => restarted.EnsureCreatedAsync(context));
+            Assert.Equal(progressed.Snapshot.Revision, (await restarted.LoadAsync(context, id))!.Revision);
+            await using var remove = dataSource.CreateCommand($$"""
+                UPDATE {{options.QualifiedTable}} SET imported_fingerprint = document_fingerprint;
+                DELETE FROM {{options.QualifiedInstanceTable}};
+                """);
+            await remove.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<InvalidDataException>(() => restarted.EnsureCreatedAsync(context));
+            Assert.Null(await restarted.LoadAsync(context, id));
         }
         finally
         {
@@ -807,8 +916,9 @@ public sealed class PostgresProcessDurableStoreTests
         command.Parameters.AddWithValue("authority_id", options.AuthorityId);
         var json = (string?)await command.ExecuteScalarAsync()
             ?? throw new InvalidOperationException("The legacy Process durable-store document disappeared.");
-        return ProcessDurableStoreJsonSerializer.Serialize(
-            ProcessDurableStoreJsonSerializer.Deserialize(json));
+        var document = ProcessDurableStoreJsonSerializer.Deserialize(json, out var inline);
+        return inline ? ProcessDurableStoreJsonSerializer.SerializeV2(document)
+            : ProcessDurableStoreJsonSerializer.Serialize(document);
     }
 
     static string Fingerprint(string document) =>
