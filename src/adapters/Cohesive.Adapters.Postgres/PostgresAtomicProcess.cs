@@ -131,7 +131,7 @@ public sealed partial class PostgresPersistenceRegistration
         BindAtomicCore(process, scope, dependencies, authorizeResource, shapeGraph, validateResource,
             admit: null, authorizeQuery, receipts, writeMode, completionMode);
 
-    internal IAtomicProcessBinding BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
+    internal ICreateValidation BindAtomicCore<TInput, TResult>(Process<TInput, TResult> process,
         InteractionAuthorityScope scope, IEnumerable<ProcessDependency> dependencies,
         Func<OperationContext, EntitySnapshot, ValueTask<bool>> authorizeResource, ShapeGraph? shapeGraph,
         Action<EntityDefinition>? validateResource, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
@@ -215,6 +215,7 @@ public sealed partial class PostgresPersistenceRegistration
         ExecutionDefinitionReference? guarded, Func<OperationContext, NpgsqlTransaction, EntitySnapshot, ValueTask>? check)
         : IProcessDependencyReceiver
     {
+        internal readonly Dictionary<QualifiedShapeId, PostgresCatalogSchema.Table> Creates = [];
         readonly string partition = scope.Tenant!;
 
         // The reducer consumes each participant result once. Forward its ValueTask
@@ -254,7 +255,18 @@ public sealed partial class PostgresPersistenceRegistration
             var pipeline = PipelineUpdates && creation is null
                 ? new PostgresEntityRepository.UpdateAndLock(repository) : null;
             if (creation is not null)
+            {
                 creations.Add(transition.Reference, new(creation, plan));
+                var shape = repository.EntityDefinition.StateShape.QualifiedId;
+                if (!Creates.ContainsKey(shape))
+                {
+                    var (entity, mapping) = storage.tables[shape];
+                    Creates.Add(shape, new(mapping.Table.ToSql(PostgresSqlDialect.Instance),
+                        [.. mapping.Fields.Select(field => PostgresEntitySchema.MappedColumn(entity, mapping, field.FieldName)),
+                            new(mapping.VersionColumn.Value, "bigint", true)],
+                        [new([.. mapping.ConflictColumns])]));
+                }
+            }
             Links.Add(new(transition.Reference, ProcessDefinitionLinkKind.Transition, plan.Definition.Input, plan.Definition.Outcome));
             Writes.Add(transition.Reference, Apply);
 
@@ -437,10 +449,18 @@ public sealed partial class PostgresPersistenceRegistration
         }
     }
 
+    internal interface ICreateValidation : IAtomicProcessBinding
+    {
+        Task ValidateCreateMappingsAsync(CancellationToken token);
+    }
+
     sealed class AtomicBinding(NpgsqlDataSource source, InteractionAuthorityScope scope, Participants operations,
         CompiledProcessPlan plan, Func<OperationContext, NpgsqlTransaction, ValueTask>? admit,
-        PostgresAtomicCompletionMode completionMode) : IAtomicProcessBinding
+        PostgresAtomicCompletionMode completionMode) : ICreateValidation
     {
+        public Task ValidateCreateMappingsAsync(CancellationToken token) =>
+            new PostgresCatalogSchema([.. operations.Creates.Values]).ValidateCreatesAsync(source, token);
+
         public CompiledProcessPlan Plan => plan;
         public InteractionAuthorityScope Scope => scope;
         public ProcessIsolation Isolation => plan.Definition.AtomicIsolation!.Value;
