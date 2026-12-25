@@ -561,6 +561,15 @@ public sealed record MatchProcessNode : ProcessNode
 /// <summary>One stable token branch created by a Process Fork.</summary>
 public sealed record ProcessForkBranch
 {
+    /// <summary>Creates an ordinary branch using the original three-argument constructor.</summary>
+    /// <param name="id">Stable branch identity.</param>
+    /// <param name="start">Branch entry edge.</param>
+    /// <param name="capacityDomain">Optional declared capacity domain.</param>
+    public ProcessForkBranch(ExecutionNodeId id, ProcessEdge start, string? capacityDomain)
+        : this(id, start, capacityDomain, ProcessHandlerMode.None)
+    {
+    }
+
     /// <summary>Creates a Fork branch.</summary>
     /// <param name="id">Stable branch identity retained through its owning Join.</param>
     /// <param name="start">Stable edge that starts the branch token.</param>

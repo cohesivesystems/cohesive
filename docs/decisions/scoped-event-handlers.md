@@ -93,8 +93,12 @@ with optional direct flag guards, and durable cuts. A signal can rely on scope
 closure instead of an artificial expiry. Ordinary serial typed waits still
 require a timer. PostgreSQL rejects late deliveries. Lean and Rust have no
 general C# branch program or winner result projection inside these scopes.
-Lean models propagated child ownership, while the Rust journal rejects such
-calls inside a scope until it can coordinate child settlement with interruption.
+Lean models propagated child ownership. PostgreSQL admission rejects child
+calls inside a scope. [Issue #1327](https://github.com/cohesivesystems/cohesive/issues/1327)
+tracks settlement when interruption races an in-flight child. Serial child
+workflows outside the scope keep their existing recovery contract.
+[#575](https://github.com/cohesivesystems/cohesive/issues/575) covers the
+separate end-to-end recovery qualification.
 
 ## Verification
 

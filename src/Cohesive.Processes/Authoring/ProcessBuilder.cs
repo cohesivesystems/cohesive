@@ -572,15 +572,43 @@ public sealed partial class ProcessBuilder<TInput, TResult>
     /// <param name="sourceMember">Compiler-supplied source member used only for source attribution.</param>
     /// <returns>The canonical Fork branch.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="start"/> is <see langword="null"/>.</exception>
-    /// <param name="handler">Use an AwaitMatch entry and EventScope join for a subscription.</param>
     public ProcessForkBranch ForkBranch(
         ExecutionNodeId id,
         ProcessEdge start,
         string? capacityDomain = null,
         [CallerFilePath] string sourceFile = "",
         [CallerLineNumber] int sourceLine = 0,
-        [CallerMemberName] string sourceMember = "",
-        ProcessHandlerMode handler = ProcessHandlerMode.None)
+        [CallerMemberName] string sourceMember = "") =>
+        RegisterBranch(id, start, capacityDomain, ProcessHandlerMode.None, sourceFile, sourceLine, sourceMember);
+
+    /// <summary>Creates a body or subscription branch for an EventScope join.</summary>
+    /// <param name="id">Stable branch identity.</param>
+    /// <param name="start">Branch entry. A subscription starts at an AwaitMatch node.</param>
+    /// <param name="handler">Selects the body, an interrupt or a non-interrupting handler.</param>
+    /// <param name="sourceFile">Compiler-supplied source file for attribution.</param>
+    /// <param name="sourceLine">Compiler-supplied source line for attribution.</param>
+    /// <param name="sourceMember">Compiler-supplied source member for attribution.</param>
+    /// <returns>The canonical branch with its handler role.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="start"/> is <see langword="null"/>.</exception>
+    // Keep a positional default literal bound to the original capacity-domain overload.
+    [OverloadResolutionPriority(-1)]
+    public ProcessForkBranch ForkBranch(
+        ExecutionNodeId id,
+        ProcessEdge start,
+        ProcessHandlerMode handler,
+        [CallerFilePath] string sourceFile = "",
+        [CallerLineNumber] int sourceLine = 0,
+        [CallerMemberName] string sourceMember = "") =>
+        RegisterBranch(id, start, capacityDomain: null, handler, sourceFile, sourceLine, sourceMember);
+
+    ProcessForkBranch RegisterBranch(
+        ExecutionNodeId id,
+        ProcessEdge start,
+        string? capacityDomain,
+        ProcessHandlerMode handler,
+        string sourceFile,
+        int sourceLine,
+        string sourceMember)
     {
         ArgumentNullException.ThrowIfNull(start);
         var source = context.Source(sourceFile, sourceLine, sourceMember, $"Fork branch '{id.Value}'");
