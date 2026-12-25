@@ -157,6 +157,7 @@ public sealed class TransitionExpressionLanguageClosureTests
             ExprCapabilities.ForAggregate(AggregateOperator.Any),
             ExprCapabilities.ForAggregate(AggregateOperator.All),
             ExprCapabilities.ForAggregate(AggregateOperator.Average),
+            ExprCapabilities.ForFunction(ExprFunctionNames.Coalesce),
             ExprCapabilities.ForFunction(ExprFunctionNames.RequireValue),
             ExprCapabilities.ForFunction(ExprFunctionNames.SelectMember),
             ExprCapabilities.ForFunction(ExprFunctionNames.Contains),
@@ -209,6 +210,7 @@ public sealed class TransitionExpressionLanguageClosureTests
                 new LiteralExpr(objectContract.Type!, ObservationValue.FromObject(
                     new Dictionary<string, ObservationValue> { ["value"] = ObservationValue.FromString("present") })),
                 Expr.Field($"{ExprFieldRoots.CurrentItem}{FieldPath.Separator}value")),
+            Function(ExprFunctionNames.Coalesce, StringContract, ObservationValue.FromString("default"), Expr.Null(), Expr.Const("default")),
             Function(ExprFunctionNames.RequireValue, StringContract, ObservationValue.FromString("present"), Expr.Const("present")),
             Function(ExprFunctionNames.Contains, BooleanContract, ObservationValue.FromBool(true), strings, Expr.Const("beta")),
             Function(ExprFunctionNames.Count, Int64Contract, ObservationValue.FromInt64(2), strings),
