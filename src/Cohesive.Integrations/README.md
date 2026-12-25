@@ -1311,6 +1311,38 @@ a keyed request. The existing Process advances to another valid offer only on
 a confirmed refusal. Recovery retains prices and progress, including the
 original account versions. Pre-existing unquoted plans bypass observation.
 
+### Bound priced delivery by account
+
+Attach limits to the quote binding before binding it to the existing fallback Process.
+
+```csharp
+var limits = new ProviderAdmission(ledger, CurrentBillingPeriod,
+    (accounts.Select("A"), "supplier-a", new ProviderAllowance(quota: 2, concurrency: 1, spend: 100)),
+    (accounts.Select("B"), "supplier-b", new ProviderAllowance(quota: 6, concurrency: 2, spend: 60)));
+routes.Bind(reserve, fallback, quotes.WithLimits(limits), Accepted, Declined, NoOffer);
+```
+
+A third distinct key at A waits even if the first two orders cost only 10
+each. B can serve two orders at 30 before it runs out of spend. Never
+substitute another account solely because a limit was reached.
+
+Use one shared admission instance per host. Its local slots cover lookup
+through submission and disposal on any exit, including cancellation. Share
+a stable external resource and key namespace across connection aliases.
+The ledger atomically charges each distinct resource/key once, before I/O.
+Only verified permanent non-acceptance credits the original price. Quota
+remains consumed. A timeout can leave a charge with no provider response.
+Keep the same key, period history, price units and retained provider decisions
+through the full replay horizon. A crash before recording a refusal can
+require another lookup of the refused key.
+
+The host supplies a positive monotone billing period. Zero defers work.
+Positive prices must fit a fresh allowance. Direct callers must keep the
+current checkpoint and retry later on `ProviderFallbackStep<T>.Deferred`.
+Only priced reservation attempts participate. Ordinary plans, estimates and
+compensations remain independent. Keep all workers on the same configuration
+and do not remove limits from an active deployment.
+
 ## Entity request effects
 
 An entity can carry a durable obligation to make a keyed request. Declare the request on the entity and bind the transport and worker separately. For a publishing job, admission creates a render obligation. The user can request publication before rendering completes.
