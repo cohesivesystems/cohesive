@@ -9,7 +9,8 @@ namespace Cohesive.Adapters.Postgres;
 
 /// <summary>At-least-once JSON delivery for committed publication receipts. Host one instance per queue
 /// before the index. An HTTP 204 acknowledges a delivery. Consumers must tolerate replay after a lost
-/// response or crash before commit. The queue belongs to one stable collector destination.</summary>
+/// response or crash before commit. Permanent 4xx responses park the record at due=infinity.
+/// The queue belongs to one stable collector destination.</summary>
 public sealed class PublicationOutbox : BackgroundService
 {
     readonly NpgsqlDataSource db;
@@ -73,67 +74,88 @@ public sealed class PublicationOutbox : BackgroundService
     /// <inheritdoc/>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var backoff = 100;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (await DispatchAsync(stoppingToken)) continue;
+                var sent = await DispatchAsync(stoppingToken);
+                backoff = 100;
+                if (sent) continue;
             }
-            catch (NpgsqlException e) when (e.IsTransient && !stoppingToken.IsCancellationRequested)
+            catch (Exception error) when (!stoppingToken.IsCancellationRequested
+                && error is NpgsqlException or TimeoutException)
             {
-                log?.LogWarning(e, "Publication queue {Table} temporarily unavailable", table);
+                // Dispatch runs independently of the business host. Surface persistent errors
+                // and back off even when the driver cannot classify the fault as transient.
+                log?.LogError(error, "Publication queue {Table} unavailable, retrying in {Delay} ms", table, backoff);
+                await Task.Delay(backoff, stoppingToken);
+                backoff = Math.Min(30000, backoff * 2);
+                continue;
             }
             await Task.Delay(100, stoppingToken);
         }
     }
 
-    // Lock only this queued row in a separate transaction for one bounded HTTP attempt.
-    // Competing workers can serve other records. A failed commit leaves this row eligible for replay.
+    // Commit a short lease before the POST. The exact returned deadline fences late
+    // acknowledgements if a stalled worker resumes after another worker has reclaimed the row.
     async Task<bool> DispatchAsync(CancellationToken ct)
     {
-        await using var connection = await db.OpenConnectionAsync(ct);
-        await using var tx = await connection.BeginTransactionAsync(ct);
-        await using var claim = new NpgsqlCommand($"""
-            SELECT id,payload FROM {table} WHERE due <= statement_timestamp()
-            ORDER BY due,id LIMIT 1 FOR UPDATE SKIP LOCKED
-            """, connection, tx);
         long id;
         byte[] payload;
+        DateTime lease;
+        await using (var claim = db.CreateCommand($"""
+            UPDATE {table} SET due=clock_timestamp()+interval '30 seconds'
+            WHERE id=(SELECT id FROM {table} WHERE due <= statement_timestamp()
+                ORDER BY due,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+            RETURNING id,payload,due
+            """))
         await using (var row = await claim.ExecuteReaderAsync(ct))
         {
             if (!await row.ReadAsync(ct)) return false;
             id = row.GetInt64(0);
             payload = row.GetFieldValue<byte[]>(1);
+            lease = row.GetDateTime(2);
         }
 
-        var accepted = await SendAsync(payload, ct);
-        var sql = accepted ? $"DELETE FROM {table} WHERE id=$1" : $"""
-            UPDATE {table} SET failures=least(9, failures+1),
-                due=clock_timestamp()+interval '100 milliseconds' * power(2, failures)
-            WHERE id=$1
-            """;
-        await using var finish = new NpgsqlCommand(sql, connection, tx);
+        var status = await SendAsync(payload, ct);
+        var permanent = status is >= 400 and < 500 and not (408 or 425 or 429);
+        var sql = status == (int)HttpStatusCode.NoContent
+            ? $"DELETE FROM {table} WHERE id=$1 AND due=$2"
+            : permanent
+                ? $"UPDATE {table} SET due='infinity' WHERE id=$1 AND due=$2"
+                : $"""
+                    UPDATE {table} SET failures=least(9, failures+1),
+                        due=clock_timestamp()+interval '100 milliseconds' * power(2, failures)
+                    WHERE id=$1 AND due=$2
+                    """;
+        await using var finish = db.CreateCommand(sql);
         finish.Parameters.AddWithValue(id);
-        await finish.ExecuteNonQueryAsync(ct);
-        await tx.CommitAsync(ct);
+        finish.Parameters.AddWithValue(lease);
+        if (await finish.ExecuteNonQueryAsync(ct) == 1 && status is int code && code != (int)HttpStatusCode.NoContent)
+        {
+            if (permanent)
+                log?.LogError("Collector returned {Status}, parked publication {Id} in {Table}", code, id, table);
+            else
+                log?.LogWarning("Collector returned {Status} for {Table}, retrying", code, table);
+        }
         return true;
     }
 
-    async Task<bool> SendAsync(byte[] payload, CancellationToken ct)
+    async Task<int?> SendAsync(byte[] payload, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, destination) { Content = new ByteArrayContent(payload) };
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         try
         {
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (response.StatusCode == HttpStatusCode.NoContent) return true;
-            log?.LogWarning("Collector returned {Status} for {Table}, retrying", (int)response.StatusCode, table);
+            return (int)response.StatusCode;
         }
         catch (Exception e) when (!ct.IsCancellationRequested && e is HttpRequestException or OperationCanceledException)
         {
             log?.LogWarning("Collector unavailable for {Table}, retrying", table);
         }
-        return false;
+        return null;
     }
 
     /// <inheritdoc/>

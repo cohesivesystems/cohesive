@@ -177,7 +177,7 @@ internal static class SdkCatalog
 
     internal static readonly IReadOnlyList<Example> Examples = Array.AsReadOnly<Example>(
     [
-        new(Capture, "PublicationOutbox", "Stage JSON in the claim transaction. Host the same queue to retry delivery until HTTP 204."),
+        new(Capture, "PublicationOutbox", "Stage JSON in the claim transaction. HTTP 204 acknowledges delivery. Permanent 4xx responses park the row for review."),
         new(Capture, "ExecuteTaggedAsync", "Validate traceparent with PublicationTag.FromHeaders and run a tagged command in an owned transaction."),
         new(Capture, "CaptureContext", "Capture transaction settings for direct and indirect changes without custom triggers."),
         new(Capture, "ElasticPublicationFixture", PublicationTemplate),

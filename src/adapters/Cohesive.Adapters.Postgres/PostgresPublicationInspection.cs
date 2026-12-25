@@ -11,8 +11,11 @@ public sealed record PublicationRuntime(string Publication, string Target, strin
     string? BuildingGeneration, long Completed, int PagesPerSecond, int PendingInputs, int PendingChanges,
     bool InputsTruncated, bool ChangesTruncated, string[] DirectSources, string[] IndirectSources)
 {
-    /// <summary>Physical table to captured text column. Supply a value of this column for a key lookup.</summary>
+    /// <summary>Physical tables with one unambiguous capture column for key lookup.</summary>
     public IReadOnlyDictionary<string, string> CaptureColumns { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>Shared tables with multiple distinct capture columns, in ordinal order.</summary>
+    public IReadOnlyDictionary<string, string[]> SharedCaptureColumns { get; init; } = new Dictionary<string, string[]>();
 
     /// <summary>Current routing for a supplied capture key, independent of worker progress.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -55,7 +58,7 @@ public static class PostgresPublicationInspection
         {
             var (ns, name) = TableName(route.Table);
             return source == route.Table || source == $"{ns}.{name}" || source == name;
-        }).ToArray();
+        }).Distinct().ToArray();
         if (matches.Length != 1)
             throw new ArgumentException("Unknown or ambiguous source. Use a qualified name from the publication.");
         var route = matches[0];
@@ -211,12 +214,16 @@ public static class PostgresPublicationInspection
         }
         var explanation = selector == null ? null : await ExplainAsync(paths, selector, key!, schema, connection, tx, ct);
         await tx.CommitAsync(ct);
+        var columns = paths.GroupBy(p => p.Table, StringComparer.Ordinal)
+            .Select(group => (Table: group.Key, Names: group.Select(p => p.Column)
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray())).ToArray();
         return new(definition.GetProperty("id").GetString()!, target, state,
             active == 0 ? null : $"g{active}", building is null ? null : $"g{building}",
             completed, rate, Math.Min(inputs, 1000), Math.Min(pending, 1000), inputs > 1000, pending > 1000,
             direct.Order(StringComparer.Ordinal).ToArray(), indirect.Order(StringComparer.Ordinal).ToArray())
         {
-            CaptureColumns = paths.ToDictionary(path => path.Table, path => path.Column, StringComparer.Ordinal),
+            CaptureColumns = columns.Where(c => c.Names.Length == 1).ToDictionary(c => c.Table, c => c.Names[0], StringComparer.Ordinal),
+            SharedCaptureColumns = columns.Where(c => c.Names.Length > 1).ToDictionary(c => c.Table, c => c.Names, StringComparer.Ordinal),
             Explanation = explanation
         };
     }

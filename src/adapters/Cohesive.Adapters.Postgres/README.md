@@ -1584,6 +1584,8 @@ The enqueue callback borrows the claim transaction after target acknowledgement.
 outbox record and consume only the matching edit. Avoid locking a pending edit before updating the watched
 row in a competing writer. Consistent lock ordering prevents a writer and the worker blocking each other.
 A failed callback rolls back local writes and the claim. The external replacement can replay.
+During a rebuild the worker commits the observed replacement and receipt before claiming an
+unrelated baseline key. A baseline failure retries that key independently.
 Dispatch exports separately after commit. Configure every worker consistently before enabling telemetry.
 Unobserved workers remain compatible with the two added dirty columns but cannot emit receipts.
 
@@ -1624,12 +1626,17 @@ Invalid or absent context yields a null tag. Pass the result to
 Use `SetAsync` when the caller already owns the transaction. A valid unsampled edit
 still produces a receipt. Check `receipt.Source.Context.IsSampled()` before exporting
 trace fields. This publication profile accepts version 00 with flags 00 or 01 and
-nonzero lowercase hexadecimal identifiers. See `cohesive snippet ExecuteTaggedAsync`.
+nonzero lowercase hexadecimal identifiers. If an external writer sets a malformed or
+infinite `started_at`, capture uses the statement timestamp. See `cohesive snippet ExecuteTaggedAsync`.
 
 In an isolated test database use `Cohesive.Adapters.Postgres.Testing.PublicationScanMeter.StartAsync(db)`
 after setup. Stop the host and close its connections before awaiting `meter.ReadAsync()`.
 The result includes sequential rows and index entries across all user tables, including
 other sessions. Statistics can lag. Reset or lost counters invalidate the measurement.
+
+When inspecting a publication, `CaptureColumns` lists tables with a single capture column.
+`SharedCaptureColumns` lists all distinct columns for tables watched through multiple keys.
+A key explanation requires a unique route. Identical routes count once.
 
 ### Send JSON after an active page replacement
 
@@ -1651,10 +1658,14 @@ index.ObservePublication("venue", "terminal", (tx, receipt, ct) =>
 
 The application chooses the payload. StageAsync serializes it once with web JSON defaults.
 A rollback removes the pending send. A missing endpoint skips new deliveries and leaves old
-records queued. Each worker locks one due row in a separate transaction during a bounded
-two-second POST. Other workers can claim other rows. HTTP 204 deletes the row. All other
-statuses and transport failures retry with backoff from 100 ms to 51.2 seconds. Monitor
-persistent failures and queue growth. Delivery is at least once and can reorder. Include
+records queued. Each worker commits a 30-second lease and releases the database connection
+before a two-second POST. A crashed worker's lease expires automatically. Only the current
+lease can acknowledge the row. HTTP 204 deletes it. HTTP 4xx responses except 408, 425
+and 429 park the record for operator review. After fixing the rejection, requeue that ID
+with `UPDATE public.cohesive_delivery_venues SET due=clock_timestamp(), failures=0 WHERE id=$1 AND due='infinity'`.
+Other responses and transport failures retry with backoff from 100 ms to 51.2 seconds.
+Database errors during dispatch back off up to 30 seconds. Startup still requires a usable
+queue. Monitor parked records and queue growth. Delivery is at least once and can reorder. Include
 a stable event identity when the recipient needs deduplication after ambiguous success.
 
 For a test budget and per-relation diagnostics from the same sample, use

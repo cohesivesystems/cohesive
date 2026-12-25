@@ -219,16 +219,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
                 await insert.ExecuteNonQueryAsync(ct);
                 if (!OnDemand) await StartGeneration(conn, 1, ct);
             }
-            await InstallContext(tx, ct);
-            if (contextPrefix != null)
-            {
-                for (var i = 0; i < lookup; i++)
-                {
-                    await using var alter = new NpgsqlCommand(
-                        $"ALTER TABLE {schema}.pending_{i} ADD COLUMN IF NOT EXISTS edit jsonb", conn, tx);
-                    await alter.ExecuteNonQueryAsync(ct);
-                }
-            }
+            await InstallContext(tx, lookup, ct);
             await tx.CommitAsync(ct);
         }
         initialized = true;
@@ -254,7 +245,7 @@ public sealed partial class PostgresPerInputIndex<TResult> : BackgroundService
             + (parent == null ? "" : "WHERE page IS NOT NULL ")
             + $"ORDER BY 1 ON CONFLICT (key) DO UPDATE SET {MergeEdit}";
         var body = $"""
-            {(contextPrefix == null ? "" : "DECLARE captured jsonb; trace_id text; version_id text;")}
+            {(contextPrefix == null ? "" : "DECLARE captured jsonb; trace_id text; version_id text; edit_started timestamptz;")}
             BEGIN
                 {CaptureEdit(shape)}
                 IF TG_OP = 'TRUNCATE' THEN

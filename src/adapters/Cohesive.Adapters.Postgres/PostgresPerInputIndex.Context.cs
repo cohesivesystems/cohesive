@@ -119,7 +119,7 @@ public sealed partial class PostgresPerInputIndex<TResult>
         return this;
     }
 
-    async Task InstallContext(NpgsqlTransaction tx, CancellationToken ct)
+    async Task InstallContext(NpgsqlTransaction tx, int lookupCount, CancellationToken ct)
     {
         if ((contextPrefix is null) != (labels.Count == 0) ||
             labels.Keys.Any(key => !sources.TryGetValue(key, out var feed) || feed is null))
@@ -138,6 +138,13 @@ public sealed partial class PostgresPerInputIndex<TResult>
             ALTER TABLE {schema}.dirty ADD COLUMN edit jsonb;
             """, tx.Connection, tx);
         await extend.ExecuteNonQueryAsync(ct);
+        // The retained context policy and all queue columns are installed atomically.
+        for (var i = 0; i < lookupCount; i++)
+        {
+            await using var alter = new NpgsqlCommand(
+                $"ALTER TABLE {schema}.pending_{i} ADD COLUMN IF NOT EXISTS edit jsonb", tx.Connection, tx);
+            await alter.ExecuteNonQueryAsync(ct);
+        }
         await using var save = new NpgsqlCommand($"UPDATE {schema}.control SET observation=$1", tx.Connection, tx);
         save.Parameters.AddWithValue(definition);
         await save.ExecuteNonQueryAsync(ct);
@@ -153,9 +160,16 @@ public sealed partial class PostgresPerInputIndex<TResult>
                 version_id := nullif(current_setting('{{contextPrefix}}.source_version', true),'');
                 IF version_id IS NOT NULL AND trace_id COLLATE "C" ~ '^{{PublicationContext.TraceShape}}$'
                    AND substr(trace_id,4,32) <> repeat('0',32) AND substr(trace_id,37,16) <> repeat('0',16) THEN
+                    -- An external writer's telemetry must never invalidate a business change.
+                    BEGIN
+                        edit_started := nullif(current_setting('{{contextPrefix}}.started_at',true),'')::timestamptz;
+                    EXCEPTION WHEN data_exception THEN
+                        edit_started := NULL;
+                    END;
+                    IF NOT isfinite(edit_started) THEN edit_started := NULL; END IF;
                     captured := jsonb_build_object(
                         'Sequence', nextval('{{schema}}.edit_sequence'), 'Id', gen_random_uuid()::text,
-                        'StartedAt', coalesce(nullif(current_setting('{{contextPrefix}}.started_at',true),'')::timestamptz,statement_timestamp()),
+                        'StartedAt', coalesce(edit_started,statement_timestamp()),
                         'Context', jsonb_build_object('Kind','{{kind}}','Traceparent',trace_id,'Version',version_id,
                             'Writer',coalesce(nullif(current_setting('{{contextPrefix}}.writer',true),''),'{{fallbackWriter}}')));
                 END IF;

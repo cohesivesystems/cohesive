@@ -18,6 +18,15 @@ public sealed class DiscoveryCommandTests
     }
 
     [Fact]
+    public async Task DisabledCloneInspectionReturnsAnMcpError()
+    {
+        if (DatabasePerformance.Enabled) return;
+        var tools = new DevelopmentTools(new SemanticWorkspace(Path.GetTempPath(), "absent.json"), new("host", "guide"));
+        var error = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(() => tools.Cloning());
+        Assert.Contains("disabled", error.Message);
+    }
+
+    [Fact]
     public async Task PreflightSkipsDependentsButStillChecksIndependentBindings()
     {
         var plan = new ApplicationPreflight();

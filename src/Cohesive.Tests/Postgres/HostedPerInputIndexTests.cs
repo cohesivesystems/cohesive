@@ -1,4 +1,7 @@
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Cohesive.Adapters.Elastic;
 using Elastic.Clients.Elasticsearch;
 using System.Runtime.CompilerServices;
@@ -360,7 +363,10 @@ public sealed class HostedPerInputIndexTests
         await using (var tx = await conn.BeginTransactionAsync(ct))
         {
             await PublicationContext.SetAsync(tx, "venue", trace, "v2", "api", DateTimeOffset.UtcNow, ct);
-            await using var change = new NpgsqlCommand($"UPDATE {table} SET units=7 WHERE location='A'", conn, tx);
+            await using var change = new NpgsqlCommand($"""
+                SET LOCAL venue.started_at='not a date';
+                UPDATE {table} SET units=7 WHERE location='A'
+                """, conn, tx);
             await change.ExecuteNonQueryAsync(ct);
             await tx.CommitAsync(ct);
         }
@@ -435,6 +441,126 @@ public sealed class HostedPerInputIndexTests
         finally
         {
             await using var drop = db.CreateCommand($"DROP TABLE public.cohesive_delivery_{queue}");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    sealed class DispatchLogger : ILogger<PublicationOutbox>
+    {
+        internal readonly TaskCompletionSource<Exception> Failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error, Func<TState, Exception?, string> format)
+        {
+            if (error != null) Failure.TrySetResult(error);
+        }
+    }
+
+    [NativeFact]
+    public async Task OutboxReleasesTheOnlyConnectionAndFencesLateReplies()
+    {
+        var settings = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!)
+            { MaxPoolSize = 1, MinPoolSize = 0, Pooling = true };
+        await using var db = NpgsqlDataSource.Create(settings.ConnectionString);
+        var queue = "q_" + Guid.NewGuid().ToString("N");
+        var table = $"cohesive_delivery_{queue}";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        var attempts = 0;
+        await using var app = WebApplication.Create();
+        app.Urls.Add("http://127.0.0.1:0");
+        app.MapPost("/", async (HttpContext request) =>
+        {
+            await request.Request.Body.CopyToAsync(Stream.Null, ct);
+            switch (Interlocked.Increment(ref attempts))
+            {
+                case 1:
+                    // Simulate a newer claim during the POST. Its deadline must survive the old 204.
+                    await using (var renew = db.CreateCommand($"UPDATE public.{table} SET due=clock_timestamp()+interval '1 hour' WHERE id=1"))
+                        await renew.ExecuteNonQueryAsync(ct);
+                    return Results.NoContent();
+                case 2: return Results.BadRequest();
+                case 3: return Results.StatusCode(429);
+                case 4:
+                    // Force an undefined-table error during acknowledgement.
+                    await using (var move = db.CreateCommand($"ALTER TABLE public.{table} RENAME TO {table}_away"))
+                        await move.ExecuteNonQueryAsync(ct);
+                    return Results.NoContent();
+                default: return Results.NoContent();
+            }
+        });
+        await app.StartAsync(ct);
+        var log = new DispatchLogger();
+        using var sender = new PublicationOutbox(db, queue, app.Urls.Single(), log);
+        await sender.InitializeAsync(ct);
+        try
+        {
+            await using (var conn = await db.OpenConnectionAsync(ct))
+            await using (var tx = await conn.BeginTransactionAsync(ct))
+            {
+                for (var id = 1; id <= 3; id++) await sender.StageAsync(tx, new { id }, ct);
+                await tx.CommitAsync(ct);
+            }
+            await sender.StartAsync(ct);
+            var failure = await log.Failure.Task.WaitAsync(ct);
+            Assert.Equal(PostgresErrorCodes.UndefinedTable, Assert.IsType<PostgresException>(failure).SqlState);
+            await using var restore = db.CreateCommand($"""
+                ALTER TABLE public.{table}_away RENAME TO {table};
+                UPDATE public.{table} SET due=clock_timestamp() WHERE id=3 AND failures=1;
+                """);
+            await restore.ExecuteNonQueryAsync(ct);
+            await using var pending = db.CreateCommand($"SELECT EXISTS (SELECT FROM public.{table} WHERE id=3)");
+            while (await pending.ExecuteScalarAsync(ct) is true) await Task.Delay(25, ct);
+            await using var audit = db.CreateCommand($"""
+                SELECT count(*) FROM public.{table}
+                WHERE (id=1 AND isfinite(due) AND due > now()+interval '30 minutes')
+                   OR (id=2 AND due='infinity')
+                """);
+            Assert.Equal(2L, await audit.ExecuteScalarAsync(ct));
+            Assert.Equal(5, attempts);
+        }
+        finally
+        {
+            await sender.StopAsync(CancellationToken.None);
+            await using var drop = db.CreateCommand($"DROP TABLE IF EXISTS public.{table},public.{table}_away");
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [NativeFact]
+    public async Task InspectionPreservesSharedCaptureColumnsAndRejectsAmbiguousExplanations()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var target = Guid.NewGuid().ToString("N");
+        var schema = PostgresPublicationInspection.Schema(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(target)));
+        string Config(string other) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            id = "shared",
+            sources = new[] { "location", other }.Select(name => new { table = "\"public\".\"stock\"", column = $"\"{name}\"" })
+        });
+        await using var setup = db.CreateCommand($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.dirty(key text);
+            CREATE TABLE {schema}.control AS SELECT true AS singleton, 1 AS active, NULL::int AS building,
+                0::bigint AS completed, 0 AS rate, false AS preparing, false AS promoting, @config::text AS config;
+            """);
+        setup.Parameters.AddWithValue("config", Config("location"));
+        await setup.ExecuteNonQueryAsync();
+        try
+        {
+            var identical = await PostgresPublicationInspection.ExplainAsync(db, target, "stock", "A");
+            Assert.Equal("location", Assert.Single(identical.CaptureColumns).Value);
+            await using var change = db.CreateCommand($"UPDATE {schema}.control SET config=$1");
+            change.Parameters.AddWithValue(Config("warehouse"));
+            await change.ExecuteNonQueryAsync();
+            var shared = await PostgresPublicationInspection.ReadAsync(db, target);
+            Assert.Empty(shared.CaptureColumns);
+            Assert.Equal(["location", "warehouse"], Assert.Single(shared.SharedCaptureColumns).Value);
+            await Assert.ThrowsAsync<ArgumentException>(() => PostgresPublicationInspection.ExplainAsync(db, target, "stock", "A"));
+        }
+        finally
+        {
+            await using var drop = db.CreateCommand($"DROP SCHEMA {schema} CASCADE");
             await drop.ExecuteNonQueryAsync();
         }
     }

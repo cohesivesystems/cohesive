@@ -161,8 +161,14 @@ internal sealed class DevelopmentTools(SemanticWorkspace workspace, DevelopmentG
 
     [McpServerTool(Name = "cloning", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Check PostgreSQL CREATEDB, template access and blockers for cloning the configured database for tests. Read only.")]
-    public Task<ClonePrerequisites> Cloning(CancellationToken ct = default)
-        => DatabasePerformance.CloningAsync(ct);
+    public async Task<ClonePrerequisites> Cloning(CancellationToken ct = default)
+    {
+        try { return await DatabasePerformance.CloningAsync(ct); }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException)
+        {
+            throw new McpException(error.Message);
+        }
+    }
 
     [McpServerTool(Name = "performance", ReadOnly = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Read cumulative live PostgreSQL table scan counters and index usage for an exported relation. Supply a text column for a generic equality plan without executing the lookup.")]
