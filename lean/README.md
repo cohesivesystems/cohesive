@@ -791,6 +791,9 @@ import Examples.Remainder
 ```
 
 For tools, `workflow.validateScopes` returns `Except Workflow.ScopeDiagnostic Unit`.
+Use `span?` to highlight the failing statement and `source` to navigate to
+the workflow declaration. The range uses one-based lines and columns with
+an exclusive end. Declaration-wide rules leave `span?` empty.
 The [transaction guide](design/Transactions.md#diagnosing-a-workflow) explains
 branch paths, validation order and the difference between a scope error
 and an infrastructure mismatch.

@@ -527,8 +527,8 @@ def Infrastructure.coordinator? (i : Infrastructure P I B M K) : Option Postgres
 -- adding source metadata to the portable Gap contract.
 private def Deployment.fixedSnapshot? (d : Deployment) : Option (String × IR.Isolation) := do
   for .pack w in d.application.workflows do
-    if let some level := w.isolations.find? (· != .readCommitted) then
-      return (s!"{w.source} {w.id}@{w.revision}", level)
+    if let some (level, site) := w.isolationSites.find? (·.1 != .readCommitted) then
+      return (s!"{(site.map toString).getD w.source} {w.id}@{w.revision}", level)
   for m in d.infrastructure.imports do
     if let some scope := m.scope? then
       if scope.isolation != .readCommitted then

@@ -203,9 +203,9 @@ def Decision := Shape.field "applied" flag (.field "outcome" text .nil)
 -- All successful paths out of a branch share the same named join. Labels
 -- depend on lexical edges and length-delimited branch IDs, never locations,
 -- elaborator name supplies, binder spellings or sibling traversal order.
-private abbrev Blocks (i : Shape) (r : EnumSchema) := Std.TreeMap String (Body i r)
+private abbrev Blocks (i : Shape) (r : EnumSchema) := Std.TreeMap String (Body i r × SourceMap)
 private abbrev Block (i : Shape) (r : EnumSchema) :=
-  String → StateM (Blocks i r) (String × Body i r)
+  String → StateM (Blocks i r) (String × Body i r × SourceMap)
 
 /-- A pure authoring program with request layout `i`, outcome schema `r`
 and symbolic intermediate value `α`. Use ordinary Lean `do` and `let ←`. -/
@@ -219,6 +219,13 @@ instance : Monad (Script i r) where
 
 namespace Script
 
+/-- Associate a syntax range with the first inline step of a script. Binding
+the next statement keeps its own range, including in specialized branches. -/
+def located (site : Span) (action : Script i r α) : Script i r α :=
+  ⟨fun k label => do
+    let (target, body, sites) ← action.lower k label
+    return (target, body, sites.locate site)⟩
+
 private def edge (block : Block i r) (label : String) :
     StateM (Blocks i r) Continuation := do
   let (target, body) ← block label
@@ -226,63 +233,67 @@ private def edge (block : Block i r) (label : String) :
   return { target }
 
 private def rejected (outcome : Case r) : Block i r :=
-  fun label => pure (label, .fail outcome)
+  fun label => pure (label, .fail outcome, .empty)
 
 /-- Terminate without committing an atomic attempt. The declared outcome
 remains observable by the caller. -/
 def abort (outcome : Case r) : Script i r α := ⟨fun _ => rejected outcome⟩
 
 private def finish (value : Case r) : Block i r :=
-  fun label => pure (label, .done value)
+  fun label => pure (label, .done value, .empty)
 
 -- Specialize a handler at each typed abort. The result case is known on
 -- this edge, so neither a closure nor a dynamic variable crosses the wire.
-private def handleAbort (handler : Case r → Script i r (Case r)) (label : String) :
-    Body i r → StateM (Blocks i r) (Body i r)
+private def handleAbort (handler : Case r → Script i r (Case r)) (label : String)
+    (sites : SourceMap) : Body i r → StateM (Blocks i r) (Body i r × SourceMap)
   | .fail reason => do
-    let (_, recovery) ← (handler reason).lower finish (label ++ "_handler")
-    return .rollback reason recovery
+    let (_, recovery, recoverySites) ← (handler reason).lower finish (label ++ "_handler")
+    return (.rollback reason recovery, .node sites.span? [recoverySites])
   | .perform task yes no => do
-    return .perform task (← handleAbort handler (label ++ "_yes") yes)
-      (← handleAbort handler (label ++ "_no") no)
+    let (a, left) ← handleAbort handler (label ++ "_yes") (sites.child 0) yes
+    let (b, right) ← handleAbort handler (label ++ "_no") (sites.child 1) no
+    return (.perform task a b, .node sites.span? [left, right])
   | .choice test yes no => do
-    return .choice test (← handleAbort handler (label ++ "_yes") yes)
-      (← handleAbort handler (label ++ "_no") no)
+    let (a, left) ← handleAbort handler (label ++ "_yes") (sites.child 0) yes
+    let (b, right) ← handleAbort handler (label ++ "_no") (sites.child 1) no
+    return (.choice test a b, .node sites.span? [left, right])
   | .matchText key pattern yes no => do
-    return .matchText key pattern (← handleAbort handler (label ++ "_yes") yes)
-      (← handleAbort handler (label ++ "_no") no)
-  | other => pure other
+    let (a, left) ← handleAbort handler (label ++ "_yes") (sites.child 0) yes
+    let (b, right) ← handleAbort handler (label ++ "_no") (sites.child 1) no
+    return (.matchText key pattern a b, .node sites.span? [left, right])
+  | other => pure (other, sites)
 
 /-- Commit on fallthrough, then continue. A handler runs outside the failed
 transaction and returns the workflow's terminal case. Faults bypass it. -/
 def transaction (level : IR.Isolation) (steps : Script i r Unit)
     (handler : Option (Case r → Script i r (Case r)) := none) : Script i r Unit :=
   ⟨fun k label => do
-    let (_, body) ← steps.lower (fun _ pos => pure (pos, .advance)) (label ++ "_body")
-    let body ← match handler with
-      | some f => handleAbort f label body
-      | none => pure body
-    let (_, next) ← k () (label ++ "_next")
-    return (label, .atomic level body next)⟩
+    let (_, body, bodySites) ← steps.lower (fun _ pos => pure (pos, .advance, .empty)) (label ++ "_body")
+    let (body, bodySites) ← match handler with
+      | some f => handleAbort f label bodySites body
+      | none => pure (body, bodySites)
+    let (_, next, nextSites) ← k () (label ++ "_next")
+    return (label, .atomic level body next, .node none [bodySites, nextSites])⟩
 
 /-- Register a correction only on normal fallthrough of a forward block.
 The remainder of the workflow is its lexical recovery boundary. -/
 def compensate (level : IR.Isolation) (forward : Script i r Unit)
     (undoLevel : IR.Isolation) (undo : Script i r Unit) : Script i r Unit :=
   ⟨fun k label => do
-    let fallthrough : Unit → Block i r := fun _ pos => pure (pos, .advance)
-    let (_, body) ← forward.lower fallthrough (label ++ "_body")
-    let (_, correction) ← undo.lower fallthrough (label ++ "_undo")
-    let (_, next) ← k () (label ++ "_next")
-    return (label, .saga level body undoLevel correction next)⟩
+    let fallthrough : Unit → Block i r := fun _ pos => pure (pos, .advance, .empty)
+    let (_, body, bodySites) ← forward.lower fallthrough (label ++ "_body")
+    let (_, correction, correctionSites) ← undo.lower fallthrough (label ++ "_undo")
+    let (_, next, nextSites) ← k () (label ++ "_next")
+    return (label, .saga level body undoLevel correction next, .node none [bodySites, correctionSites, nextSites])⟩
 
 /-- Materialize a complete program. Its final value is the successful result.
 The entry body stays inline, as in a handwritten workflow. -/
 def workflowOf {i : Schema} (id : String) (revision : Nat) (source : String)
     (program : Script i.shape r (Case r)) :
     Workflow i r :=
-  let ((_, body), blocks) := (program.lower finish "entry").run {}
-  {id, revision, source, body, continuations := blocks.toList
+  let ((_, body, sites), blocks) := (program.lower finish "entry").run {}
+  {id, revision, source, body, sites, continuations := blocks.toList.map fun (label, b, _) => (label, b)
+   continuationSites := blocks.map fun _ pair => pair.2
    durability := if body.hasSaga then .required else .optional}
 
 /-- Bind one observation. Its stable label comes from the control-flow edge,
@@ -291,16 +302,16 @@ def fetch (q : CatalogQuery db params row) (args : Expr i .nil (object params)) 
     Script i r (Rows i r db params row) :=
   ⟨fun k label => do
     let name := label ++ "_rows"
-    let (_, next) ← k ⟨name, q⟩ (label ++ "_next")
-    return (label, .fetch name q args next)⟩
+    let (_, next, nextSites) ← k ⟨name, q⟩ (label ++ "_next")
+    return (label, .fetch name q args next, .node none [nextSites])⟩
 
 -- Tasks and predicates share the same typed decline and abort branches.
 private def guardOr (branch : Body i r → Body i r → Body i r)
     (fallback : Script i r (Case r)) : Script i r Unit :=
   ⟨fun k label => do
-    let (_, next) ← k () (label ++ "_next")
-    let (_, recovery) ← fallback.lower finish (label ++ "_rejected")
-    return (label, branch next recovery)⟩
+    let (_, next, nextSites) ← k () (label ++ "_next")
+    let (_, recovery, recoverySites) ← fallback.lower finish (label ++ "_rejected")
+    return (label, branch next recovery, .node none [nextSites, recoverySites])⟩
 
 /-- Continue only when the named task group meets its join policy. -/
 def requireGroup (branches : List (Workflow.Branch i)) (limits : WorkLimits)
@@ -325,10 +336,10 @@ def requireChild (child : Workflow params out) (args : Expr i .nil (object param
     (_ : (child.atomicIsolation?.isNone && child.durability == .optional && child.recovery == .continueAttempt && child.finalizer.isNone) = true :=
       by decide) : Script i r Unit :=
   ⟨fun k label => do
-    let (_, next) ← k () (label ++ "_next")
+    let (_, next, _) ← k () (label ++ "_next")
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
     return (label, .invokeProcess (params := params) ⟨child.id, child.revision⟩ child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next)⟩
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) args accepted rejected next, .empty)⟩
 
 /-- The same nominal record contract belongs to every successful exit of a child. -/
 structure RecordResult where
@@ -345,11 +356,11 @@ private def RecordResult.layout (s : RecordResult) : Wire.Layout :=
 /-- Finish with an existing immutable result. No flattening or field selection is required. -/
 def returnRecord (s : RecordResult) (outcome : Case r) (value : ResultRef s.row) : Script i r α :=
   ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩
-    (some value.name) []))⟩
+    (some value.name) []), .empty)⟩
 
 /-- Construct a result from typed symbolic expressions in declaration order. -/
 def projectResult (s : RecordResult) (outcome : Case r) (args : List (String × PolicyValue)) : Script i r α :=
-  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩ none args))⟩
+  ⟨fun _ label => pure (label, .effect (.completeRecord ⟨s.contract, outcome.wire, s.layout⟩ none args), .empty)⟩
 
 /-- A pinned local workflow and its four exact terminal outcome identities. -/
 structure ChildProtocol (params : Schema) (out : EnumSchema) where
@@ -409,7 +420,7 @@ def invokeOwned (spec : ChildProtocol params out) (args : List (String × Comput
       {caseId := mapping.terminated, next := stop}]
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
     return (label, .ownedWork (params := params) child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction, .empty)⟩
 
 /-- A named set of arguments for a common, versioned branch definition. -/
 abbrev Branches := List (String × List (String × Computation))
@@ -427,7 +438,7 @@ private def forkWork (child : Workflow params out) (contract : IR.Ref) (jobs : B
       reply? := result.map RecordResult.layout } bad
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
     return (label, .ownedWork (params := params) child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction)⟩
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) instruction, .empty)⟩
 
 private def durableBranch (spec : ChildProtocol params out) : Bool :=
   spec.child.durability == .required && spec.child.recovery != .restartAttempt &&
@@ -481,7 +492,7 @@ def projectedFork (result : RecordResult) (branches : List ProjectedBranch)
       (fun i => (blocks i).map Prod.fst)
       (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) mode ms
       {caseId := "completed", next := {ok with output := some ⟨name, result.contract⟩},
-       reply? := some result.layout} bad)⟩
+       reply? := some result.layout} bad, .empty)⟩
 
 /-- Select one winner as a record. -/
 def raceRecord (spec : ChildProtocol params out) (result : RecordResult)
@@ -535,7 +546,7 @@ def forEachPartition (items : Collection row)
       capacity := capacity.map fun p => ⟨name, p.segments⟩ }
     let blocks := child.continuations.mergeSort (fun a b => a.1 ≤ b.1)
     return (label, .ownedWork (params := params) child.body
-      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) (.forEachPartition work yes no))⟩
+      (blocks.map Prod.fst) (fun i => (blocks[i.val]'(by simpa using i.isLt)).2) (.forEachPartition work yes no), .empty)⟩
 
 /-- Issue a request. Only acceptance supplies a receipt to the next statement. -/
 def issue (spec : Request) (refusal : Case r) (binding : Option String := none) : Script i r (Receipt spec.receipt) :=
@@ -546,7 +557,7 @@ def issue (spec : Request) (refusal : Case r) (binding : Option String := none) 
     return (label, .effect (.request spec.contract {} (some ⟨name, spec.receipt⟩)
       (some {scope := spec.scope}) [
         {caseId := spec.accepted, next := yes},
-        {caseId := spec.refused, next := no}]))⟩
+        {caseId := spec.refused, next := no}]), .empty)⟩
 
 /-- A successful request binds the declared reply on the accepted edge.
 The receipt remains in the recovery scope under its own nominal contract. -/
@@ -562,7 +573,7 @@ def requestRecord (spec : Request) (row : Shape) (refusal : Case r)
       (some {scope := spec.scope}) [
         {caseId := spec.accepted, reply? := some fields,
          next := {yes with output := some ⟨name, spec.contract⟩}},
-        {caseId := spec.refused, next := no}]))⟩
+        {caseId := spec.refused, next := no}]), .empty)⟩
 
 /-- A missing row or rejected command runs a separate terminal program.
 Only success continues with the next statement of the enclosing script. -/
@@ -574,13 +585,13 @@ def captureResult (name field : String) (action : Task i) (missing : Case r) :
     Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
-    return (label, .performInto action (some field) name next.target missing)⟩
+    return (label, .performInto action (some field) name next.target missing, .empty)⟩
 
 private def record (action : Task i) (missing : Case r) : Script i r (ResultRef row) :=
   ⟨fun k label => do
     let name := label ++ "_result"
     let next ← edge (k ⟨name⟩) (label ++ "_next")
-    return (label, .performInto action none name next.target missing)⟩
+    return (label, .performInto action none name next.target missing, .empty)⟩
 
 /-- Bind the complete declared query projection on presence. -/
 def readRecord (q : IR.PointRead root) (key : Path i text) (missing : Case r) :
@@ -605,17 +616,17 @@ def captureRead (name : String) (q : IR.PointRead root) (key : Path i text)
 /-- Branch on a typed value without an implicit terminal failure edge. -/
 def decideBound (test : IR.Expression BoundField .flag) : Script i r Bool :=
   ⟨fun k label => do
-    let (_, yes) ← k true (label ++ "_yes")
-    let (_, no) ← k false (label ++ "_no")
-    return (label, .boundChoice test yes no)⟩
+    let (_, yes, yesSites) ← k true (label ++ "_yes")
+    let (_, no, noSites) ← k false (label ++ "_no")
+    return (label, .boundChoice test yes no, .node none [yesSites, noSites])⟩
 
 /-- Specialize the continuation on the two recorded task decisions.
 An adapter error never selects the false branch. -/
 def taskPassed (task : Task i) : Script i r Bool :=
   ⟨fun k label => do
-    let (_, yes) ← k true (label ++ "_yes")
-    let (_, no) ← k false (label ++ "_no")
-    return (label, .perform task yes no)⟩
+    let (_, yes, yesSites) ← k true (label ++ "_yes")
+    let (_, no, noSites) ← k false (label ++ "_no")
+    return (label, .perform task yes no, .node none [yesSites, noSites])⟩
 
 /-- One named body with an explicit return to the same recurrence.
 A carried state enters the body once to initialize it. Each later repeat
@@ -629,9 +640,9 @@ def repeatAcrossActivation (policy : Recurrence) (exhausted stalled : Case r)
     let target := label ++ "_again"
     let decision : Body i r := .effect
       (.repeatAcrossActivation policy {target} completed limit stuck)
-    let (_, block) ← body.lower (fun _ pos => pure (pos, decision)) target
+    let (_, block) ← body.lower (fun _ pos => pure (pos, decision, .empty)) target
     modify (·.insert target block)
-    return (label, decision)⟩
+    return (label, decision, .empty)⟩
 
 /-- Limit finite expansion of a multi-step loop. -/
 def maxIterations : Nat := 16
@@ -644,12 +655,12 @@ private def iterations (more : σ → Expr i .nil flag) (body : σ → Script i 
     let test := more state
     -- Prune known stops before expanding another copy of the body.
     if let .lit false := test then return ← next state label
-    let (_, yes) ← match fuel with
-      | 0 => pure (label, Body.done exhausted)
+    let (_, yes, yesSites) ← match fuel with
+      | 0 => pure (label, Body.done exhausted, .empty)
       | n + 1 => (body state).lower (iterations more body exhausted next n) (label ++ "_step")
-    if let .lit true := test then return (label, yes)
-    let (_, no) ← next state (label ++ "_exit")
-    return (label, .choice test yes no)
+    if let .lit true := test then return (label, yes, yesSites)
+    let (_, no, noSites) ← next state (label ++ "_exit")
+    return (label, .choice test yes no, .node none [yesSites, noSites])
 
 /-- Test before every pass, including after the last allowed pass. A false
 guard yields the final state. A true guard without fuel exits immediately. -/
@@ -661,7 +672,9 @@ def iterateWhile (initial : σ) (more : σ → Expr i .nil flag) (maximum : Nat)
 /-- A create-if-absent participant checks the negative edge of its point
 read in the same transaction. Concurrent insertion can still force retry. -/
 def requireAbsent (q : IR.PointRead root) (key : Path i text) (reason : Case r) : Script i r Unit :=
-  guardOr (fun yes no => .perform (.read q key) no yes) (abort reason)
+  ⟨fun k label => do
+    let (_, next, sites) ← k () (label ++ "_next")
+    return (label, .perform (.read q key) (.fail reason) next, .node none [.empty, sites])⟩
 
 /-- End with the given outcome on absence or rejection. -/
 def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=
@@ -670,7 +683,7 @@ def requireTask (task : Task i) (otherwise : Case r) : Script i r Unit :=
 private def step (instruction : Continuation → IR.Process.Effect) : Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
-    return (label, .effect (instruction next))⟩
+    return (label, .effect (instruction next), .empty)⟩
 
 /-- Publish through the participant mailbox. No workflow input can
 supply a conversation address, ticket, emission identity or credentials. -/
@@ -678,7 +691,7 @@ def sendExchange (target sender receiver : Ref) (fields : Shape) (args : IR.Proc
     Script i r Unit :=
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
-    return (label, .sendExchange target sender receiver fields args next none)⟩
+    return (label, .sendExchange target sender receiver fields args next none, .empty)⟩
 
 /-- Atomically stage the outbound message and open a private wait. Only
 the exact next response binds a value. Other outcomes take the fallback. -/
@@ -688,7 +701,7 @@ def sendAwaiting (target sender receiver : Ref) (fields : Shape) (args : IR.Proc
     let name := label ++ "_reply"
     let next ← edge (k ⟨name⟩) (label ++ "_next")
     return (label, .sendExchange target sender receiver fields args
-      { next with output := some ⟨name, response⟩ } (some (response, peer, owner, row, missed)))⟩
+      { next with output := some ⟨name, response⟩ } (some (response, peer, owner, row, missed)), .empty)⟩
 
 /-- Record a durable cut before the next statement. -/
 def checkpoint : Script i r Unit := step .durableCut
@@ -703,13 +716,13 @@ def sleepUntil (due : Path i integer) (direct : due.directName.isSome := by rfl)
 private def attempts (task : Task i) (exhausted : Case r) (next : Block i r) :
     List { p : Path i integer // p.directName.isSome } → Block i r
   | [] => fun label => do
-    let (_, yes) ← next (label ++ "_ok")
-    return (label, .perform task yes (.done exhausted))
+    let (_, yes, yesSites) ← next (label ++ "_ok")
+    return (label, .perform task yes (.done exhausted), .node none [yesSites])
   | due :: rest => fun label => do
-    let (_, yes) ← next (label ++ "_ok")
+    let (_, yes, yesSites) ← next (label ++ "_ok")
     let retry ← edge (attempts task exhausted next rest) (label ++ "_retry")
     let timer := IR.Process.Effect.timer {fields := [due.val.directName.get due.property]} retry
-    return (label, .perform task yes (.effect timer))
+    return (label, .perform task yes (.effect timer), .node none [yesSites])
 
 /-- Limit the number of copies of a task and its success continuation. -/
 def maxTaskAttempts : Nat := 16
@@ -825,7 +838,7 @@ def compensateGroups (name : String) (levels : List ScopedGroup)
     return (label, .scopedWork (n := levels.length) (fun i => levels[i].group)
       (fun i => levels[i].params) (fun i => levels[i].out) (fun i => levels[i].child.body)
       (fun i => (blocks i).map Prod.fst)
-      (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) name ok no review guardEdge)⟩
+      (fun i j => ((blocks i)[j.val]'(by simpa using j.isLt)).2) name ok no review guardEdge, .empty)⟩
 
 /-- A shared request declaration pins its payload and complete response family. -/
 structure Protocol where
@@ -889,7 +902,7 @@ def exchange (spec : Protocol) (destination : Option (Path i text))
              next := {next with output}} : Outcome)
     let fields := (((Wire.nestedFields spec.row).run {}).toOption.get spec.valid).1
     let target := destination.map fun p => ({fields := p.segments} : ValuePath)
-    return (label, .effect (.exchange spec.contract target fields args ms expired outcomes))⟩
+    return (label, .effect (.exchange spec.contract target fields args ms expired outcomes), .empty)⟩
 
 /-- Only the winning branch receives this handle. The linker checks linear use. -/
 structure ReplyTo (responses : List ReplyCase) where
@@ -942,7 +955,7 @@ def awaitMatch (policy : AwaitPolicy) (choices : List (Alternative i r α)) : Sc
       let (source, run) := choice.build (branch ++ "_signal")
       let next ← edge (run.lower k) branch
       pure ({id := choice.id, priority := choice.priority, source, next} : Clause)
-    return (label, .effect (.awaitMatch clauses policy))⟩
+    return (label, .effect (.awaitMatch clauses policy), .empty)⟩
 
 /-- Select a notice or an absolute deadline. Notice wins an equal-time tie.
 The retention period is in milliseconds. Time comes from the adapter. -/
@@ -956,7 +969,7 @@ private def waitWithGuard (signal : Ref) (due : Path i integer) (retentionMs : N
         source := .interaction signal ⟨label ++ "_notice", signal⟩ none guard },
       { id := "deadline", priority := 1, next := no,
         source := .timer {fields := [due.directName.get direct]} }
-    ] {retentionMs}))⟩
+    ] {retentionMs}), .empty)⟩
 
 /-- Await a correlated signal with an explicit timeout edge. -/
 def waitFor (signal : Ref) (due : Path i integer) (retentionMs : Nat) (timeout : Case r)
@@ -976,40 +989,40 @@ def parallelAll (branches : List (String × Script i r Unit)) : Script i r Unit 
   ⟨fun k label => do
     let next ← edge (k ()) (label ++ "_next")
     let joinId := label ++ "_join"
-    let arrive : Unit → Block i r := fun _ _ => pure (joinId, .effect (.join {} next))
+    let arrive : Unit → Block i r := fun _ _ => pure (joinId, .effect (.join {} next), .empty)
     let mut entries := []
     for (name, branch) in branches do
       let entry ← edge (branch.lower arrive) (label ++ s!"_b{name.length}_{name}")
       entries := {id := name, entry : ScheduledBranch} :: entries
     let n := branches.length
-    return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId))⟩
+    return (label, .effect (.fork entries.reverse ⟨n, n, n, 1, []⟩ joinId), .empty)⟩
 
 end Script
 
 /-- Exit on an empty observation. This guard neither visits rows nor issues another read. -/
 def Rows.requireNonempty (rows : Rows i r db params row) (empty : Case r) : Script i r Unit :=
   ⟨fun k label => do
-    let (_, next) ← k () (label ++ "_next")
-    return (label, .nonempty rows.name rows.query empty next)⟩
+    let (_, next, nextSites) ← k () (label ++ "_next")
+    return (label, .nonempty rows.name rows.query empty next, .node none [nextSites])⟩
 
 /-- Iterate a captured result once per occurrence. The empty case does no work.
 A terminal outcome stops further admission after the current batch drains. -/
 def Rows.iterate (rows : Rows i r db params row) (policy : Iteration (Path row text))
     (action : Item i row → Script (Focus i row) r Unit) : Script i r Unit :=
   ⟨fun k label => do
-    let ((_, body), _) := ((action ⟨⟩).lower
-      (fun _ position => pure (position, .advance)) (label ++ "_item")).run {}
-    let (_, next) ← k () (label ++ "_next")
-    return (label, .forEach rows.name rows.query policy body next)⟩
+    let ((_, body, bodySites), _) := ((action ⟨⟩).lower
+      (fun _ position => pure (position, .advance, .empty)) (label ++ "_item")).run {}
+    let (_, next, nextSites) ← k () (label ++ "_next")
+    return (label, .forEach rows.name rows.query policy body next, .node none [bodySites, nextSites])⟩
 
 /-- Introduce a typed singleton for the remaining statements. Only the success
 branch has a row. Its terminal outcome completes the enclosing workflow. -/
 def Rows.requireOne (rows : Rows i r db params row) (empty multiple : Script i r (Case r))
     (rest : Item i row → Script (Focus i row) r (Case r)) : Script i r (Case r) :=
   ⟨fun _ label => do
-    let ((_, next), _) := ((rest ⟨⟩).lower Script.finish (label ++ "_one")).run {}
-    let (_, onEmpty) ← empty.lower Script.finish (label ++ "_empty")
-    let (_, onMany) ← multiple.lower Script.finish (label ++ "_many")
-    return (label, .one rows.name rows.query onEmpty onMany next)⟩
+    let ((_, next, nextSites), _) := ((rest ⟨⟩).lower Script.finish (label ++ "_one")).run {}
+    let (_, onEmpty, onEmptySites) ← empty.lower Script.finish (label ++ "_empty")
+    let (_, onMany, onManySites) ← multiple.lower Script.finish (label ++ "_many")
+    return (label, .one rows.name rows.query onEmpty onMany next, .node none [onEmptySites, onManySites, nextSites])⟩
 
 end Cohesive.Portable.Workflow
