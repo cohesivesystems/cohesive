@@ -2,7 +2,9 @@
 
 [Prototype #700](https://github.com/cohesivesystems/cohesive/issues/700) builds
 on the Lean semantics from #687. Start with the [examples](../lean/Examples/README.md)
-or [model roadmap](../lean/ROADMAP.md). The generic Rust host runs without .NET,
+or [architecture](../docs/architecture/lean-rust.md). The [C# parity matrix](../lean/PARITY.md)
+records target-specific limits and the [roadmap](../lean/ROADMAP.md) describes
+the next checks. The generic Rust host runs without .NET,
 Azure or application-specific Rust code. The [standalone G0 example](examples/fulfillment/)
 uses Lean-defined imports, HTTP routes and PostgreSQL process-step receipts.
 See the [Rust engineering notes](QUALITY.md) for build profiles, command

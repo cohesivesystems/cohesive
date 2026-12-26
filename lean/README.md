@@ -1,8 +1,9 @@
 # Cohesive Lean SDK
 
 Start with the [runnable examples](Examples/README.md) and
-[Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
-tracks which semantics reach the runtime. The [C# parity matrix](PARITY.md)
+[Rust host guide](../rust/README.md). The [architecture](../docs/architecture/lean-rust.md)
+explains the decisions behind the SDK. The [roadmap](ROADMAP.md) sets out
+the next checks. The [C# parity matrix](PARITY.md)
 links each capability to its implementation, evidence and remaining gaps.
 The [interaction graph](design/Interactions.md)
 shows which computations a linked application uses and the typed inputs and

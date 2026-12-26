@@ -32,6 +32,7 @@ expectations.
 | What is the economic and adoption case for adding a semantic layer? | [Why use Cohesive blocks?](WHY_COHESIVE.md) | Adoption decision guide |
 | What counts as canonical semantics, and what is only a producer or interpretation? | [Semantic model](concepts/semantic-model.md) | Normative conceptual contract |
 | How do the Cohesive languages divide responsibility and compose? | [Language family](architecture/language-family.md) | Architectural ownership map |
+| How does a Lean rule reach the Rust runtime? | [Architecture and design decisions](architecture/lean-rust.md) | [C# parity](../lean/PARITY.md) and [development roadmap](../lean/ROADMAP.md) |
 | How should implementation quality be judged when desirable properties conflict? | [Code quality and optimization](quality/code-quality.md) | Normative decision model |
 | How should package READMEs, internals, examples, and website projections stay aligned? | [Package documentation](package-documentation.md) | Authoring and synchronization convention |
 | What does the architecture look like in complete application scenarios? | [Golden verticals](use-cases/golden-verticals.md) | End-to-end examples and intended evidence |
