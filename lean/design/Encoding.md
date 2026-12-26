@@ -670,7 +670,7 @@ preview restores the original snapshot. Rejections have no writes or events.
 The [Wasm ABI](../../rust/src/wasm.rs) adds instance-local ownership and
 disposal. No resident preview can commit to the repository.
 
-#### Workflow and process projection#### Workflow and process projection
+#### Workflow and process projection
 
 [Workflow projection](../Cohesive/Portable/WorkflowJson.lean) writes a
 `Flow Next` layer after projecting its children. Rust ties those recursive

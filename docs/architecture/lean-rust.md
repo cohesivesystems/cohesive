@@ -34,7 +34,8 @@ Consider a draft order for two units with five units available and no reservatio
    operation that skips reservation.
 2. **Choose a realization.** The [deployment](../../lean/Examples/BenchmarkDeployment.lean)
    combines the application with [infrastructure](../../lean/Examples/Shared/LocalInfra.lean).
-   An editor can run `#eval IO.ofExcept deployment.checkLinks` to catch a missing
+   In a Lean module that imports `Examples.BenchmarkDeployment`, run
+   `#eval IO.ofExcept Benchmark.deployment.checkLinks` to catch a missing
    query source or an invalid workflow scope before solver or database work.
    [Verified export](../../lean/Cohesive/Deployment.lean) is a separate gate.
 3. **Admit the artifact.** The host checks the [frame](../../rust/src/plan/frame.rs)

@@ -25,10 +25,10 @@ recorded below. Unlisted combinations have no qualification claim here.
 
 ## Qualification records
 
-| Scope | Revisions and provider | Independent observation and limit |
-| --- | --- | --- |
-| Standalone G0 development | SDK `0a50552d`, eval base `05c55f331`, PostgreSQL 17.10, Linux arm64 Lean build, native Rust service | The [evaluation report](https://github.com/cohesivesystems/cohesive-evals/pull/539) records 52 public observations and seven isolation controls. [Pinned reproduction](https://github.com/cohesivesystems/cohesive-evals/blob/27504287ca523bb86790ae840b900200f456084d/benchmarks/lean-rust/g0/qualify.py) exercises an external edit and restart. Stock survived while the host-local polling receipt returned 404. This leaves durable polling, distribution and scoring open. |
-| Historical task probes | [SDK `17dd0484`](https://github.com/cohesivesystems/cohesive/commit/17dd04848f29494ea264629792417e5f7957ff02), evals `05c55f331`, PostgreSQL with MongoDB for materialized search | The [six-probe record](https://github.com/cohesivesystems/cohesive-evals/blob/05c55f331eb9d1a0821be92fbb648a042b161fd4/benchmarks/lean-rust/report.json) covers cancellation, history, dispatch and search. The [reproduction guide](https://github.com/cohesivesystems/cohesive-evals/blob/05c55f331eb9d1a0821be92fbb648a042b161fd4/benchmarks/lean-rust/README.md) identifies separate builds. These are historical reference runs, with no assertion of a single application trajectory or a result on current main. |
+| Scope | SDK | Evals base | Provider and profile | Independent observation and limit |
+| --- | --- | --- | --- | --- |
+| Standalone G0 development | [`0a50552d`](https://github.com/cohesivesystems/cohesive/commit/0a50552db84a353109c9af1c74f34d54c97faafa) | [`05c55f331`](https://github.com/cohesivesystems/cohesive-evals/commit/05c55f331eb9d1a0821be92fbb648a042b161fd4) | PostgreSQL 17.10, Linux arm64 Lean build, native Rust service | The [evaluation report](https://github.com/cohesivesystems/cohesive-evals/pull/539) records 52 public observations and seven isolation controls. [Pinned reproduction](https://github.com/cohesivesystems/cohesive-evals/blob/27504287ca523bb86790ae840b900200f456084d/benchmarks/lean-rust/g0/qualify.py) exercises an external edit and restart. Stock survived while the host-local polling receipt returned 404. This leaves durable polling, distribution and scoring open. |
+| Historical task probes | [`17dd0484`](https://github.com/cohesivesystems/cohesive/commit/17dd04848f29494ea264629792417e5f7957ff02) | [`05c55f331`](https://github.com/cohesivesystems/cohesive-evals/commit/05c55f331eb9d1a0821be92fbb648a042b161fd4) | PostgreSQL with MongoDB for materialized search | The [six-probe record](https://github.com/cohesivesystems/cohesive-evals/blob/05c55f331eb9d1a0821be92fbb648a042b161fd4/benchmarks/lean-rust/report.json) covers cancellation, history, dispatch and search. The [reproduction guide](https://github.com/cohesivesystems/cohesive-evals/blob/05c55f331eb9d1a0821be92fbb648a042b161fd4/benchmarks/lean-rust/README.md) identifies separate builds. These are historical reference runs, with no assertion of a single application trajectory or a result on current main. |
 
 The evals harness supplies expectations independently of the SDK implementation.
 Neither record proves preservation of general C# semantics. Compare the
@@ -91,7 +91,7 @@ commit boundary and retries delivery. There is no distributed atomic commit.
 | Simulation | Unsupported | Scenario engine | [Scenarios](../src/Cohesive.Simulation/README.md) | — | — | — | Compare seeded generation and replay of the same scenario. |
 | AI and numerics | Study | Exact integer graph | [Models](../src/Cohesive.AI/README.md) | [Study](design/Inference.lean) | — | [Batch proof](design/Inference.lean) | Exact integer batching only. Training, floating point and target kernels remain unqualified. |
 | Semantic inspection | Unsupported | Cross-language workspace | [Workspace](../src/Cohesive.Semantics/SemanticWorkspace.cs) | — | — | — | Compare inspection, provenance and revision differences from a frozen workspace. |
-| Authoring and codecs | Implemented | Lean to Rust wire types | [Analyzer](../src/Cohesive.Analyzers/LoweringOutputConstructionAnalyzer.cs) | [Generator](Codegen/Codecs.lean) | [Wire](../rust/src/plan/codec.rs) | [Vectors](Tests/ApplicationCodecs.lean) | Compare generated wire declarations and reject drift. Roslyn-specific checks require separate Lean diagnostics. |
+| Authoring and codecs | Implemented | Lean to Rust wire types | [Analyzer](../src/Cohesive.Analyzers/LoweringOutputConstructionAnalyzer.cs) | [Generator](Codegen/Codecs.lean) | [Wire](../rust/src/plan/codec.rs) | [Vectors](Tests/ApplicationCodecs.lean), [Workflow projection](design/Encoding.md#workflow-and-process-projection) | Compare generated wire declarations and reject drift. Roslyn-specific checks require separate Lean diagnostics. |
 | Configuration | Unsupported | Scoped configuration profiles | [Options](../src/Cohesive.Configuration/ConfigurationParameterParser.cs) | — | — | — | Compare precedence, defaults and provenance of scoped overrides. |
 | CLI and SDK | Partial | Native build and packaging | [CLI](../src/Cohesive.Cli/CliApplication.cs), [SDK](../src/Cohesive.Sdk.Cli/ProjectCheck.cs) | [Export](Cohesive/Portable/Export.lean) | [CLI](../rust/src/bin/cohesive.rs) | [Packaging](../rust/package.sh), [Statement spans](Examples/Proofs/WorkflowDiagnostics.lean) | Check the standalone build and artifact packaging. Full SDK discovery and project diagnostics remain open. |
 | Hosting and samples | Implemented | G0 on PostgreSQL | [Host](../src/Cohesive.Host/README.md) | [G0](Examples/Benchmark.lean) | [Service](../rust/src/bin/cohesive-runtime.rs) | [Crash](../rust/examples/fulfillment/recovery.py) | Test host-local and durable admission separately. A public G0 pass cannot qualify the full eval graph. |
@@ -108,10 +108,17 @@ link. Keep earlier results pinned. Refresh the source review revision only
 after auditing the full table.
 
 From the repository root, run `python3 -B lean/Tests/Parity.py`. It checks
-status and layer consistency, source and evidence links, top-level C# project families under `src/Cohesive*` (excluding test,
-fixture and benchmark projects), canonical process nodes and listed PostgreSQL
-recovery cases. Nested adapters are compared by scenario. The check cannot
-establish runtime equivalence or exhaustively discover adapter capabilities.
+the status vocabulary, linked layers, local files and plain Markdown heading
+anchors in the coverage table. It checks the structure of qualification records
+and the spelling of revision pins offline. It also compares top-level C# project
+families under `src/Cohesive*` (excluding test, fixture and benchmark projects),
+canonical process nodes and listed PostgreSQL recovery cases. Nested adapters
+are compared by scenario.
+
+Reviewers decide between Implemented and Partial, Reference and Study, or
+Proposed and Unsupported. Each pair has the same implementation links.
+Review the legend, follow the pinned evidence and check the stated limits.
+The script cannot validate prose, fetch remote results or establish equivalence.
 
 To compare the C# and Lean activation interpreters directly, run the following
 from the repository root with .NET 10 and Z3 installed.

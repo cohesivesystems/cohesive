@@ -46,6 +46,19 @@ def project_family(name):
     return ".".join(name.split(".")[:2])
 
 
+def check_qualifications(document):
+    """Check record shape and revision links without contacting GitHub or inferring results."""
+    records = rows(document, "| Scope | SDK | Evals base | Provider and profile | Independent observation and limit |", 5)
+    for scope, (sdk, evals, profile, result) in records.items():
+        for repo, pin in (("cohesive", sdk), ("cohesive-evals", evals)):
+            match = re.fullmatch(
+                rf"\[`([0-9a-f]{{7,40}})`\]\(https://github\.com/cohesivesystems/{repo}/commit/([0-9a-f]{{40}})\)", pin)
+            require(match and match[2].startswith(match[1]), f"Invalid {repo} revision for {scope}")
+        require(profile != "—", f"Missing provider and profile for {scope}")
+        require(re.search(r"\[[^]]+\]\(https://[^ )]+\)", result), f"Missing evidence link for {scope}")
+    print(f"Checked {len(records)} qualification records.")
+
+
 def check_matrix(document=LEAN / "PARITY.md"):
     """Check declared layers, local evidence paths and coverage of C# project families."""
     table = rows(document, "| Capability | Status | Profile | C# reference | Lean | Rust | Evidence | Boundary or next check |", 8)
@@ -60,6 +73,7 @@ def check_matrix(document=LEAN / "PARITY.md"):
         "Unsupported": (False, False),
     }
     same("Parity statuses", layers, rows(document, "| Status | Meaning |", 2))
+    check_qualifications(document)
     projects = {project_family(path.stem) for path in (ROOT / "src").glob("Cohesive*/*.csproj")
                 if not path.stem.endswith((".Tests", ".TestFixtures", ".Benchmarks"))}
     references = set()
@@ -76,8 +90,14 @@ def check_matrix(document=LEAN / "PARITY.md"):
             for item in cell.split(", "):
                 link = re.fullmatch(r"\[[^]]+\]\(([^)]+)\)", item)
                 require(link, f"Expected a source link for {key}, got {item}")
-                path = (document.parent / link[1]).resolve()
+                name, fragment, anchor = link[1].partition("#")
+                path = (document.parent / name).resolve()
                 require(path.is_relative_to(base) and path.is_file(), f"Invalid link for {key}: {path}")
+                if fragment:
+                    # Limit section links to plain headings with unambiguous slugs.
+                    headings = re.findall(r"^#{1,6} ([A-Za-z0-9 -]+)$", path.read_text(), re.M)
+                    require(path.suffix == ".md" and anchor in {h.lower().replace(" ", "-") for h in headings},
+                            f"Invalid heading for {key}: {link[1]}")
                 if base == ROOT / "src":
                     project = path.relative_to(base).parts[0]
                     if project.startswith("Cohesive"):
