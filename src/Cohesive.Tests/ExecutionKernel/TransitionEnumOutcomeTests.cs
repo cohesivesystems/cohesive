@@ -29,6 +29,19 @@ public static partial class ComparedOutcome
 }
 
 [GenerateProcessDefinition(nameof(Run))]
+public static partial class LocalCastOutcome
+{
+    static async ProcessTask<SubmissionStatus> Run(ProcessContext process, SubmissionStatus? status)
+    {
+        const SubmissionStatus archived = (SubmissionStatus)1;
+        SubmissionStatus? match = (SubmissionStatus)1;
+        if (status == match)
+            return archived;
+        return SubmissionStatus.Submitted;
+    }
+}
+
+[GenerateProcessDefinition(nameof(Run))]
 public static partial class SwitchedOutcome
 {
     static async ProcessTask<string> Run(ProcessContext process, SubmissionStatus status)
@@ -116,6 +129,17 @@ public sealed partial class ProcessComputationAuthoringTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void EnumOutcome_NullableLocalComparisonAndReusedCast(bool accepted)
+    {
+        var value = Direct(Aliased(Submissions()), accepted);
+        var generated = LocalCastOutcome.Define(Metadata());
+        Assert.True(generated.IsValid, Format(generated.Validation));
+        CheckProcess(Assert.IsType<CompiledProcessPlan>(generated.Compile(new ProcessDefinitionValidationContext()).Plan), value);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void EnumOutcome_Plain(bool accepted)
     {
         var value = Direct(Plain(Submissions()), accepted);
@@ -159,6 +183,30 @@ public sealed partial class ProcessComputationAuthoringTests
     {
         Assert.Throws<System.Text.Json.JsonException>(() =>
             TransitionDecision.DecodeOutcome<PlainStatus>(ObservationValue.FromObject(1)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EnumOutcome_PreparedReadersEnforceBareAndNullableWireNames(bool serviceProfile)
+    {
+        // A service can accept numeric and case-insensitive JSON for other result types.
+        // Top-level enum contracts must still match the offline and transaction decoders.
+        var json = new System.Text.Json.JsonSerializerOptions();
+        json.Converters.Add(new JsonStringEnumConverter());
+        json.MakeReadOnly(populateMissingResolver: true);
+        var encoding = serviceProfile ? ObservationBytesJsonEncoding.Base64String : ObservationBytesJsonEncoding.Throw;
+        var plain = TransitionDecision.PrepareOutcome<PlainStatus>(serviceProfile ? json : null, encoding);
+        var alias = TransitionDecision.PrepareOutcome<SubmissionStatus?>(serviceProfile ? json : null, encoding);
+        Assert.Equal(PlainStatus.Archived, plain(ObservationValue.FromString("Archived")));
+        Assert.Equal(SubmissionStatus.Archived, alias(ObservationValue.FromString("OrderArchived")));
+        Assert.Throws<System.Text.Json.JsonException>(() => alias(ObservationValue.FromString("Archived")));
+        foreach (var invalid in new[] { ObservationValue.FromObject(1), ObservationValue.FromString("1"),
+                     ObservationValue.FromString("archived"), ObservationValue.FromString("orderarchived") })
+        {
+            Assert.Throws<System.Text.Json.JsonException>(() => plain(invalid));
+            Assert.Throws<System.Text.Json.JsonException>(() => alias(invalid));
+        }
     }
 
     static Transition<Submission, Submit, PlainStatus> Invalid(DomainEntity<Submission> entity) =>

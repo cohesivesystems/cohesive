@@ -253,8 +253,16 @@ For example, with `JsonStringEnumConverter<SubmissionStatus>` and
 `[JsonStringEnumMemberName("OrderArchived")] Archived`, both
 `status == SubmissionStatus.Archived` and `case SubmissionStatus.Archived:`
 match the wire string `OrderArchived`. An enum without a converter uses its
-declared member names. Use unique declared values and wire names. Custom
-converters cannot supply a statically known enum catalog.
+declared member names.
+
+The same rule applies to constant casts, including ones stored in locals or
+compared with nullable inputs. If `Archived = 1`, then `var archived = (SubmissionStatus)1;`
+and `status == archived` compare against `OrderArchived` even when `status` has
+type `SubmissionStatus?`. An explicit conversion back to an integer stays numeric.
+The generator diagnoses undeclared enum constants, duplicate underlying values
+and duplicate effective wire names when it emits an enum constant. Custom
+converters cannot supply a statically known enum catalog. Regenerate existing
+process definitions to pick up corrected constants.
 
 ### When to use `process.Unreachable<T>()`
 

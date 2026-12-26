@@ -1,5 +1,6 @@
 using Cohesive.Transitions.Machines;
 using System.Collections.Immutable;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Cohesive.Execution;
 using Cohesive.Model.Serialization;
@@ -510,10 +511,32 @@ public sealed class TransitionDecision
     // Keep the existing serializer and caller's binary policy for other results.
     internal static T? DecodeOutcome<T>(ObservationValue value,
         ObservationBytesJsonEncoding bytesEncoding = ObservationBytesJsonEncoding.Throw) =>
-        value.Deserialize<T>(typeof(T).IsEnum || Nullable.GetUnderlyingType(typeof(T))?.IsEnum == true
-            ? EnumOptions : null, bytesEncoding);
+        value.Deserialize<T>(EnumOutcomeJson<T>(), bytesEncoding);
 
-    static readonly System.Text.Json.JsonSerializerOptions EnumOptions = StrictDocumentJson.CreateOptions();
+    internal static JsonSerializerOptions? EnumOutcomeJson<T>() =>
+        (Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T)).IsEnum ? EnumOptions : null;
+
+    // Select the reader once at endpoint registration. Preserve prepared projections
+    // and the adapter's own JSON profile for non-enum responses.
+    internal static Func<ObservationValue, T?> PrepareOutcome<T>(
+        JsonSerializerOptions? options = null,
+        ObservationBytesJsonEncoding bytesEncoding = ObservationBytesJsonEncoding.Throw)
+    {
+        if (EnumOutcomeJson<T>() is not null)
+            return value => DecodeOutcome<T>(value, bytesEncoding);
+        return options is null && bytesEncoding == ObservationBytesJsonEncoding.Throw
+            ? ObservationMaterializer.PrepareJsonValue<T>()
+            : ObservationMaterializer.PrepareJsonValue<T>(options ?? JsonSerializerOptions.Default, bytesEncoding);
+    }
+
+    static readonly JsonSerializerOptions EnumOptions = CreateEnumOptions();
+
+    static JsonSerializerOptions CreateEnumOptions()
+    {
+        var options = StrictDocumentJson.CreateOptions();
+        options.MakeReadOnly(populateMissingResolver: true);
+        return options;
+    }
 
     /// <summary>Committable algebraic sparse patch; empty for rejected, conflicting, or invalid decisions.</summary>
     public ImmutableArray<TransitionExecutedPatch> Patch { get; }

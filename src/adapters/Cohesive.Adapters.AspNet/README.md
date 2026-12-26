@@ -294,7 +294,12 @@ transition mapping.
 
 The CLR types must match the referenced Transition contracts. The caller sends the opaque reviewed token
 in `X-Expected-Concurrency-Token` and receives the next token in the same response header. The response
-body is the Transition outcome. Routes retain standard API metadata and native ASP.NET authorization
+body is the Transition outcome. A top-level enum or nullable enum result uses the exact serialized
+name. For example, a bare `Archived = 1` is returned as `"Archived"`. With a standard string enum
+converter and `[JsonStringEnumMemberName("OrderArchived")]`, the response is `"OrderArchived"`.
+Clients that previously received a number for a bare enum should read the string.
+
+Routes retain standard API metadata and native ASP.NET authorization
 policy associations, while direct and HTTP calls both pass the runtime's mandatory authority binding.
 Repository factories are not resolved during mapping. This initial profile supports existing subjects
 without emissions; see [its guarantees and qualification](../../../docs/decisions/declarative-service-runtime.md).
@@ -435,6 +440,10 @@ handles are checked at registration for entity, operation kind, request and prim
 handles must reference the exact authored revision/fingerprint and declare the typed Conflict result.
 Combined transition authoring adds that result declaration automatically. Only admission/domain rejection
 reaches OnRejected; unexpected execution failures are not converted into domain rejection.
+
+For top-level enum outcomes, both callbacks receive the CLR value decoded from its exact wire
+name. Numeric tokens and alternate casing fail decoding. The callbacks still choose their own
+response bodies and status codes.
 
 The current convenience surface covers bodyless create/get commands and route-derived transition inputs,
 with an explicit fixed point-read partition and conventional `id` route key. It does not infer authentication

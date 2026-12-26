@@ -2,6 +2,7 @@ using Cohesive.Api;
 using Cohesive.Model;
 using Cohesive.Storage;
 using Cohesive.Transitions.Authoring;
+using Cohesive.Transitions.Execution;
 using Cohesive.Transitions.IR;
 using Cohesive.Transitions.Model;
 using Microsoft.AspNetCore.Http;
@@ -408,7 +409,7 @@ public sealed class TypedEntityTransitionBinding<TEntity, TInput, TOutcome> wher
         var compilation = transition.Compile();
         if (!compilation.IsSuccessful)
             throw new TransitionApiPreparationException(resolved.Name, compilation);
-        var materialize = ObservationMaterializer.PrepareJsonValue<TOutcome>();
+        var materialize = TransitionDecision.PrepareOutcome<TOutcome>();
         var binding = EntityApiOperationBinding.Transition(resolved!, compilation.Plan!,
             input,
             (context, snapshot) =>

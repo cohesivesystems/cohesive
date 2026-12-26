@@ -231,6 +231,39 @@ public sealed class TypedEntityApiBindingsTests
         Assert.False(definition.Input.IsSatisfiedByConstant(Cohesive.Model.ObservationValue.Null));
     }
 
+    public enum BareOutcome { Submitted, Archived }
+
+    [Fact]
+    public async Task EnumOutcome_TypedHttpHandlesAppliedAndRejectedBareEnums()
+    {
+        var submit = TransitionAuthoring.Create<Order, BareOutcome>(Entity.Shape, new("typed/bare"), new("1"),
+            transition => transition.Requires(order => order.Status == "Draft", _ => BareOutcome.Archived)
+                .Set(order => order.Status, "Submitted").Return(BareOutcome.Submitted));
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddRequestOperationContext();
+        await using var app = builder.Build();
+        app.UseRequestOperationContext();
+        var repository = new InMemoryEntityOutboxRepository(Entity, partitionKeyFieldName: "Partition");
+        app.MapEntityApi<Order>(Entity, repository, "local", bindings => bindings
+            .Create("Create", "/orders", EntityCreationPolicy.IfAbsent, partition => new Order("one", partition, "Draft"),
+                state => state.Id, state => TypedResults.Created("/orders/one", state))
+            .Transition("Submit", "/orders/{id}/submit", submit)
+            .OnApplied((_, outcome) => TypedResults.Ok(new Outcome(outcome.ToString())))
+            .OnRejected(outcome => TypedResults.Conflict(new Outcome(outcome.ToString()))));
+        app.Urls.Add("http://127.0.0.1:0");
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var created = await client.PostAsync("/orders", null);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        using var applied = await client.PostAsync("/orders/one/submit", null);
+        Assert.Equal(HttpStatusCode.OK, applied.StatusCode);
+        Assert.Equal(new Outcome("Submitted"), await applied.Content.ReadFromJsonAsync<Outcome>());
+        using var rejected = await client.PostAsync("/orders/one/submit", null);
+        Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+        Assert.Equal(new Outcome("Archived"), await rejected.Content.ReadFromJsonAsync<Outcome>());
+        await app.StopAsync();
+    }
+
     [Fact]
     public async Task No_input_transition_and_prepared_rejection_mapping_execute_over_http()
     {
