@@ -131,6 +131,11 @@ public sealed class PostgresLocalTransaction
 /// <summary>Typed decision and projected state, provisional until the enclosing callback commits.</summary>
 public sealed record PostgresTransitionResult<TEntity, TOutcome>(TEntity State, TOutcome Outcome, TransitionDecisionKind Kind);
 
+/// <summary>Exact row addressed by a prepared local transition. The caller authorizes the partition.</summary>
+/// <param name="Partition">Trusted partition key for the mapped row.</param>
+/// <param name="Id">Entity identity within that partition.</param>
+public readonly record struct PostgresRowAddress(string Partition, EntityId Id);
+
 /// <summary>Executes the compiled transition against the latest mapped row under a PostgreSQL row lock.</summary>
 public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEntity : notnull
 {
@@ -141,8 +146,30 @@ public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEn
         CompiledTransitionPlan plan)
     { this.registration = registration; this.repository = repository; this.plan = plan; }
 
+    /// <summary>Apply a change to a typed row address inside the caller's transaction.</summary>
+    /// <param name="scope">Active transaction from the same registration.</param>
+    /// <param name="context">Operation context for this invocation.</param>
+    /// <param name="address">Authorized partition and typed entity ID. Only this exact pair is looked up.</param>
+    /// <param name="input">Transition argument.</param>
+    /// <param name="invocation">Identity of this transition attempt.</param>
+    /// <returns>The provisional decision and state, or null when the addressed row is absent.</returns>
+    /// <exception cref="ArgumentNullException">The scope or context is null.</exception>
+    /// <exception cref="ArgumentException">An address component is blank or the registration differs.</exception>
+    /// <exception cref="InvalidOperationException">The transaction has ended.</exception>
+    public Task<PostgresTransitionResult<TEntity, TOutcome>?> ApplyAsync(PostgresLocalTransaction scope,
+        OperationContext context, PostgresRowAddress address, TInput input, ActivationId invocation) =>
+        ApplyAsync(scope, context, partition: address.Partition, id: address.Id.Value, input, invocation);
+
     /// <summary>Lock a scoped row, decide with the canonical interpreter and persist an applied change.
-    /// Returns null when the row is absent. Rejections preserve the row and its observation version.</summary>
+    /// Returns null when the row is absent. Rejections preserve the row and its observation version.
+    /// Name both string arguments or use <see cref="PostgresRowAddress"/> to distinguish the keys.</summary>
+    /// <param name="scope">Active transaction from the same registration.</param>
+    /// <param name="context">Operation context for this invocation.</param>
+    /// <param name="partition">Trusted partition key, first in the string pair.</param>
+    /// <param name="id">Entity ID within that partition, second in the string pair.</param>
+    /// <param name="input">Transition argument.</param>
+    /// <param name="invocation">Identity of this transition attempt.</param>
+    /// <returns>The provisional decision and state, or null when the addressed row is absent.</returns>
     public Task<PostgresTransitionResult<TEntity, TOutcome>?> ApplyAsync(PostgresLocalTransaction scope,
         OperationContext context, string partition, string id, TInput input, ActivationId invocation) =>
         ApplyIfCurrentAsync(scope, context, partition, id, input, invocation, null);
