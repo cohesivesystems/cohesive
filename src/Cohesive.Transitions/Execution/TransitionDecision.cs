@@ -506,6 +506,15 @@ public sealed class TransitionDecision
     /// <summary>Typed authored outcome when the terminal category carries one.</summary>
     public PortableValue? Outcome { get; }
 
+    // Transition enum contracts use exact wire strings, including on bare CLR enums.
+    // Keep the existing serializer and caller's binary policy for other results.
+    internal static T? DecodeOutcome<T>(ObservationValue value,
+        ObservationBytesJsonEncoding bytesEncoding = ObservationBytesJsonEncoding.Throw) =>
+        value.Deserialize<T>(typeof(T).IsEnum || Nullable.GetUnderlyingType(typeof(T))?.IsEnum == true
+            ? EnumOptions : null, bytesEncoding);
+
+    static readonly System.Text.Json.JsonSerializerOptions EnumOptions = StrictDocumentJson.CreateOptions();
+
     /// <summary>Committable algebraic sparse patch; empty for rejected, conflicting, or invalid decisions.</summary>
     public ImmutableArray<TransitionExecutedPatch> Patch { get; }
 

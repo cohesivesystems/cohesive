@@ -1005,6 +1005,36 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         else Assert.Contains(run.Results.SelectMany(x => x.Diagnostics), x => x.GetMessage().Contains("every declared outcome"));
     }
 
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(42, false)]
+    public void EnumOutcome_CastRequiresADeclaredValue(int value, bool declared)
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            namespace Sample;
+            public enum Outcome { Accepted, Rejected }
+            [GenerateProcessDefinition(nameof(Run))]
+            public static partial class Example
+            {
+                private static async ProcessTask<bool> Run(ProcessContext process, Outcome input)
+                {
+                    return input == (Outcome){{value}};
+                }
+            }
+            """;
+        var run = RunGenerator(CreateCompilation(source), out var output);
+        var diagnostics = run.Results.SelectMany(x => x.Diagnostics);
+        if (declared)
+        {
+            Assert.Empty(diagnostics);
+            Assert.DoesNotContain(output.GetDiagnostics(), x => x.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+            Assert.Contains("GetWireName(", Assert.Single(run.Results.SelectMany(x => x.GeneratedSources)).SourceText.ToString());
+        }
+        else
+            Assert.Contains(diagnostics, x => x.GetMessage().Contains("enum constant has no stable declared name"));
+    }
+
     [Fact]
     public void Generator_LowersExactSwitchToCanonicalMatch()
     {
