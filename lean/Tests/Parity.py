@@ -47,13 +47,28 @@ def project_family(name):
 
 
 def check_matrix(document=LEAN / "PARITY.md"):
-    table = rows(document, "| Capability | C# reference | Lean | Rust | Evidence | Boundary or next check |", 6)
+    """Check declared layers, local evidence paths and coverage of C# project families."""
+    table = rows(document, "| Capability | Status | Profile | C# reference | Lean | Rust | Evidence | Boundary or next check |", 8)
+    # Status describes implementation reach. A passing run belongs to a separate,
+    # revision-specific record and cannot be inferred from the existence of files.
+    layers = {
+        "Implemented": (True, True),
+        "Partial": (True, True),
+        "Reference": (True, False),
+        "Study": (True, False),
+        "Proposed": (False, False),
+        "Unsupported": (False, False),
+    }
+    same("Parity statuses", layers, rows(document, "| Status | Meaning |", 2))
     projects = {project_family(path.stem) for path in (ROOT / "src").glob("Cohesive*/*.csproj")
                 if not path.stem.endswith((".Tests", ".TestFixtures", ".Benchmarks"))}
     references = set()
-    for key, (source, lean, rust, evidence, _) in table.items():
+    for key, (status, profile, source, lean, rust, evidence, _) in table.items():
+        require(status in layers, f"Unknown status for {key}: {status}")
+        require(profile != "—", f"Missing execution profile for {key}")
+        require((lean != "—", rust != "—") == layers[status],
+                f"{key}: {status} does not match the linked Lean and Rust implementations")
         require(source != "—", f"Missing C# comparison for {key}")
-        require(rust == "—" or lean != "—", f"Missing semantic authority for {key}")
         require(lean == "—" or evidence != "—", f"Missing evidence for {key}")
         for cell, base in zip((source, lean, rust, evidence), (ROOT / "src", LEAN, ROOT / "rust", ROOT)):
             if cell == "—":

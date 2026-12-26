@@ -2,6 +2,10 @@
 
 **Architecture review · Design direction · 13 December 2026**
 
+> Historical design review. Start with the [current architecture](../../docs/architecture/lean-rust.md),
+> [capability matrix](../PARITY.md) and [roadmap](../ROADMAP.md) for implemented
+> boundaries and delivery priorities. The sequence below records the original proposal.
+
 The platform should answer a question a year after a transaction took place. Given this receipt, can we identify the exact rule, authority, observed facts and guarantees under which it committed, explain the decision, and replay it without repeating an external action?
 
 That question connects the [language family](../../docs/architecture/language-family.md) to the [Execution Kernel](../../docs/EXECUTION_KERNEL_GUIDE.md). It also sets a useful standard for generated applications and agent-authored changes.
