@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -518,6 +519,41 @@ public sealed class ServiceRuntimeTests
     }
 
     [Fact]
+    public Task EnumOutcome_ServiceHttpWritesCanonicalStringForBareEnum() =>
+        CheckServiceOutcome(RevisionStatus.Archived, "Archived", single: true);
+
+    [Fact]
+    public Task EnumOutcome_ServiceHttpWritesCanonicalStringForAliasedEnum() =>
+        CheckServiceOutcome(NamedRevisionStatus.Archived, "NoteArchived", single: false);
+
+    static async Task CheckServiceOutcome<TOutcome>(TOutcome status, string expected, bool single) where TOutcome : struct, Enum
+    {
+        var fixture = await Fixture.Create();
+        var entity = fixture.Repository.EntityDefinition;
+        var transition = TransitionAuthoring.Create<Note, Note.ReviseInput, TOutcome>(entity.Shape,
+            new(new("revise"), new("v1"), new("body"), fixture.Document.Metadata.Provenance),
+            t => t.Set(new("set-text"), note => note.Text, (_, input) => input.Text)
+                .Return(new("status"), TransitionOutcomeDisposition.Applied, status));
+        var plan = transition.Compile().Plan!;
+        var declaration = ServiceDefinitionDocuments.Create(new("revision-service"), new("v1"),
+            new([new ServiceTransitionOperation("revise", entity.StateShape.QualifiedId, plan.DefinitionReference, [new("notes.revise")])]),
+            fixture.Document.Metadata.Provenance);
+        var runtime = new ServiceRuntime(declaration, [new ServiceTransitionBinding("revise", plan, entity, _ => fixture.Repository)], fixture.Authority);
+
+        var http = await InvokeHttp<Note.ReviseInput, TOutcome>(runtime, fixture.Initial.ConcurrencyToken,
+            "{\"Text\":\"after\"}", single: single);
+        Assert.Equal(200, http.Response.StatusCode);
+        http.Response.Body.Position = 0;
+        using var document = await System.Text.Json.JsonDocument.ParseAsync(http.Response.Body);
+        Assert.Equal(expected, document.RootElement.GetString());
+    }
+
+    public enum RevisionStatus { Draft, Archived }
+
+    [JsonConverter(typeof(JsonStringEnumConverter<NamedRevisionStatus>))]
+    public enum NamedRevisionStatus { Draft, [JsonStringEnumMemberName("NoteArchived")] Archived }
+
+    [Fact]
     public async Task HttpOutcomeUsesNativeNamingAndLosslessByteEncoding()
     {
         var fixture = await Fixture.Create();
@@ -542,21 +578,31 @@ public sealed class ServiceRuntimeTests
     sealed record JsonReply([property: System.Text.Json.Serialization.JsonPropertyName("label")] string Text, byte[] Data);
 
     static async Task<DefaultHttpContext> InvokeHttp<TInput, TOutcome>(ServiceRuntime runtime,
-        EntityConcurrencyToken token, string body, Action? afterMapping = null)
+        EntityConcurrencyToken token, string body, Action? afterMapping = null, bool single = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Services.AddSingleton(OperationContext.Create());
         await using var app = builder.Build();
-        var projection = runtime.Project<TInput, TOutcome>("revise", new("POST", "/notes/{id}/revise",
-            [new("id", HttpParameterSource.Route, typeof(string)),
-             new("X-Expected-Concurrency-Token", HttpParameterSource.Header, typeof(string))], new(typeof(TInput))));
-        app.MapServiceTransitions<TInput, TOutcome>(runtime, new ApiDefinition([projection.Operation]),
-            authorizationPolicyResolver: (_, requirement) => requirement.Id);
+        const string route = "/notes/{id}/revise";
+        ApiOperation? supplied = null;
+        if (single)
+            app.MapServiceTransition<TInput, TOutcome>(runtime, "revise", route,
+                authorizationPolicyResolver: (_, requirement) => requirement.Id);
+        else
+        {
+            supplied = runtime.Project<TInput, TOutcome>("revise", new("POST", route,
+                [new("id", HttpParameterSource.Route, typeof(string)),
+                 new("X-Expected-Concurrency-Token", HttpParameterSource.Header, typeof(string))], new(typeof(TInput)))).Operation;
+            app.MapServiceTransitions<TInput, TOutcome>(runtime, new ApiDefinition([supplied]),
+                authorizationPolicyResolver: (_, requirement) => requirement.Id);
+        }
         afterMapping?.Invoke();
         var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
             .OfType<RouteEndpoint>().Single();
         Assert.Same(runtime.Declaration, endpoint.Metadata.GetMetadata<ExecutionDefinitionDocument>());
-        Assert.Same(projection.Operation, endpoint.Metadata.GetMetadata<ApiOperation>());
+        var operation = Assert.IsType<ApiOperation>(endpoint.Metadata.GetMetadata<ApiOperation>());
+        if (supplied is not null)
+            Assert.Same(supplied, operation);
         var bytes = Encoding.UTF8.GetBytes(body);
         var http = new DefaultHttpContext { RequestServices = app.Services };
         http.Request.Method = "POST";

@@ -12,6 +12,7 @@ using Cohesive.Identity;
 using Cohesive.Model;
 using Cohesive.Model.Serialization;
 using Cohesive.Storage;
+using Cohesive.Transitions.Execution;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -52,7 +53,8 @@ public static partial class ServiceEndpointRouteBuilderExtensions
         AspNetAuthorizationPolicyResolver? authorizationPolicyResolver, string subjectParameter, string tokenHeader)
     {
         var contract = runtime.InputContract(operationId);
-        var readOutcome = ObservationMaterializer.PrepareJsonValue<TOutcome>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
+        var readOutcome = TransitionDecision.PrepareOutcome<TOutcome>(OutcomeJson, ObservationBytesJsonEncoding.Base64String);
+        var enumJson = TransitionDecision.EnumOutcomeJson<TOutcome>();
         var reader = HttpRequestBindingSupport.Prepare(projection.Operation);
         return endpoints.MapApiEndpoint(projection, async (OperationContext context, HttpContext http) =>
         {
@@ -79,7 +81,7 @@ public static partial class ServiceEndpointRouteBuilderExtensions
             if (result.Kind is ApiResultKind.Success or ApiResultKind.DomainError)
                 return Results.Json(result.Outcome?.Value is { } value
                     ? readOutcome(value)
-                    : default, statusCode: status);
+                    : default, options: enumJson, statusCode: status);
             if (result.Kind == ApiResultKind.ValidationFailed)
                 return Results.Json(new ApiValidationProblem("services.validation.failed", "Invocation validation failed.",
                     result.Diagnostics.Select(d => new ApiValidationIssue(d.Location, d.Code, d.Message)).ToArray()), statusCode: status);

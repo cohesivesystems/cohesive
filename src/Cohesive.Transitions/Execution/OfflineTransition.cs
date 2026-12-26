@@ -117,7 +117,8 @@ public sealed class OfflineTransition<TEntity, TInput, TOutcome> where TEntity :
         candidate = TransitionStateProjector.Apply(observation, decision);
         var state = candidate.Deserialize<TEntity>()
             ?? throw new InvalidOperationException("No typed projected state.");
-        var outcome = (decision.Outcome?.Value ?? throw new InvalidOperationException("No transition outcome.")).Deserialize<TOutcome>()
+        var outcome = TransitionDecision.DecodeOutcome<TOutcome>(
+            decision.Outcome?.Value ?? throw new InvalidOperationException("No transition outcome."))
             ?? throw new InvalidOperationException("No typed transition outcome.");
         return new(state, outcome, decision);
     }

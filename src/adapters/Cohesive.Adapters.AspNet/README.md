@@ -294,7 +294,12 @@ transition mapping.
 
 The CLR types must match the referenced Transition contracts. The caller sends the opaque reviewed token
 in `X-Expected-Concurrency-Token` and receives the next token in the same response header. The response
-body is the Transition outcome. Routes retain standard API metadata and native ASP.NET authorization
+body is the Transition outcome. A top-level enum or nullable enum result uses the exact serialized
+name. For example, a bare `Archived = 1` is returned as `"Archived"`. With a standard string enum
+converter and `[JsonStringEnumMemberName("OrderArchived")]`, the response is `"OrderArchived"`.
+Clients that previously received a number for a bare enum should read the string.
+
+Routes retain standard API metadata and native ASP.NET authorization
 policy associations, while direct and HTTP calls both pass the runtime's mandatory authority binding.
 Repository factories are not resolved during mapping. This initial profile supports existing subjects
 without emissions; see [its guarantees and qualification](../../../docs/decisions/declarative-service-runtime.md).
@@ -435,6 +440,10 @@ handles are checked at registration for entity, operation kind, request and prim
 handles must reference the exact authored revision/fingerprint and declare the typed Conflict result.
 Combined transition authoring adds that result declaration automatically. Only admission/domain rejection
 reaches OnRejected; unexpected execution failures are not converted into domain rejection.
+
+For top-level enum outcomes, both callbacks receive the CLR value decoded from its exact wire
+name. Numeric tokens and alternate casing fail decoding. The callbacks still choose their own
+response bodies and status codes.
 
 The current convenience surface covers bodyless create/get commands and route-derived transition inputs,
 with an explicit fixed point-read partition and conventional `id` route key. It does not infer authentication
@@ -927,8 +936,23 @@ each document with ExecutionDefinitionJsonSerializer. The service revision is
 independent of the process revision. Include these documents explicitly in any
 catalog. Registering a route alone does not publish them to an external server.
 
-This profile shares one JSON code and 409 across the conflict decision, singleton
-mismatch and transition refusal. Only the latter two are rollbacks. The named
-read runs after commit and must return an explicit declared status. Any other
-status raises a host error after commit. The policy and read names identify
-host bindings. Their code and response body schemas are outside the document.
+The prepared-command overload checks strict rejection and singleton cardinality
+mismatch before decoding a completed result. For the declaration above, each
+of these paths skips the named read.
+
+| Process outcome | Earlier writes | HTTP behavior |
+| --- | --- | --- |
+| A strict `await process.Transition(...)` rejects | Roll back | 409 with `{"code":"NotCancellable"}` |
+| A required singleton query has zero or multiple rows | Roll back | 409 with the same body |
+| A handled `TryTransition` refusal returns `Outcome.Conflict` normally | Commit | 409 with the same body |
+| A handled refusal returns `process.Fail(Outcome.Conflict)` | Roll back | `RequireResult()` throws `InvalidOperationException`. The host handles the fault. |
+
+Use a strict transition when a refusal must undo earlier writes and produce
+the configured 409. A failed terminal carries failure detail outside the
+completed enum mapping. With default production Kestrel handling, that
+exception produces an empty 500. Exception middleware may choose another response.
+
+For projected outcomes the named read runs after commit and must return an
+explicit declared status. Any other status raises a host error after commit.
+The policy and read names identify host bindings. Their code and response
+body schemas are outside the document.

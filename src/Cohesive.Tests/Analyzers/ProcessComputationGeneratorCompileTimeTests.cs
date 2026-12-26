@@ -1005,6 +1005,103 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
         else Assert.Contains(run.Results.SelectMany(x => x.Diagnostics), x => x.GetMessage().Contains("every declared outcome"));
     }
 
+    [Theory]
+    [InlineData("Outcome", "bool", "return input == (Outcome)VALUE;")]
+    [InlineData("Outcome?", "bool", "return input == (Outcome)VALUE;")]
+    [InlineData("Outcome?", "bool", "return input == (Outcome?)VALUE;")]
+    [InlineData("Outcome?", "bool", "return input == ((Outcome)VALUE);")]
+    [InlineData("Outcome", "bool", "return (Outcome)(VALUE + 0) == input;")]
+    [InlineData("Outcome", "bool", "var r = (Outcome)VALUE; return input == r;")]
+    [InlineData("Outcome", "bool", "const Outcome r = (Outcome)VALUE; return input == r;")]
+    [InlineData("Outcome?", "bool", "Outcome? r = (Outcome)VALUE; return input == r;")]
+    [InlineData("Outcome?", "bool", "var r = (Outcome?)VALUE; return input == r;")]
+    [InlineData("Outcome?", "bool", "var a = (Outcome)VALUE; Outcome? b = a; return input == b;")]
+    [InlineData("Outcome", "Outcome", "var r = (Outcome)VALUE; return r;")]
+    [InlineData("Outcome", "Outcome?", "Outcome? r = (Outcome)VALUE; return r;")]
+    public void EnumOutcome_CastRequiresADeclaredValue(string input, string result, string body)
+    {
+        var valid = EnumProcess(input, result, body.Replace("VALUE", "1"));
+        Assert.Empty(valid.Diagnostics);
+        Assert.Contains("GetWireName(", Assert.Single(valid.GeneratedSources).SourceText.ToString());
+
+        var invalid = EnumProcess(input, result, body.Replace("VALUE", "42"));
+        Assert.Contains(invalid.Diagnostics, x => x.GetMessage().Contains("enum constant has no stable declared name"));
+        Assert.Empty(invalid.GeneratedSources);
+    }
+
+    [Theory]
+    [InlineData("Accepted, Rejected, AlsoRejected = Rejected", "duplicate enum value")]
+    [InlineData("Accepted, Rejected, [JsonStringEnumMemberName(\"Rejected\")] Other", "duplicate enum wire name")]
+    public void EnumOutcome_AmbiguousCatalogFailsBeforeExecution(string members, string reason)
+    {
+        // Referencing even an unrelated member would initialize the whole invalid catalog.
+        var run = EnumProcess("Outcome", "bool", "return input == Outcome.Accepted;", members);
+        Assert.Contains(run.Diagnostics, diagnostic => diagnostic.GetMessage().Contains(reason));
+        Assert.Empty(run.GeneratedSources);
+    }
+
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("[JsonConverter(typeof(JsonStringEnumConverter))]", false)]
+    [InlineData("[JsonConverter(typeof(JsonStringEnumConverter<Outcome>))]", false)]
+    public void EnumOutcome_MemberNamesRequireAStringConverter(string attribute, bool valid)
+    {
+        var run = EnumProcess("Outcome", "bool", "return input == Outcome.Rejected;",
+            "Accepted, [JsonStringEnumMemberName(\"Accepted\")] Rejected", attribute);
+        if (valid)
+        {
+            Assert.Empty(run.Diagnostics);
+            Assert.Contains("GetWireName(", Assert.Single(run.GeneratedSources).SourceText.ToString());
+        }
+        else
+        {
+            Assert.Contains(run.Diagnostics, diagnostic => diagnostic.GetMessage().Contains("duplicate enum wire name"));
+            Assert.Empty(run.GeneratedSources);
+        }
+    }
+
+    [Fact]
+    public void EnumOutcome_NumericConstantConversionRemainsNumeric()
+    {
+        var run = EnumProcess("int", "bool", "return input == (int)(Outcome)1;");
+        Assert.Empty(run.Diagnostics);
+        var source = Assert.Single(run.GeneratedSources).SourceText.ToString();
+        Assert.Contains("Expr.Const(1)", source);
+        Assert.DoesNotContain("GetWireName(", source);
+    }
+
+    [Fact]
+    public void EnumOutcome_CustomConverterHasNoStaticCatalog()
+    {
+        var run = EnumProcess("Outcome", "bool", "return input == Outcome.Rejected;",
+            attribute: "sealed class Custom : JsonStringEnumConverter { } [JsonConverter(typeof(Custom))]");
+        Assert.Contains(run.Diagnostics, diagnostic => diagnostic.GetMessage().Contains("unsupported enum converter"));
+        Assert.Empty(run.GeneratedSources);
+    }
+
+    static GeneratorRunResult EnumProcess(string input, string result, string body, string members = "Accepted, Rejected",
+        string attribute = "[JsonConverter(typeof(JsonStringEnumConverter<Outcome>))]")
+    {
+        var source = $$"""
+            using Cohesive.Processes.Authoring;
+            using System.Text.Json.Serialization;
+            namespace Sample;
+            {{attribute}}
+            public enum Outcome { {{members}} }
+            [GenerateProcessDefinition(nameof(Run))]
+            public static partial class Example
+            {
+                private static async ProcessTask<{{result}}> Run(ProcessContext process, {{input}} input)
+                {
+                    {{body}}
+                }
+            }
+            """;
+        var run = RunGenerator(CreateCompilation(source), out var output);
+        Assert.DoesNotContain(output.GetDiagnostics(), x => x.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        return Assert.Single(run.Results);
+    }
+
     [Fact]
     public void Generator_LowersExactSwitchToCanonicalMatch()
     {
@@ -3800,6 +3897,7 @@ public sealed class ProcessComputationGeneratorCompileTimeTests
                     or "System.ObjectModel"
                     or "System.Runtime.Extensions")
             .Append(typeof(Binder).Assembly)
+            .Append(typeof(System.Text.Json.Serialization.JsonConverterAttribute).Assembly)
             .Append(typeof(Cohesive.Execution.ExecutionDefinitionReference).Assembly)
             .Append(typeof(ProcessContext).Assembly)
             .Append(typeof(Cohesive.Relations.Authoring.Relation<,>).Assembly)

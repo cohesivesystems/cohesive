@@ -1411,7 +1411,9 @@ returns to the pool. All work still belongs to one transaction.
 
 Prepare state-only transitions once using `storage.PrepareTransition(entity, transition)`.
 Inside `storage.InTransactionAsync(async tx => ...)`, call
-`prepared.ApplyAsync(tx, context, partition, id, input, invocation)`.
+`prepared.ApplyAsync(tx, context, new PostgresRowAddress(partition, new EntityId(id)), input, invocation)`.
+The existing string overload takes `partition:` first and `id:` second. Reversing two valid
+strings can address a different partition. See [local transactions](postgres-transactions.md).
 The operation locks the existing row, executes the compiled model and saves the
 projected state with the original concurrency fence. A missing row returns null.
 A rejected decision preserves its observation version. A typed query can use

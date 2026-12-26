@@ -6179,11 +6179,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                         resolving.Remove(local.Local);
                     }
 
-                case ILiteralOperation literal:
-                    return TryEmitConstant(literal.ConstantValue, literal.Type, out expression, out failure);
-
-                case IFieldReferenceOperation field when field.ConstantValue.HasValue:
-                    return TryEmitConstant(field.ConstantValue, field.Type, out expression, out failure);
+                case ILiteralOperation:
+                case IFieldReferenceOperation { ConstantValue.HasValue: true }:
+                case IConversionOperation { ConstantValue.HasValue: true }:
+                    return TryEmitConstant(operation.ConstantValue, operation.Type, out expression, out failure);
 
                 case IUnaryOperation unary when unary.OperatorKind == UnaryOperatorKind.Not:
                     if (!TryEmit(unary.Operand, out var operand, out failure))
@@ -6927,6 +6926,52 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         static string BindingField(string binding, IReadOnlyList<string> segments) =>
             $"global::Cohesive.Model.Expr.Field(binding: {binding}, path: new global::Cohesive.Model.FieldPath([{string.Join(", ", segments.Select(segment => $"global::Cohesive.Model.FieldPathSegment.ForField({Literal(segment)})"))}]))";
 
+        // Check the whole catalog because even one reference initializes SerializedEnum<T>.
+        // Only the standard string converters opt in to JsonStringEnumMemberName.
+        static bool TryEmitEnumConstant(ITypeSymbol type, object value, out string expression, out string failure)
+        {
+            var converter = type.GetAttributes().FirstOrDefault(static attribute =>
+                attribute.AttributeClass?.ToDisplayString() == "System.Text.Json.Serialization.JsonConverterAttribute");
+            var useMemberNames = converter?.ConstructorArguments.Length == 1
+                && converter.ConstructorArguments[0].Value is INamedTypeSymbol converterType
+                && converterType.ContainingNamespace.ToDisplayString() == "System.Text.Json.Serialization"
+                && converterType.MetadataName is "JsonStringEnumConverter" or "JsonStringEnumConverter`1";
+            if (converter is not null && !useMemberNames)
+                return Failure($"unsupported enum converter on '{type}'", out expression, out failure);
+
+            HashSet<object> values = [];
+            HashSet<string> names = new(StringComparer.Ordinal);
+            IFieldSymbol? member = null;
+            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+            {
+                if (!field.HasConstantValue || field.ConstantValue is not { } number)
+                    continue;
+                if (!values.Add(number))
+                    return Failure($"duplicate enum value '{number}' on '{type}.{field.Name}'", out expression, out failure);
+
+                var name = field.Name;
+                if (useMemberNames)
+                {
+                    var attribute = field.GetAttributes().FirstOrDefault(static item =>
+                        item.AttributeClass?.ToDisplayString() == "System.Text.Json.Serialization.JsonStringEnumMemberNameAttribute");
+                    if (attribute?.ConstructorArguments.Length == 1 && attribute.ConstructorArguments[0].Value is string alias)
+                        name = alias;
+                }
+                if (!names.Add(name))
+                    return Failure($"duplicate enum wire name '{name}' on '{type}.{field.Name}'", out expression, out failure);
+                if (Equals(number, value))
+                    member = field;
+            }
+            if (member is null)
+                return Failure("enum constant has no stable declared name", out expression, out failure);
+
+            // The runtime catalog remains the authority for the emitted wire string.
+            var enumType = FormatType(type);
+            expression = $"global::Cohesive.Model.Expr.Const(global::Cohesive.Model.Serialization.SerializedEnum<{enumType}>.GetWireName({enumType}.@{member.Name}))";
+            failure = string.Empty;
+            return true;
+        }
+
         static bool TryEmitConstant(
             Optional<object?> constant,
             ITypeSymbol? type,
@@ -6946,18 +6991,7 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                 return true;
             }
             if (type?.TypeKind == TypeKind.Enum)
-            {
-                var enumMember = type.GetMembers().OfType<IFieldSymbol>()
-                    .FirstOrDefault(field => field.HasConstantValue && Equals(field.ConstantValue, value));
-                if (enumMember is null)
-                {
-                    return Failure("enum constant has no stable declared name", out expression, out failure);
-                }
-
-                expression = $"global::Cohesive.Model.Expr.Const({Literal(enumMember.Name)})";
-                failure = string.Empty;
-                return true;
-            }
+                return TryEmitEnumConstant(type, value, out expression, out failure);
             expression = value switch
             {
                 string text => $"global::Cohesive.Model.Expr.Const({Literal(text)})",
@@ -7006,6 +7040,11 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
         {
             switch (operation)
             {
+                // Locals and lifted comparisons also pass here. Preserve the result of
+                // a constant conversion into an enum (wire name) or out of it (number).
+                case IConversionOperation { ConstantValue.HasValue: true } constant
+                    when constant.Type?.TypeKind == TypeKind.Enum || constant.Operand.Type?.TypeKind == TypeKind.Enum:
+                    return operation;
                 case IConversionOperation conversion:
                     operation = conversion.Operand;
                     continue;

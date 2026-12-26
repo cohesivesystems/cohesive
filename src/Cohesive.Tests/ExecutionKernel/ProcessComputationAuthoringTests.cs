@@ -13,7 +13,7 @@ using Cohesive.Relations.Authoring;
 
 namespace Cohesive.Tests.ExecutionKernel;
 
-public sealed class ProcessComputationAuthoringTests
+public sealed partial class ProcessComputationAuthoringTests
 {
     [Fact]
     public void No_input_transition_lowers_to_canonical_unit_and_exact_reference()
