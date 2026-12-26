@@ -3,21 +3,31 @@
 Prepare existing-row changes once at startup. For a registration with transition receipts,
 use PrepareStateOnlyTransition only for operations that require no receipt or replay.
 Keep receipt-backed operations on their repository. History, outbox attachments and
-emitted interactions require a different binding. Name both partition and id at the call site.
+emitted interactions require a different binding. Use a typed row address when you pass a key pair around.
+The string overload remains available with `partition:` first and `id:` second.
+
+For example, swapping `partition: "north", id: "sku"` into `partition: "sku", id: "north"`
+still compiles. If the reversed pair exists the command acts on that row. Otherwise the
+command returns null. The adapter never tries a second lookup. The host must authorize
+the partition independently of the subject ID.
+
 For transactional creation, repository binding and protected reads, use the `atomic-service` example.
 This example moves units between distinct accounts using an adjustment transition with a signed Delta input.
 
 ```csharp
 using Cohesive.Adapters.Postgres;
+using Cohesive.Model;
 using Cohesive.Transitions.IR;
 
 var adjust = storage.PrepareTransition(account, move);
 var transferred = await storage.InTransactionAsync(async tx =>
 {
-    var debit = await adjust.ApplyAsync(tx, ctx, partition: "scope", id: "a", input: new Delta(-2), invocation: new("debit"));
+    var source = new PostgresRowAddress("scope", new EntityId("a"));
+    var debit = await adjust.ApplyAsync(tx, ctx, source, input: new Delta(-2), invocation: new("debit"));
     if (debit is not { Kind: TransitionDecisionKind.Applied }) return false;
 
-    var credit = await adjust.ApplyAsync(tx, ctx, partition: "scope", id: "b", input: new Delta(2), invocation: new("credit"));
+    var destination = new PostgresRowAddress("scope", new EntityId("b"));
+    var credit = await adjust.ApplyAsync(tx, ctx, destination, input: new Delta(2), invocation: new("credit"));
     if (credit is not { Kind: TransitionDecisionKind.Applied })
         throw new InvalidOperationException("Credit failed");
     return true;

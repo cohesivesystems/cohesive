@@ -178,6 +178,61 @@ public sealed class PostgresLocalTransactionTests
     }
 
     [PostgresRelationQueryCompilerTests.NativePostgresFact]
+    public async Task LocalTransitionAddressesExactlyOnePartitionAndId()
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
+        var table = "address_" + Guid.NewGuid().ToString("N");
+        var storage = PostgresPersistenceBindings.Define(new("shop"), b =>
+            b.Entity(AtomicOrder.Stocks, PostgresEntityRepositoryMapping.For(AtomicOrder.Stocks).Table("public", table)
+                .Identity(s => s.Id, "id").Partition(s => s.Tenant, "tenant").Column(s => s.Units, "units").Build()))
+            .Bind(db, authority: "shop");
+        var reserve = storage.PrepareTransition(AtomicOrder.Stocks, AtomicOrder.Reserve);
+        var context = OperationContext.Create();
+        const string partition = "north";
+        const string id = "sku";
+        try
+        {
+            await using var setup = db.CreateCommand($"""
+                CREATE TABLE {table}(tenant text, id text, units integer, observation_version bigint NOT NULL, PRIMARY KEY(tenant,id));
+                INSERT INTO {table} VALUES ('north','sku',5,0),('south','sku',8,0);
+                """);
+            await setup.ExecuteNonQueryAsync();
+            await using var rows = db.CreateCommand(
+                $"SELECT string_agg(tenant || '/' || id || '=' || units || '/' || observation_version, ',' ORDER BY tenant) FROM {table}");
+
+            // Legacy positional callers supply partition first. Both strings are valid in either position.
+            var hit = await storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, partition, id, default, new("positional")));
+            Assert.True(hit!.Outcome);
+            Assert.Null(await storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, id, partition, default, new("swapped-missing"))));
+            Assert.Equal("north/sku=4/1,south/sku=8/0", await rows.ExecuteScalarAsync());
+
+            // If the reversed pair exists, guessing the intended address would silently change a different caller's target.
+            await using var insert = db.CreateCommand($"INSERT INTO {table} VALUES ('sku','north',7,0)");
+            await insert.ExecuteNonQueryAsync();
+            var reversed = await storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, id, partition, default, new("swapped-present")));
+            Assert.Equal(new AtomicOrder.Stock("north", "sku", 6), reversed!.State);
+            Assert.Equal("north/sku=4/1,sku/north=6/1,south/sku=8/0", await rows.ExecuteScalarAsync());
+
+            var address = new PostgresRowAddress(partition, new EntityId(id));
+            var typed = await storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, address, default, new("typed")));
+            Assert.Equal(new AtomicOrder.Stock("sku", "north", 3), typed!.State);
+            var missing = new PostgresRowAddress("absent", address.Id);
+            Assert.Null(await storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, missing, default, new("typed-missing"))));
+            Assert.Equal("north/sku=3/2,sku/north=6/1,south/sku=8/0", await rows.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var cleanup = db.CreateCommand($"DROP TABLE IF EXISTS {table}");
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgresRelationQueryCompilerTests.NativePostgresFact]
     public async Task TwoMappedChangesCommitOrRollBackTogether()
     {
         await using var database = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("COHESIVE_POSTGRES_TEST_CONNECTION_STRING")!);
