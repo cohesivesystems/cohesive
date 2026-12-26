@@ -1,8 +1,9 @@
 # Cohesive Lean SDK
 
 Start with the [runnable examples](Examples/README.md) and
-[Rust host guide](../rust/README.md). The [implementation roadmap](ROADMAP.md)
-tracks which semantics reach the runtime. The [C# parity matrix](PARITY.md)
+[Rust host guide](../rust/README.md). The [architecture](../docs/architecture/lean-rust.md)
+explains the decisions behind the SDK. The [roadmap](ROADMAP.md) sets out
+the next checks. The [C# parity matrix](PARITY.md)
 links each capability to its implementation, evidence and remaining gaps.
 The [interaction graph](design/Interactions.md)
 shows which computations a linked application uses and the typed inputs and
@@ -16,10 +17,16 @@ From this directory with Lean 4.36.0, use `lake build Cohesive` for the SDK,
 and the C# bridge executable. The SDK uses the bundled standard library.
 Export and solver tests also need Z3 on PATH.
 
-For a quick check while editing an application and its deployment, use
-`#eval IO.ofExcept deployment.checkLinks` in a test module. This checks
-workflow guards, source bindings and seed coverage without Z3, a database
-or a running host. Keep verified export as the final check. Try
+For a quick check in a test module, import the deployment and use its
+qualified name. For example, after building `Examples.BenchmarkDeployment`, run
+
+```lean
+import Examples.BenchmarkDeployment
+#eval IO.ofExcept Benchmark.deployment.checkLinks
+```
+
+This checks workflow guards, source bindings and seed coverage without Z3,
+a database or a running host. Keep verified export as the final check. Try
 `lake build Examples.Proofs.Picking` for a [small executable example](Examples/Proofs/Picking.lean)
 and [how to register read-only sources and rank grouped results](design/Storage.md#read-a-ranked-page-from-live-tables).
 

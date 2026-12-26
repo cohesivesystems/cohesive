@@ -1,222 +1,125 @@
-# Cohesive implementation roadmap
+# Lean and Rust development roadmap
 
-[Issue #700](https://github.com/cohesivesystems/cohesive/issues/700) tracks the Lean
-authoring path and Rust runtime. [Orders](Examples/Orders.lean) and
-[Stock](Examples/Stock.lean) are small independent examples. [Fulfillment](Examples/Fulfillment.lean) adds partitioned identity and typed
-references, a typed release command, a record event and a closed result.
-[Inventory](Examples/Inventory.lean) executes reserve and release on the same stock row.
-The [standalone fulfillment plan](#standalone-fulfillment) tracks reference
-application parity and benchmark participation. The [C# parity matrix](PARITY.md)
-tracks implementation boundaries and links to test evidence.
+[Architecture and decisions](../docs/architecture/lean-rust.md) ·
+[C# parity and evidence](PARITY.md) ·
+[Platform issue #700](https://github.com/cohesivesystems/cohesive/issues/700)
 
-The [relational programming plan](design/Relational.md) tracks shared typed
-projections, materialization, temporal evidence and infrastructure qualification.
-[Page sources](design/PageSources.md) cover incremental publication, source
-guarantees and online changes of units.
+This is a proposed order of work following the
+[SDK baseline](https://github.com/cohesivesystems/cohesive/commit/0a50552db84a353109c9af1c74f34d54c97faafa).
+Use the matrix for what runs today. Advance a milestone when its observable
+acceptance cases pass on the named profile. A roadmap entry changes no benchmark
+pin, release policy or supported provider.
 
-The [encoding plan](design/Encoding.md) separates semantic identity, artifact bytes
-and prepared plans. JSON remains the default. Use `cohesive build --framed`
-for verified application requirements and a semantic SHA-256 fingerprint.
-Deterministic CBOR is the first compact codec to evaluate.
+## Next decisions
 
-## Where a feature goes
+Two tracks can proceed independently. Keep a working application as the control
+while testing the smallest useful change to the compiler.
 
-| Area | Lean authority | Rust support today |
+| Order | Work | Exit evidence |
 | --- | --- | --- |
-| Contracts and values | [Model](Cohesive/Model) holds shapes, paths, expressions, enums, refinements and codecs | [Model](../rust/src/plan/model.rs) and [validation](../rust/src/plan/validation.rs) support flat state, scalar command fields and one level of command arrays |
-| Authoring | [Syntax](Cohesive/Syntax) resolves names and builds typed terms | The runtime consumes the derived artifact |
-| Entities | [Entity IR](Cohesive/Portable/EntityIR.lean) binds exact identity, direct references, invariants, typed seeds, point reads and initializers to [checked schemas](Cohesive/Portable/SchemaIR.lean) | [Entity preparation](../rust/src/plan/entities.rs) resolves a root and its targets and projects typed keys |
-| Decisions | [Transitions](Cohesive/Transitions) defines the reference semantics and weakest preconditions. [Portable definitions](Cohesive/Portable/TransitionIR.lean) preserve guards, snapshot reads, writes and emissions through linking | [Transitions](../rust/src/plan/transitions.rs) executes verified operations with typed record emissions and closed outcomes or legacy text outputs |
-| Queries | [Relations](Cohesive/Relations) defines reference behavior. [Query IR](Cohesive/Portable/QueryIR.lean) retains scoped arguments, ordered projections, joins, groups and child observations | Typed root point reads and [standalone catalog queries](../rust/README.md#run-a-catalog-query) over supplied in-memory snapshots. [Physical planning](../rust/PLACEMENT.md) covers scoped PostgreSQL and SQLite lookups, [joined and correlated aggregate pushdown](../rust/AGGREGATES.md) and bounded mixed joins. [Native SQLx drivers](../rust/DATABASES.md) execute single-statement reads. Live mixed joins and Datalog execution remain open |
-| Workflows | [Workflow.run](Cohesive/Portable/Application.lean) interprets finite linked workflows. [Effect.resumeWait](Cohesive/Portable/Process.lean) selects an edge for an explicit observation | Hosts can [bind and traverse catalog results](../rust/DATABASES.md#use-query-rows-in-a-workflow) and invoke commands across roots. The [Unix journal](../rust/DURABLE.md) resumes keyed batches and acyclic child workflows. [PostgreSQL recovery](design/ProcessParity.md) also covers typed workflow continuations and multiparty protocol turns |
-| Assurance | [Verification](Cohesive/Verification) contains solver translation and compatibility analysis | Rust checks the declared evidence marker, model digest, typed plan and runtime invariants. It trusts the build producer |
-| Transport and adapters | [Application IR](Cohesive/Portable/ApplicationIR.lean) links entities, operations, workflows and protocol bindings before [publication](Cohesive/Portable/ApplicationJson.lean) | [Host](../rust/src/host) dispatches HTTP and JSON Lines with in-memory atomic single-key updates |
-
-Keep the Lean definition executable as a reference. Add syntax only after
-the semantic operation is clear. Lower into typed portable definitions with explicit unsupported cases.
-Project them at the [application encoding boundary](Cohesive/Portable/ApplicationJson.lean). Keep publication
-checks in [export](Cohesive/Portable/Export.lean). Resolve IDs and capabilities
-once during [plan preparation](../rust/src/plan/mod.rs). Model-specific Rust,
-TypeScript or HTTP handlers would create an additional source of behavior.
-
-## Interactions and channels
-
-The [interaction plan](design/Interactions.md) covers typed computation ports,
-named flows and channel capability matching. Use `application.interactions`,
-`graph.linkFlows` and `channel.assess` to inspect a proposed binding.
-[Warehouse flows](Examples/Flows.lean) exercise independent subscriptions,
-settlement and ordered replay. [Relational flows](Examples/Receivers.lean)
-compose source and sink ports through [reusable transformations](Examples/Proofs/Composition.lean).
-The same filter and projection can run on a snapshot or feed a keyed command
-or workflow start from a committed publication or row change. [Temporal checks](Examples/Proofs/Temporal.lean) exercise
-late arrivals, replay and historical catalog queries in Lean. [PostgreSQL flow delivery](../rust/RECOVERY.md#relational-flows)
-commits a destination command or a workflow admission with each receipt.
-[Flow bindings](design/Interactions.md#flow-requirements-execution-and-realization)
-separate execution policy from settlement and channel evidence. Next,
-qualify separate target authorities and bounded retention.
+| Application | [Qualify standalone fulfillment](#standalone-fulfillment) under [#725](https://github.com/cohesivesystems/cohesive/issues/725) | A versioned offline SDK and separately editable app. Repeat the public contract and isolation checks from the delivered package. |
+| Compiler | [Compare local computation histories](#bounded-computation-graph) under [#1330](https://github.com/cohesivesystems/cohesive/issues/1330) | C# and Lean agree with independent rebuilds after every edit. The deliberately broken strategies fail at known prefixes. |
+| After the local comparison | [Transfer to one rooted projection](#rooted-transfer) | Explain the necessary dependencies, reproduce the first disagreement and record a decision on graph authorship and reuse. |
+| After each change to a target | [Requalify affected profiles](#release-evidence) | Include the supported case, a rejected configuration and recovery or replay where the contract requires it. |
 
 ## Standalone fulfillment
 
-Build one Lean domain model and run its compiled artifact in a standalone Rust
-service with PostgreSQL. Use the [Aspire-first behavior](../eng/examples/aspire-first/FULFILLMENT.md)
-as the reference. Aspire, the .NET host and the Lean toolchain stay out of the
-deployed service. Local development should require only the SDK and a disposable
-database for durable scenarios. A fresh database per run makes setup repeatable.
+[The Aspire-first reference](../eng/examples/aspire-first/FULFILLMENT.md)
+and [#715](https://github.com/cohesivesystems/cohesive/issues/715) supplied
+the business scenario. [Benchmark](Examples/Benchmark.lean) and the
+[generic Rust service](../rust/examples/fulfillment/README.md) now implement
+a standalone application. Neither Aspire nor an application-specific Rust
+handler is required. Use three separate acceptance cases.
 
-The [platform design](design/platform-review.md) records the architecture,
-including identity and authority, typed evidence, replay, performance and
-browser projections. [Inference](design/inference-review.md) is a future use
-of the same compiler and adapter principles. Its [batching proof](design/Inference.lean)
-stays outside the application build.
+1. **Public G0.** On PostgreSQL 17, provision offline and run the
+   [public checks](https://github.com/cohesivesystems/cohesive-evals/blob/05c55f331eb9d1a0821be92fbb648a042b161fd4/benchmarks/order-fulfillment/conditions/conventional/tests/contract_tests.py)
+   on a fresh service. Test direct submit, prior reservations, compensation,
+   live stock and both views at their row and byte limits. Hold a write to
+   observe pending polling, replay the same ID, change its input, fill the
+   admission limit and restart. Confirm the chosen [host-local profile](Examples/Shared/LocalInfra.lean)
+   loses polling history while committed stock remains.
+2. **Durable recovery.** Use [required workflow durability](Examples/DurableFulfillment.lean)
+   and the [PostgreSQL crash suite](../rust/examples/fulfillment/recovery.py).
+   Interrupt each step, including compensation. Recover the original result
+   without double effects. Test [independent stores](../rust/examples/REALIZATION.md)
+   separately. For [Cosmos #706](https://github.com/cohesivesystems/cohesive/issues/706),
+   record which claims came from a gateway double, emulator or actual provider.
+3. **Participant delivery.** Rebuild a changed Lean application outside the SDK
+   checkout against pinned compiled modules and solver. Keep the participant
+   disconnected from SDK sources, maintainers' fixtures, credentials and other
+   tasks. Show a changed route through the identical runtime. Publish and
+   register only through the evaluation owners' release process. The local
+   [development result](PARITY.md#qualification-records) leaves this gate open.
 
-### Two acceptance targets
+For subsequent tasks, carry forward the application, prior checks and data.
+Retest cancellation, ranked picking, historical import, allocation and incremental
+publication on a **single identified SDK** before claiming a continuous trajectory.
+Exercise a large unrelated catalog, shared-stock contention, an owner move and
+restart after publication. Record conflicts under optimistic and serialized
+execution separately. Keep independent task probes, migrated references, author
+effort and runtime performance in separate reports.
 
-| Target | Required demonstration |
-| --- | --- |
-| [Reference application #715](https://github.com/cohesivesystems/cohesive/issues/715) | Create a draft, reserve two of five, submit and create exactly one reservation. Show three available through both views. Recover after a lost reply and restart without double effects. Exercise cancellation, rejection, compensation and replay. |
-| [Benchmark readiness #725](https://github.com/cohesivesystems/cohesive/issues/725) | Run the [G0 HTTP contract](https://github.com/cohesivesystems/cohesive-evals/blob/2859341b0836965113c317177d35351e05facae5/cross-layer/order-fulfillment/conditions/cohesive/CONTRACT.md) against a clean standalone service. Supply an isolated application that an agent can change using a frozen SDK. Preserve earlier behavior and data as tasks evolve. |
+## Bounded computation graph
 
-Keep admission policy explicit. The host-local G0 profile retains admissions
-and results for one host lifetime. [Durable fulfillment](Examples/DurableFulfillment.lean)
-persists admissions and resumes interrupted work in PostgreSQL. Both must distinguish a rejected domain
-decision from a physical failure. A disconnected client cannot cancel accepted
-work. A process spans independent commits.
+[Issue #1330](https://github.com/cohesivesystems/cohesive/issues/1330) proposes
+a test of shared pure computations. First define the observer, source keys,
+revisions, tombstones, duplicate policy, stale edits and conflicting deliveries.
+Preserve input provenance and effect boundaries. Start from [typed ports and
+flows](design/Interactions.md) and the [C# interaction contracts](../src/Cohesive/Execution/InteractionContracts.cs).
 
-### G0 development baseline
+Sum positive contributions by key into `s`. Share that subtotal between
+`2s` and `s + 1`, then multiply. For `s = 1 → 2`, the pair moves from
+`(2, 2)` to `(4, 3)` and the product from 4 to 12. A coherent observer must
+never see `(4, 2)`. Updating the product without the simultaneous change term
+incorrectly gives 10. Include both defects and delete one of two equal
+contributions owned by different keys.
 
-[Benchmark](Examples/Benchmark.lean) now supplies the workflow, dynamic stock
-commands, reservation creation and live query. [Native Lean theorems](Examples/Proofs/Benchmark.lean)
-check stock preservation and compensation. The [standalone adapter and reproduction guide](../rust/examples/fulfillment/)
-cover PostgreSQL 17, atomic step receipts and the declarative HTTP contract.
-The [generic host](../rust/src/bin/cohesive-runtime.rs) serves the compiled
-application. Run the [storage and crash tests](../rust/examples/fulfillment/check.py)
-separately from scored evaluation of a frozen SDK under #725.
+Compare an incremental strategy with independent full reconstruction after every
+prefix of all 4,096 length-three histories over the proposed 16 deliveries.
+Compare the C# and Lean output histories as well. Record the smallest divergence,
+source identities, compiler versions and assumptions. A proof about updates
+after admission leaves the admission rules and the Rust interpretation to check.
+Measure retained bytes, work per edit and latency only after correctness.
 
-### Delivery order
+## Rooted transfer
 
-1. **Link operations and reads** ([#714](https://github.com/cohesivesystems/cohesive/issues/714),
-   [#711](https://github.com/cohesivesystems/cohesive/issues/711)).
-   [Inventory](Examples/Inventory.lean) now combines a guarded stock adjustment
-   with a [typed point read](Cohesive/Portable/IR.lean). One declared root,
-   one POST and one optional GET share the current in-memory row. The example
-   pins the GET partition and uses restricted URL identifiers. It is a development
-   fixture, with a partition-selecting adjustment route that must stay off the
-   benchmark surface. [OrderService](Examples/OrderService.lean) now links
-   creation, lookup and direct submit to the same order declaration. This
-   profile supports one initializer and one bodyless transition.
-   [Store](Examples/Store.lean) now links separate operations, projections
-   and workflows across two roots. Rust verifies the [definition index](design/Encoding.md#definition-index-1)
-   and application manifest during admission. Lean generates [Rust codecs](design/Encoding.md#generated-rust-codecs)
-   for references, schemas, enums, refinements, entity catalogs, point reads,
-   expressions, validation, transition bodies, relational query operators,
-   native workflow and process contracts, application catalogs, operation
-   envelopes, endpoints, framed payloads, digest wrappers, capability tokens
-   and manifests. [Journal contracts](Cohesive/Portable/JournalWire.lean)
-   also generate the schedule and keyed replay records, including checkpoints.
-   [Query deployment contracts](Cohesive/Portable/PlacementWire.lean)
-   generate placement policies, source bindings, physical evidence and
-   the approved query pins shared with durable recovery.
-   [Runtime envelopes](Cohesive/Portable/RuntimeWire.lean) cover JSON Lines,
-   HTTP response bodies, Wasm preview, validation and query results.
-   [Diagnostics](Cohesive/Portable/DiagnosticWire.lean) define shared
-   invocation codes and statuses, structural input codes and ordered issues.
-   Placement rejections carry typed codes and logical occurrence paths.
-   [Status replies](Cohesive/Portable/RuntimeStatus.lean) reuse the journal's
-   typed deliveries and waits.
-   Rust recomputes application demands and checks each query's
-   scope and result layout before choosing a physical plan.
-2. **Compose the workflow** ([#707](https://github.com/cohesivesystems/cohesive/issues/707)).
-   Store validates a caller-supplied quantity and reuses it for compensation.
-   Benchmark adds dynamic typed inputs and reservation creation. Resolve the order and existing reservation,
-   read stock, guard reserve against current availability, submit, then create
-   the reservation keyed by the order. Follow an explicit release edge on
-   submission rejection. Compare Lean and Rust traces including the ordering
-   of failures. Direct submit must bypass stock and reservation writes.
-3. **Serve the two views.** Follow the [relational programming plan](design/relational-programming.md)
-   for typed sources, correlated queries, aggregation and execution placement.
-   Derive order details and reservation availability
-   from the same live facts. Compare to `Query.eval` for missing rows, empty
-   arrays, joins and multiplicity. Check ordinal ordering and the exact count
-   and encoded byte limits independently per endpoint. Return no partial reads.
-4. **Qualify PostgreSQL and recovery.** Seed an empty database offline. Commit each
-   guarded mutation and its receipt together. Reconcile ambiguous commits before
-   retrying. Interrupt after each step, including release, then verify stock,
-   reservations, recorded results and any outbox effects. Reject reuse of an
-   occurrence with different input. Defer [Cosmos #706](https://github.com/cohesivesystems/cohesive/issues/706)
-   until the PostgreSQL path works.
-5. **Qualify the benchmark application.** Expose the exact public routes, DTOs,
-   input errors, admission conflicts, capacity limits and polling behavior.
-   Run the shared visible checks unchanged on a fresh database. Pin SDK,
-   application, toolchain, database and benchmark revisions. Publish the SDK
-   first, then register the condition in `cohesive-evals`. Keep evaluation
-   material and future tasks outside participant workspaces. Development runs
-   using a changing SDK cannot establish a benchmark score.
-6. **Keep client behavior aligned** ([#717](https://github.com/cohesivesystems/cohesive/issues/717)).
-   Generate TypeScript HTTP clients usable without Wasm. Test optional local
-   previews against the same Lean examples. Project only client-safe data for
-   deployment and revalidate authority and current stock at commit.
+Reuse [Load Search](Examples/LoadSearch.lean), the [C# impact compiler](../src/Cohesive.Storage/Materialization/MaterializationImpactPlanCompiler.cs)
+and the [Rust rooted fixture](../rust/examples/rooted.py). On a common source
+version, move a child, resolve a missing lookup, delete a root and replay a page.
+Check both owners, unchanged siblings, order and multiplicity. Drop one dependency
+as a negative control. A claim about coherent publication requires a real
+[subscriber](design/Subscriptions.md) observing outputs and progress.
 
-For each slice, add an example under [Examples](Examples) and use Lean to
-generate expected results. Extend [native tests](Tests/Runtime.py) and
-[browser tests](../rust/browser/test.mjs) where supported. Include invalid
-artifacts and unsupported capabilities. Demonstrate deterministic regeneration
-and explain any deliberate change to the wire version or fingerprint.
+**Stop for a design decision.** Which edges follow from existing expressions?
+Which require author intent? Compare a derived graph, explicit composition and
+a combination against the same counterexamples. Document what each translation
+loses. Keep the specialized IRs. A public graph format, universal runtime or
+distributed scheduler would need separate justification.
 
-## What the packing example establishes
+The [proposed follow-up sequence](https://github.com/cohesivesystems/cohesive/issues/1330#issuecomment-8093998828)
+asks three further questions. Do two consumers share one logical save after
+a lost reply? Can a split read preserve one compatible snapshot during a
+concurrent update? Can a receiver recover a vote and settle delivery after a
+crash? A retained pure subtotal alone answers none of them.
 
-[OrderQueries](Examples/OrderQueries.lean) serves pinned reads and uses typed
-results in volatile workflows. [DurablePacking](Examples/DurablePacking.lean)
-captures the ordered reservation rows once. The parent admits one occurrence
-per SKU in each bounded batch. A child can commit a slot update, suspend at a
-checkpoint, wait for a timer and accept a scan by a deadline. The
-[restart tests](Tests/DurablePacking.py) compare both database providers
-with Lean and interrupt publication before and after suspension.
+## Further work by dependency
 
-The query database is read-only. Local entity writes, pending waits and
-replies share a private Unix journal. A trusted caller supplies observations.
-An expired scan retains the slot update and a waiting child retains its
-admission. [Opt-in checkpoints](../rust/DURABLE.md#compact-the-application-journal)
-bound event replay. Retained receipts, query rows and whole-file replacement
-still limit this adapter to small runs.
-
-For standalone fulfillment, the next recovery milestone is a database
-transaction covering the guarded write and a durable receipt. Test ambiguous
-commits, retries and explicit release before claiming benchmark parity.
-Independent workers, cancellation, a persistent inbox and live mixed-provider
-execution each need their own conformance tests.
-
-## Separate C# bridge pilot
-
-The [activation pilot](Cohesive/Bridge/Import.lean) starts from C# builder
-source and interprets its derived canonical IR in Lean. Its direction and
-verification scope are independent of the Rust export path.
-
-1. Compile Driver reactivation with the C# builder. Supply the validated definition
-   payload, exact definition reference and a named policy to the Lean tool.
-2. Resolve the supported wire subset into typed paths and a transition. Reject
-   unsupported effects, expressions, types, and guards. Never silently drop an
-   invariant or narrow an integer at the boundary.
-3. Compute a predicate for the *body*. Check whether the authored admission
-   implies it. Preserve policy restrictions and ordered rejection outcomes
-   independently of the derived safety condition.
-4. Return a reified condition linked to the input revision. Exercise it against
-   the reference interpreter. This is a conformance check, not a production
-   commit receipt or a proof that the wire decoder preserves all C# semantics.
-
-## Longer-term verification and compiler work
-
-| Stage | Work | Evidence required to advance |
+| Direction | Reuse first | Evidence needed before extending support |
 | --- | --- | --- |
-| Contracts | Exact shape graph references, optionality, collections, numeric ranges, binding scopes, source maps | Round trips, typed resolution and negative tests for unsupported documents |
-| Transition assurance | Extend checked arithmetic to input and state predicates, emission and outcome predicates, machine movement and broader C# imports | Extend the existing WP equivalence proof and C# witness replay. Validate SMT lowering and check unsat certificates |
-| Relations and logic | Catalog-indexed queries, bag and ordered observations, mutually recursive predicates, stratified negation | Prove query rewrites under declared multiplicity. Extend the positive least-model proof to predicate catalogs. Require completeness for negation |
-| Process execution | Tokens, scoped effects, waits, fork/join, cancellation and durable operations | Compare logical and crash/recovery traces under explicit atomicity, fencing and reconciliation assumptions. Prove progress separately |
-| Coordination | Compose automata, hide internal actions, choose declared information orders | Establish projection and confluence results for the supported processes. Retain counterexample histories and hidden commitments |
-| Planning | Scoped Horn capability derivations, global resource constraints, storage, interaction and placement | Check derivation and feasibility certificates against one coherent variant. Keep optimality separate. Distinguish advertised, qualified and observed capabilities |
-| Realization | Lower checked plans to C#, native kernels, SQL or WASM | Prove plan transformations. Differentially test emitters, codecs and adapters. Bind evidence to compiler, profile and artifact fingerprints |
-| Evolution | Schema and continuation migration, compatibility, rollback and replanning | Check commuting diagrams or declared refinements. Compare migration, overlap and recovery costs against staying put |
-| Numerical workloads | Typed tensor graphs, inference, training and checkpoint policies | Verify dimensions, resource bounds and numerical assumptions. Separate formal error bounds from empirical quality |
+| Authoring and inspection | [Workflow diagnostics](Examples/Proofs/WorkflowDiagnostics.lean), [deployment checks](Tests/Picking.lean), [SDK packaging](../rust/package.sh) | Reproduce authoring mistakes on a clean client. Show the failing statement, required binding or unsupported feature before service startup. |
+| Verified lowering and assurance | [#778](https://github.com/cohesivesystems/cohesive/issues/778), [activation bridge](Bridge/Program.cs), [assurance contracts](../docs/assurance/evidence.md) | Relate native Lean machine steps to portable steps. Track claim, assumptions, numeric bounds and evidence separately. Replay counterexamples in the receiving interpreter. |
+| Relational programming | [Typed relations](design/Relational.md), [Datalog](Examples/Proofs/Datalog.lean), [placement](../rust/PLACEMENT.md) | Check temporal scope, recursion bounds, completeness for negation and ordering. Reject unsupported pushdown or report bounded residual work. |
+| Infrastructure and evolution | [Realization study](design/Realization.md), [storage](design/Storage.md), [migrations](design/Migrations.md) | Explain capability derivations, explicit acceptance of risk and drift. Test stale writers, backfill restart, rollback and compatibility of outstanding waits. |
+| Durable execution alternatives | [Transactions](design/Transactions.md), [recovery](../rust/RECOVERY.md), [protocols](design/Protocols.md) | Compare any new engine, including a possible Restate adapter, against the same receipt, suspension, cancellation and compensation traces. |
+| Integrations and IAM | [C# ingestion](../src/Cohesive.Integrations/README.md), [identity](../src/Cohesive.Identity/README.md) | Separate transport acknowledgement from tender acceptance. Exercise a new and changed EDI 204, duplicates and human review. Authenticate at the boundary and check explicit authorization, scope and revocation at resume. |
+| Services and clients | [Service bindings](Examples/Shared/Services.lean), [browser checks](../rust/browser/test.py), [synchronization](design/Synchronization.md) | Compare HTTP with a second protocol before generalizing. For editable grids specify conflict handling, snapshot plus deltas, authorization, backpressure and resumption before adding WebSocket transport. |
+| Runtime performance | [Encoding](design/Encoding.md), [Rust engineering](../rust/QUALITY.md) | Compare the same decisions, events and failures with setup, allocation and tail latency included. Evaluate compact encoding, bytecode or AOT only for a measured bottleneck. |
+| Simulation and numerical graphs | [C# simulation](../src/Cohesive.Simulation/README.md), [inference study](design/inference-review.md) | Replay supplied observations without external effects. Distinguish the exact [integer batching study](design/Inference.lean) from floating-point, model quality, training and checkpoint claims. |
 
-Keep the Driver example as a small regression for the bridge and live reload.
-Use fulfillment to test the interactions between the planned language areas.
-Prefer independently checked evidence when expanding the trusted base.
+## Release evidence
+
+For a changed capability, update its [matrix row](PARITY.md#coverage), scope,
+unsupported case and test links in the same change. Include source, artifact
+and toolchain revisions, deployment, provider configuration, observation and
+result. Record historical pins separately. Never silently transfer a result to
+a different target. Run the [index and relevant conformance checks](PARITY.md#keeping-the-comparison-current).
