@@ -248,6 +248,14 @@ The generated `Define` factory materializes a canonical Process document. The an
 the generator and is never invoked as an application callback. No delegate, closure, suspended CLR state machine, or
 ambient service survives into the persisted definition.
 
+Generated comparisons and switch cases use the enum contract's serialized values.
+For example, with `JsonStringEnumConverter<SubmissionStatus>` and
+`[JsonStringEnumMemberName("OrderArchived")] Archived`, both
+`status == SubmissionStatus.Archived` and `case SubmissionStatus.Archived:`
+match the wire string `OrderArchived`. An enum without a converter uses its
+declared member names. Use unique declared values and wire names. Custom
+converters cannot supply a statically known enum catalog.
+
 ### When to use `process.Unreachable<T>()`
 
 Use this source-only marker to satisfy C# definite-return analysis **after every
@@ -265,6 +273,8 @@ does not create the row.
 
 Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal
 the Process can handle. For example, confirming an already confirmed order can be a successful replay.
+Returning a conflict value normally commits earlier writes. An explicit `process.Fail(conflict)`
+rolls back and creates a failed terminal. See [how the prepared HTTP route handles each case](../adapters/Cohesive.Adapters.AspNet/README.md#inspectable-atomic-subject-post).
 
 ```csharp
 var changed = await process.Transition(domain.Confirm, input.OrderId,

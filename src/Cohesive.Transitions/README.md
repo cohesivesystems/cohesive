@@ -141,6 +141,13 @@ loops, and mutation are rejected.
 The document is the semantic authority. The typed handle, static plan, reference interpreter decision, repository
 commit, and emitted interaction envelopes are projections or interpretations of that exact document.
 
+For a top-level enum outcome, offline execution, change previews and local
+PostgreSQL transitions read the same case-sensitive wire name on acceptance
+and rejection. Bare enums use the declared member name. With the standard
+string enum converter, `JsonStringEnumMemberName` determines the wire name.
+Undeclared values, numeric tokens and alternate spellings are invalid.
+This rule leaves application JSON settings and nested record decoding unchanged.
+
 ## Current authoring boundary
 
 Entity shape discovery and common field defaults are convention-driven. The current Transition builder keeps stable

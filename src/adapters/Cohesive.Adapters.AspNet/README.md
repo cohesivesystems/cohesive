@@ -927,8 +927,23 @@ each document with ExecutionDefinitionJsonSerializer. The service revision is
 independent of the process revision. Include these documents explicitly in any
 catalog. Registering a route alone does not publish them to an external server.
 
-This profile shares one JSON code and 409 across the conflict decision, singleton
-mismatch and transition refusal. Only the latter two are rollbacks. The named
-read runs after commit and must return an explicit declared status. Any other
-status raises a host error after commit. The policy and read names identify
-host bindings. Their code and response body schemas are outside the document.
+The prepared-command overload checks strict rejection and singleton cardinality
+mismatch before decoding a completed result. For the declaration above, each
+of these paths skips the named read.
+
+| Process outcome | Earlier writes | HTTP behavior |
+| --- | --- | --- |
+| A strict `await process.Transition(...)` rejects | Roll back | 409 with `{"code":"NotCancellable"}` |
+| A required singleton query has zero or multiple rows | Roll back | 409 with the same body |
+| A handled `TryTransition` refusal returns `Outcome.Conflict` normally | Commit | 409 with the same body |
+| A handled refusal returns `process.Fail(Outcome.Conflict)` | Roll back | `RequireResult()` throws `InvalidOperationException`. The host handles the fault. |
+
+Use a strict transition when a refusal must undo earlier writes and produce
+the configured 409. A failed terminal carries failure detail outside the
+completed enum mapping. With default production Kestrel handling, that
+exception produces an empty 500. Exception middleware may choose another response.
+
+For projected outcomes the named read runs after commit and must return an
+explicit declared status. Any other status raises a host error after commit.
+The policy and read names identify host bindings. Their code and response
+body schemas are outside the document.

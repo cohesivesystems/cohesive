@@ -52,8 +52,10 @@ public static class AtomicHttp
     }
 
     /// <summary>
-    /// Publish a fingerprinted Service under request admission. A rejected strict Transition rolls back the atomic command.
-    /// MapAtomicPost returns HTTP 409 with conflictCode and skips the read. For projected outcomes, read runs after commit.
+    /// Publish a fingerprinted Service under request admission. A rejected strict Transition or a singleton
+    /// cardinality mismatch rolls back and returns HTTP 409 with conflictCode. Returning the conflict enum
+    /// normally commits and also returns 409. An explicit process.Fail(conflict) rolls back and propagates
+    /// a failed terminal to the host through RequireResult. Only projected outcomes run the post-commit read.
     /// A failed read cannot roll back committed writes.
     /// </summary>
     /// <typeparam name="T">Closed enum without aliases.</typeparam>
@@ -65,7 +67,7 @@ public static class AtomicHttp
     /// <param name="policy">Admission binding ID.</param>
     /// <param name="admit">Request policy implementation.</param>
     /// <param name="missing">Optional absent decision.</param>
-    /// <param name="conflict">Business refusal.</param>
+    /// <param name="conflict">Business refusal returned as a completed result.</param>
     /// <param name="conflictCode">Error code for refusal and recognized rollbacks.</param>
     /// <param name="projection">Stable post-commit read name.</param>
     /// <param name="read">Host implementation returning an explicit status.</param>

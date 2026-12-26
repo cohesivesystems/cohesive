@@ -6007,6 +6007,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
 
         public bool TryEmit(IOperation operation, out string expression, out string failure, bool explicitRequire = false)
         {
+            // Stripping a constant enum conversion would compare a wire name to a number.
+            if (operation is IConversionOperation { Type.TypeKind: TypeKind.Enum, ConstantValue.HasValue: true })
+                return TryEmitConstant(operation.ConstantValue, operation.Type, out expression, out failure);
+
             operation = Strip(operation);
             if (TryResolveForkTupleElement(operation, out var tupleElement))
             {
@@ -6954,7 +6958,10 @@ public sealed partial class ProcessComputationSourceGenerator : IIncrementalGene
                     return Failure("enum constant has no stable declared name", out expression, out failure);
                 }
 
-                expression = $"global::Cohesive.Model.Expr.Const({Literal(enumMember.Name)})";
+                // Resolve at authoring time through the same catalog as the enum contract.
+                // Only the resulting wire string enters the expression.
+                var enumType = FormatType(type);
+                expression = $"global::Cohesive.Model.Expr.Const(global::Cohesive.Model.Serialization.SerializedEnum<{enumType}>.GetWireName({enumType}.@{enumMember.Name}))";
                 failure = string.Empty;
                 return true;
             }
