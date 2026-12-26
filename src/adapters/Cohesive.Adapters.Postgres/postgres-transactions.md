@@ -4,6 +4,9 @@ Prepare existing-row changes once at startup. For a registration with transition
 use PrepareStateOnlyTransition only for operations that require no receipt or replay.
 Keep receipt-backed operations on their repository. History, outbox attachments and
 emitted interactions require a different binding. Use a typed row address when you pass a key pair around.
+`PostgresRowAddress` rejects blank partitions and uninitialized entity identities at
+construction and on `with` updates. Like any struct, it can still be zero-initialized.
+`ApplyAsync` rejects a default address before looking up a row.
 The string overload remains available with `partition:` first and `id:` second.
 
 For example, swapping `partition: "north", id: "sku"` into `partition: "sku", id: "north"`

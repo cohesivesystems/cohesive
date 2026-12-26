@@ -134,7 +134,28 @@ public sealed record PostgresTransitionResult<TEntity, TOutcome>(TEntity State, 
 /// <summary>Exact row addressed by a prepared local transition. The caller authorizes the partition.</summary>
 /// <param name="Partition">Trusted partition key for the mapped row.</param>
 /// <param name="Id">Entity identity within that partition.</param>
-public readonly record struct PostgresRowAddress(string Partition, EntityId Id);
+/// <exception cref="ArgumentNullException"><paramref name="Partition"/> is null.</exception>
+/// <exception cref="ArgumentException">The partition is blank or the entity identity is uninitialized.</exception>
+public readonly record struct PostgresRowAddress(string Partition, EntityId Id)
+{
+    /// <summary>Authorized, nonblank partition key.</summary>
+    public string Partition
+    {
+        get;
+        init => field = Guard.RequireNotNullOrWhiteSpace(value, nameof(Partition));
+    } = Guard.RequireNotNullOrWhiteSpace(Partition);
+
+    /// <summary>Initialized entity identity within the partition.</summary>
+    public EntityId Id
+    {
+        get;
+        init => field = RequireId(value);
+    } = RequireId(Id);
+
+    static EntityId RequireId(EntityId id) => id == default
+        ? throw new ArgumentException("An initialized entity identity is required.", nameof(Id))
+        : id;
+}
 
 /// <summary>Executes the compiled transition against the latest mapped row under a PostgreSQL row lock.</summary>
 public sealed class PostgresLocalTransition<TEntity, TInput, TOutcome> where TEntity : notnull

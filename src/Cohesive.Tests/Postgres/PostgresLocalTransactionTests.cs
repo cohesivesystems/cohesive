@@ -12,6 +12,21 @@ public sealed class PostgresLocalTransactionTests
     public sealed record Account(string Id, string Tenant, int Units);
     public sealed record Delta(int Units);
 
+    [Fact]
+    public void PostgresRowAddressChecksBothComponentsAtConstruction()
+    {
+        var id = new EntityId("account");
+        Assert.Throws<ArgumentNullException>(() => new PostgresRowAddress(null!, id));
+        Assert.Throws<ArgumentException>(() => new PostgresRowAddress("  ", id));
+        Assert.Throws<ArgumentException>(() => new PostgresRowAddress("tenant", default));
+        var address = new PostgresRowAddress(Partition: "north", Id: id);
+        Assert.Throws<ArgumentException>(() => address with { Partition = " " });
+        Assert.Throws<ArgumentException>(() => address with { Id = default });
+        var (partition, entity) = address;
+        Assert.Equal("north", partition);
+        Assert.Equal(id, entity);
+    }
+
     sealed class QueriesForAccount : QueryModel
     {
         public QueriesForAccount(DomainEntity<Account> account, string parameter = "id")
@@ -217,6 +232,8 @@ public sealed class PostgresLocalTransactionTests
             Assert.Equal("north/sku=4/1,sku/north=6/1,south/sku=8/0", await rows.ExecuteScalarAsync());
 
             var address = new PostgresRowAddress(partition, new EntityId(id));
+            await Assert.ThrowsAsync<ArgumentNullException>(() => storage.InTransactionAsync(tx =>
+                reserve.ApplyAsync(tx, context, default(PostgresRowAddress), default, new("uninitialized"))));
             var typed = await storage.InTransactionAsync(tx =>
                 reserve.ApplyAsync(tx, context, address, default, new("typed")));
             Assert.Equal(new AtomicOrder.Stock("sku", "north", 3), typed!.State);
