@@ -265,6 +265,8 @@ does not create the row.
 
 Use `Transition` when a refusal must roll back prior writes. Use `TryTransition` for a refusal
 the Process can handle. For example, confirming an already confirmed order can be a successful replay.
+Returning a conflict value normally commits earlier writes. An explicit `process.Fail(conflict)`
+rolls back and creates a failed terminal. See [how the prepared HTTP route handles each case](../adapters/Cohesive.Adapters.AspNet/README.md#inspectable-atomic-subject-post).
 
 ```csharp
 var changed = await process.Transition(domain.Confirm, input.OrderId,
